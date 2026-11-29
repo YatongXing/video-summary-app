@@ -18,11 +18,11 @@
   },
   "runtime": {
     "backend/app/qwen_adapter.py": "62b39c7a5c72ff05f19752c5eaaec84f39f676006fecbc505eb1795e7806267a",
-    "backend/app/deepseek_adapter.py": "5bd51fa5e6a5117d5f8f3e4e302d48d55cd3e229aaaa5e3c9e61400ced99a4ce",
+    "backend/app/deepseek_adapter.py": "6bac46b244a92d763cf2e53b3ac6fb8fdd81b66632b55baac58027b6ea6df600",
     "backend/app/processing.py": "a2079650c18390a6870042e6e8f7ccf0fbed5d5c263429cdbea28550a508ac97",
     "backend/app/visual_summary.py": "24f79ead835aec90fcdbb07dc8d20f220abcf650ae08794038caff63762d317c",
     "backend/app/bilibili_visual.py": "50a1f595c3c218b333820f70a805846779af404e79f74f0bf87441bb7167956b",
     "backend/app/model_adapter.py": "5e5f3c235df6f71c1ca6833373d76459f95561d0cf33567dc8411b7c4b72f9b6",
-    "deploy/bilibili/extract.py": "8f67c87ea269ef0423e544e2e61116629b84ab6ddc3ecb5156a24eacad29f826"
+    "deploy/bilibili/extract.py": "337400eb5079be6957981a8dd95989514bd22887a0d1cc473fb13472da318bdb"
   }
 }

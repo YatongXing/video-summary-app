@@ -8,11 +8,17 @@ const browser = await fixture(fileURLToPath(new URL('..', import.meta.url)))
 const { state, calls, run, wait, input, click } = browser
 const bvid = 'BV1iW4113786'
 const url = 'https://www.bilibili.com/video/' + bvid + '/?p=2'
+let attempts = 0
 state.hook = async (call, { json }) => {
   if (call.path !== '/api/inputs/bilibili') return false
   assert.equal(call.body.url, url)
   assert.equal(call.body.rights_confirmed, true)
   assert.equal(call.body.combine_visual, true)
+  attempts += 1
+  if (attempts === 1) {
+    json({ detail: 'Bilibili 下载暂不可用。', code: 'BILIBILI_UNAVAILABLE' }, 503)
+    return true
+  }
   state.tasks[0] = { ...state.tasks[0], input_kind: 'BILIBILI', filename: bvid + '-p2.mp4' }
   json({ id: tid, status: 'QUEUED', filename: bvid + '-p2.mp4', duration_seconds: 185, has_audio: true }, 201)
   return true
@@ -27,6 +33,8 @@ try {
   await input('#video-url', url)
   await run('document.querySelector(".import-section input[type=checkbox]:not(#combine-visual)").click()')
   await run('document.querySelector("#combine-visual").click()')
+  await click('导入并校验')
+  await wait('document.querySelector(".message.error")?.textContent.includes("Bilibili 下载暂不可用，请稍后重试。")')
   await click('导入并校验')
   await wait('document.querySelector(".import-success")')
   await wait('document.querySelector(".task-card strong")?.textContent.includes("-p2.mp4")')

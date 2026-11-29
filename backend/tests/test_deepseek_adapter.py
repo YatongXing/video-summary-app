@@ -543,3 +543,25 @@ class DeepSeekTests(unittest.TestCase):
         self.assertEqual(raised.exception.kind, 'evidence_budget')
         transport.assert_not_called()
         self.phase.assert_not_called()
+
+
+    def test_visual_facts_speech_timestamp_tolerance(self):
+        sheet = VisualEvidence(0, b'JPEG', sampled_seconds=(0.0, 6.0, 12.0, 18.0))
+        cues = (TranscriptSegment(12.34, 15.82, 'first'), TranscriptSegment(16.18, 20.05, 'second'))
+        request = ModelRequest(120.0, (sheet,), transcript=cues, visual_facts_only=True)
+        accepted = adapter._validated_facts({'facts': [
+            {'cell_id': 1, 'source': 'visual', 'text': 'slide shown'},
+            {'timestamp_seconds': 16, 'source': 'speech', 'text': 'inter-sentence gap'},
+        ]}, request)
+        self.assertEqual([item['timestamp_seconds'] for item in accepted], [0.0, 16])
+        with self.assertRaisesRegex(ValueError, '^speech_timestamp$'):
+            adapter._validated_facts({'facts': [
+                {'cell_id': 1, 'source': 'visual', 'text': 'slide shown'},
+                {'timestamp_seconds': 50.0, 'source': 'speech', 'text': 'far outside cues'},
+            ]}, request)
+        no_speech = ModelRequest(120.0, (sheet,), transcript=(), visual_facts_only=True)
+        with self.assertRaisesRegex(ValueError, '^speech_timestamp$'):
+            adapter._validated_facts({'facts': [
+                {'cell_id': 1, 'source': 'visual', 'text': 'slide shown'},
+                {'timestamp_seconds': 12.0, 'source': 'speech', 'text': 'invented speech'},
+            ]}, no_speech)

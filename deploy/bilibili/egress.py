@@ -9,6 +9,7 @@ import socket
 CONNECT = re.compile(rb'CONNECT ([a-z0-9.-]+):443 HTTP/1\.[01]\r\n', re.I)
 API_HOSTS = {'www.bilibili.com', 'api.bilibili.com'}
 CDN_DOMAINS = {'bilivideo.com', 'bilivideo.cn'}
+_HOST_CURSOR = {}
 
 
 def permitted(host):
@@ -48,6 +49,19 @@ async def tunnel(left_reader, left_writer, right_reader, right_writer):
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
+async def open_upstream(host, addresses):
+    start = _HOST_CURSOR.get(host, 0) % len(addresses)
+    _HOST_CURSOR[host] = start + 1
+    ordered = addresses[start:] + addresses[:start]
+    last_error = None
+    for address in ordered[:3]:
+        try:
+            return await asyncio.open_connection(address, 443, family=socket.AF_INET)
+        except OSError as error:
+            last_error = error
+    raise last_error or OSError('Upstream connection failed')
+
+
 async def connect(reader, writer):
     remote = None
     response = b'403 Forbidden'
@@ -67,7 +81,7 @@ async def connect(reader, writer):
                 return
             addresses = await public_ipv4(host)
             response = b'502 Bad Gateway'
-            upstream, remote = await asyncio.open_connection(addresses[0], 443, family=socket.AF_INET)
+            upstream, remote = await open_upstream(host, addresses)
         writer.write(b'HTTP/1.1 200 Connection Established\r\n\r\n')
         await writer.drain()
         async with asyncio.timeout(95):

@@ -1,0 +1,212 @@
+"""Unit tests for Bilibili downloader metadata bounds, TLS EOF retries, and egress IP rotation."""
+import asyncio
+import io
+import json
+import ssl
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / 'deploy' / 'bilibili'))
+sys.path.insert(0, str(ROOT / 'backend' / 'app'))
+
+import egress  # noqa: E402
+
+
+def _load_extract():
+    if 'resource' not in sys.modules and sys.platform == 'win32':
+        res = types.ModuleType('resource')
+        res.RLIMIT_FSIZE = 1
+        res.setrlimit = lambda *_args: None
+        sys.modules['resource'] = res
+    if 'yt_dlp' not in sys.modules:
+        yt_dlp = types.ModuleType('yt_dlp')
+        extractor = types.ModuleType('yt_dlp.extractor')
+        bilibili = types.ModuleType('yt_dlp.extractor.bilibili')
+        utils = types.ModuleType('yt_dlp.utils')
+        networking = types.ModuleType('yt_dlp.networking')
+        common = types.ModuleType('yt_dlp.networking.common')
+        exceptions = types.ModuleType('yt_dlp.networking.exceptions')
+        version = types.ModuleType('yt_dlp.version')
+
+        class DummyYoutubeDL:
+            def __init__(self, options=None, auto_init=False):
+                self.options = options or {}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+        class DummyBiliBiliIE:
+            def __init__(self, ydl):
+                self._downloader = ydl
+
+        class DummyYoutubeDLError(Exception):
+            pass
+
+        class DummyRequestError(Exception):
+            def __init__(self, msg='', cause=None):
+                super().__init__(msg)
+                self.cause = cause
+
+        class DummyHTTPError(DummyRequestError):
+            def __init__(self, status=500):
+                super().__init__(f'HTTP Error {status}')
+                self.status = status
+
+        yt_dlp.YoutubeDL = DummyYoutubeDL
+        bilibili.BiliBiliIE = DummyBiliBiliIE
+        utils.YoutubeDLError = DummyYoutubeDLError
+        common.Request = lambda url, headers=None: (url, headers)
+        exceptions.HTTPError = DummyHTTPError
+        exceptions.RequestError = DummyRequestError
+        version.__version__ = '2026.10.26'
+
+        sys.modules['yt_dlp'] = yt_dlp
+        sys.modules['yt_dlp.extractor'] = extractor
+        sys.modules['yt_dlp.extractor.bilibili'] = bilibili
+        sys.modules['yt_dlp.utils'] = utils
+        sys.modules['yt_dlp.networking'] = networking
+        sys.modules['yt_dlp.networking.common'] = common
+        sys.modules['yt_dlp.networking.exceptions'] = exceptions
+        sys.modules['yt_dlp.version'] = version
+
+    import extract  # noqa: E402
+    return extract
+
+
+class TestBilibiliDownloader(unittest.TestCase):
+    def test_large_collection_view_metadata_accepted_up_to_8mib(self):
+        extract = _load_extract()
+        self.assertEqual(extract.VIEW_METADATA_BYTES, 8 * 1024 * 1024)
+
+        large_view = {
+            'code': 0,
+            'data': {
+                'bvid': 'BV1tRWo6KEuV',
+                'rights': {},
+                'ugc_season': {'episodes': ['x' * 1024] * 1500},
+                'pages': [{'page': 1, 'cid': 43548542760, 'duration': 841}],
+            },
+        }
+        payload = json.dumps(large_view).encode('utf-8')
+        self.assertGreater(len(payload), 1024 * 1024)
+        self.assertLess(len(payload), extract.VIEW_METADATA_BYTES)
+
+        subtitle_doc = json.dumps({'language': 'zh', 'segments': [[0, 841, 'hello']]}).encode('utf-8')
+
+        class FakeYDL:
+            def __init__(self, *_args, **_kwargs):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def urlopen(self, _req):
+                return io.BytesIO(payload)
+
+        class FakeBiliBiliIE:
+            def __init__(self, _ydl):
+                pass
+
+            def extract(self, _url):
+                self.verified = True
+                return {'id': 'BV1tRWo6KEuV_p1', 'duration': 841, 'formats': []}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(extract, 'YoutubeDL', FakeYDL), \
+                 mock.patch.object(extract, 'BiliBiliIE', FakeBiliBiliIE), \
+                 mock.patch.object(extract, 'open_admission_metadata', lambda ydl, url, _logger: io.BytesIO(payload)), \
+                 mock.patch.object(extract, 'platform_subtitles', lambda *_args: subtitle_doc):
+                result = extract.extract('BV1tRWo6KEuV', 1, Path(tmp), extract.Diagnostics(), combine_visual=False)
+                self.assertEqual(result, {'duration': 841, 'evidence': 'PLATFORM_SUBTITLES'})
+
+    def test_view_metadata_over_8mib_rejected(self):
+        extract = _load_extract()
+        oversized = b'x' * (extract.VIEW_METADATA_BYTES + 10)
+
+        class FakeYDL:
+            def __init__(self, *_args, **_kwargs):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(extract, 'YoutubeDL', FakeYDL), \
+                 mock.patch.object(extract, 'open_admission_metadata', lambda *_args: io.BytesIO(oversized)):
+                with self.assertRaises(extract.Rejected) as ctx:
+                    extract.extract('BV1tRWo6KEuV', 1, Path(tmp), extract.Diagnostics(), combine_visual=False)
+                self.assertEqual(ctx.exception.args[0], 'UNAVAILABLE')
+
+    def test_tls_eof_retries_transient_error_and_stops_on_non_tls(self):
+        extract = _load_extract()
+        calls = {'count': 0}
+
+        class FakeYDL:
+            def urlopen(self, _req):
+                calls['count'] += 1
+                if calls['count'] < 3:
+                    raise extract.RequestError('EOF', cause=ssl.SSLEOFError(8, 'UNEXPECTED_EOF_WHILE_READING'))
+                return 'ok'
+
+        ydl = FakeYDL()
+        extract.install_tls_eof_retries(ydl, max_attempts=3, delay=0)
+        self.assertEqual(ydl.urlopen('https://api.bilibili.com/test'), 'ok')
+        self.assertEqual(calls['count'], 3)
+
+        non_tls_calls = {'count': 0}
+
+        class FailingYDL:
+            def urlopen(self, _req):
+                non_tls_calls['count'] += 1
+                raise extract.HTTPError(403)
+
+        failing = FailingYDL()
+        extract.install_tls_eof_retries(failing, max_attempts=3, delay=0)
+        with self.assertRaises(extract.HTTPError):
+            failing.urlopen('https://api.bilibili.com/test')
+        self.assertEqual(non_tls_calls['count'], 1)
+
+    def test_egress_rotates_and_falls_back_across_validated_ipv4(self):
+        egress._HOST_CURSOR.clear()
+        addresses = ['218.60.18.13', '218.60.18.14', '218.60.18.15', '218.60.18.16']
+        attempted = []
+
+        async def fake_open(ip, port, family=None):
+            attempted.append((ip, port))
+            if ip == '218.60.18.13':
+                raise OSError('connection reset')
+            return ('reader', 'writer')
+
+        with mock.patch.object(egress.asyncio, 'open_connection', side_effect=fake_open):
+            res1 = asyncio.run(egress.open_upstream('api.bilibili.com', addresses))
+            res2 = asyncio.run(egress.open_upstream('api.bilibili.com', addresses))
+
+        self.assertEqual(res1, ('reader', 'writer'))
+        self.assertEqual(res2, ('reader', 'writer'))
+        # First call tried .13 (failed) -> fell back to .14; second call started at .14.
+        self.assertEqual(attempted, [('218.60.18.13', 443), ('218.60.18.14', 443), ('218.60.18.14', 443)])
+
+    def test_egress_policy_unchanged(self):
+        self.assertTrue(egress.permitted('api.bilibili.com'))
+        self.assertTrue(egress.permitted('www.bilibili.com'))
+        self.assertTrue(egress.permitted('upos-sz-mirrorcos.bilivideo.com'))
+        self.assertFalse(egress.permitted('127.0.0.1'))
+        self.assertFalse(egress.permitted('example.com'))
+
+
+if __name__ == '__main__':
+    unittest.main()

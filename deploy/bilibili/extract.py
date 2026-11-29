@@ -27,6 +27,7 @@ from yt_dlp.networking.exceptions import HTTPError, RequestError
 from yt_dlp.version import __version__
 
 VERSION = '2026.10.26'
+VIEW_METADATA_BYTES = 8 * 1024 * 1024
 RANGE_BYTES = 16 * 1024 * 1024
 VISUAL_VIDEO = 'bv[protocol=https][ext=mp4][vcodec^=avc]'
 VISUAL_AUDIO = 'ba[protocol=https][ext=m4a][acodec^=mp4a]'
@@ -305,6 +306,32 @@ def open_admission_metadata(ydl, url, logger):
         HTTPHandler._make_conn_class = staticmethod(original_factory)
 
 
+def is_transient_tls_eof(error):
+    current = error
+    seen = set()
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, ssl.SSLEOFError) or 'unexpected_eof' in str(current).lower():
+            return True
+        current = getattr(current, 'cause', None) or current.__cause__ or current.__context__
+    return False
+
+
+def install_tls_eof_retries(ydl, *, max_attempts=3, delay=1):
+    original_urlopen = ydl.urlopen
+
+    def retrying_urlopen(req):
+        for attempt in range(1, max_attempts + 1):
+            try:
+                return original_urlopen(req)
+            except (RequestError, OSError, http.client.HTTPException) as error:
+                if attempt == max_attempts or not is_transient_tls_eof(error):
+                    raise
+                time.sleep(delay)
+
+    ydl.urlopen = retrying_urlopen
+
+
 def extract(bvid, part, directory, logger, *, combine_visual=False):
     if __version__ != VERSION:
         raise Rejected('UNAVAILABLE')
@@ -321,13 +348,14 @@ def extract(bvid, part, directory, logger, *, combine_visual=False):
         if combine_visual:
             logger.stage('metadata_start', part=part)
         with open_admission_metadata(ydl, f'https://api.bilibili.com/x/web-interface/view?bvid={bvid}', logger) as response:
-            raw = response.read(1024 * 1024 + 1)
-        if len(raw) > 1024 * 1024:
+            raw = response.read(VIEW_METADATA_BYTES + 1)
+        if len(raw) > VIEW_METADATA_BYTES:
             raise Rejected('UNAVAILABLE')
         cid, duration = part_details(json.loads(raw), bvid, part)
         if combine_visual:
             logger.stage('metadata_done', part=part, cid_fingerprint=sha256(str(cid).encode()).hexdigest()[:12],
                          duration=duration)
+        install_tls_eof_retries(ydl)
 
         class VerifiedPart(BiliBiliIE):
             verified = False

@@ -32,6 +32,7 @@ ASR_SECONDS = 600
 FACT_MAX_TOKENS = 2048
 FACT_MAX_COUNT = 12
 FACT_MAX_CHARS = 320
+SPEECH_FACT_TOLERANCE_SECONDS = 2
 SUMMARY_CHECK_INTERVAL = 1
 ASR_NO_WORDS = 'ASR_RESPONSE_HAVE_NO_WORDS'
 NO_SPEECH_NOTE = {
@@ -326,7 +327,8 @@ def _validated_facts(document, request):
             if stamp not in samples:
                 raise ValueError('visual_timestamp')
         elif source == 'speech':
-            if not any(cue.start_seconds <= stamp <= cue.end_seconds for cue in request.transcript):
+            if not any(cue.start_seconds - SPEECH_FACT_TOLERANCE_SECONDS <= stamp <= cue.end_seconds + SPEECH_FACT_TOLERANCE_SECONDS
+                       for cue in request.transcript):
                 raise ValueError('speech_timestamp')
         else:
             raise ValueError('source')
