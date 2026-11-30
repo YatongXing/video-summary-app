@@ -74,7 +74,7 @@ def main():
         '--api-image', images['api'], '--worker-image', images['worker'], '--web-image', images['web'],
     ]
     run(command)
-    run(command + ['--cloud'])
+    run(command + ['--deepseek'])
 
 
 if __name__ == '__main__':

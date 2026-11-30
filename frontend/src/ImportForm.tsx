@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import { validTaskId } from './TaskIdentifier'
+import { apiFetch } from './api'
+import { DEEPSEEK_MODEL, QWEN_MODEL } from './format'
+
+export { DEEPSEEK_MODEL, QWEN_MODEL }
 
 type Imported = { id: string; status: 'QUEUED'; filename: string; duration_seconds: number; has_audio: boolean; has_subtitles?: boolean; evidence?: 'PLATFORM_SUBTITLES' | 'AUDIO_ONLY' | 'FULL_MEDIA' }
-export const QWEN_MODEL = 'qwen3.8-omni-flash'
-export const DEEPSEEK_MODEL = 'deepseek-v4.1-flash'
 type Model = typeof QWEN_MODEL | typeof DEEPSEEK_MODEL
 type Source = 'local' | 'bilibili'
 type TransferResult = { status: number; body: unknown }
@@ -149,9 +151,11 @@ export default function ImportForm({ csrfToken, deepseekAvailable, bilibiliAvail
       } else {
         const controller = new AbortController()
         active.current = controller
-        const fetched = await fetch('/api/inputs/bilibili', {
-          method: 'POST', credentials: 'same-origin', signal: controller.signal,
-          headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken },
+        const fetched = await apiFetch('/api/inputs/bilibili', {
+          method: 'POST',
+          csrfToken,
+          signal: controller.signal,
+          headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ url: url.trim(), rights_confirmed: true, ...(combineVisual && { combine_visual: true }), ...(selectedModel !== QWEN_MODEL && { model: selectedModel }) }),
         })
         response = { status: fetched.status, body: await fetched.json().catch(() => null) }

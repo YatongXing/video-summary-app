@@ -1,5 +1,7 @@
 import { useEffect, useState } from 'react'
 import TaskIdentifier from './TaskIdentifier'
+import { apiFetch } from './api'
+import { TASK_STATUS_LABELS } from './format'
 
 type Row = {
   id: string; user_id: string; status: string; submitted_at: string; started_at: string | null; finished_at: string | null
@@ -7,7 +9,6 @@ type Row = {
   queue_seconds?: number | null; processing_seconds?: number | null
   retry_records?: unknown[]; quota_events?: unknown[]; model_calls?: unknown[]
 }
-const labels: Record<string, string> = { QUEUED: '排队中', PROCESSING: '处理中', SUCCEEDED: '已完成', FAILED: '失败', CANCELLED: '已取消' }
 const time = (value: string | null) => value ? new Date(value).toLocaleString() : '尚未记录'
 const seconds = (value: number | null | undefined) => typeof value === 'number' ? `${Math.round(value)} 秒` : '尚未记录'
 function records(rows: unknown[] | undefined, keys: string[]) {
@@ -21,7 +22,7 @@ export default function AdminPanel({ onExpired }: { onExpired: () => void }) {
     const controller = new AbortController(); setLoading(true); setError(''); setRows([])
     void (async () => {
       try {
-        const response = await fetch(`/api/admin/tasks?limit=20&offset=${offset}${taskId ? `&task_id=${encodeURIComponent(taskId)}` : ''}`, { credentials: 'same-origin', cache: 'no-store', signal: controller.signal })
+        const response = await apiFetch(`/api/admin/tasks?limit=20&offset=${offset}${taskId ? `&task_id=${encodeURIComponent(taskId)}` : ''}`, { signal: controller.signal })
         if (controller.signal.aborted) return
         if (response.status === 401) { onExpired(); return }
         if (!response.ok) {
@@ -56,7 +57,7 @@ export default function AdminPanel({ onExpired }: { onExpired: () => void }) {
     {error && <p className="message error" role="alert">{error}</p>}
     {loading && <p role="status">正在读取管理记录…</p>}
     {!loading && !error && !rows.length && <p>当前页没有匹配的任务记录。</p>}
-    {Object.entries(groups).map(([id, group]) => <section className="admin-group" key={id}><h3>用户 {id}</h3><ul className="task-list">{group.map(row => <li className="task-card" key={row.id}><strong>{labels[row.status] || row.status}</strong><TaskIdentifier taskId={row.id} /><dl className="metadata"><dt>提交</dt><dd>{time(row.submitted_at)}</dd><dt>开始</dt><dd>{time(row.started_at)}</dd><dt>结束</dt><dd>{time(row.finished_at)}</dd><dt>排队时长</dt><dd>{seconds(row.queue_seconds)}</dd><dt>实际处理时长</dt><dd>{seconds(row.processing_seconds)}</dd><dt>错误分类</dt><dd>{row.failure_category || '无'}</dd><dt>错误代码</dt><dd>{row.failure_code || '无'}</dd><dt>重试次数</dt><dd>{row.retry_count}</dd><dt>账户剩余机会</dt><dd>{row.quota_unlimited ? '不限' : row.credits_available}</dd></dl>
+    {Object.entries(groups).map(([id, group]) => <section className="admin-group" key={id}><h3>用户 {id}</h3><ul className="task-list">{group.map(row => <li className="task-card" key={row.id}><strong>{TASK_STATUS_LABELS[row.status] || row.status}</strong><TaskIdentifier taskId={row.id} /><dl className="metadata"><dt>提交</dt><dd>{time(row.submitted_at)}</dd><dt>开始</dt><dd>{time(row.started_at)}</dd><dt>结束</dt><dd>{time(row.finished_at)}</dd><dt>排队时长</dt><dd>{seconds(row.queue_seconds)}</dd><dt>实际处理时长</dt><dd>{seconds(row.processing_seconds)}</dd><dt>错误分类</dt><dd>{row.failure_category || '无'}</dd><dt>错误代码</dt><dd>{row.failure_code || '无'}</dd><dt>重试次数</dt><dd>{row.retry_count}</dd><dt>账户剩余机会</dt><dd>{row.quota_unlimited ? '不限' : row.credits_available}</dd></dl>
       <details><summary>重试与额度记录</summary><pre>{JSON.stringify({ retry_records: records(row.retry_records, ['source', 'accepted_at', 'cooldown_triggered']), quota_events: records(row.quota_events, ['event_type', 'delta', 'created_at']), model_calls: records(row.model_calls, ['status', 'model_version', 'adapter_version', 'prompt_version', 'input_tokens', 'output_tokens', 'cached_tokens', 'estimated_cost', 'currency', 'error_category', 'created_at', 'finished_at']) }, null, 2)}</pre></details>
     </li>)}</ul></section>)}
     <div className="task-pagination"><button type="button" className="secondary" disabled={offset === 0 || loading} onClick={() => setOffset(n => Math.max(0, n - 20))}>上一页</button><span>第 {offset / 20 + 1} 页</span><button type="button" className="secondary" disabled={rows.length < 20 || loading || offset >= 10000} onClick={() => setOffset(n => n + 20)}>下一页</button></div>

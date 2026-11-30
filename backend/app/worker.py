@@ -14,9 +14,9 @@ import time
 from uuid import uuid4
 
 from app.database import database_ready
-from app.storage import object_store_ready
+from app.object_store import object_store_ready
 from app import queue as task_queue
-from app import tasks, maintenance
+from app import control_plane, tasks, maintenance
 
 logger = logging.getLogger(__name__)
 
@@ -24,28 +24,25 @@ logger = logging.getLogger(__name__)
 
 def _progress_path():
     import re,socket
-    from pathlib import Path
     name=os.getenv('HOSTNAME') or socket.gethostname()
     if not re.fullmatch(r'[A-Za-z0-9_-]{1,128}',name):raise ValueError('Worker identity unavailable')
-    root=Path(os.environ['DELETION_JOURNAL_DIR'])/'runtime'
-    if not root.is_dir() or root.is_symlink():raise ValueError('Worker control unavailable')
+    root=control_plane.runtime_dir(error_cls=ValueError, error_message='Worker control unavailable')
     return name,root/('worker-'+name+'.json')
 
 _last_progress=0.0
 def _progress():
     global _last_progress
     if not maintenance.required() or time.monotonic()-_last_progress<5:return
-    from app.deletion_control import _write,identity_ready
+    from app.deletion_control import identity_ready
     if not identity_ready():raise ValueError('Worker control unavailable')
-    name,path=_progress_path();_write(path,{'instance':name,'last_progress':time.time()});_last_progress=time.monotonic()
+    name,path=_progress_path();control_plane.atomic_write_json(path,{'instance':name,'last_progress':time.time()});_last_progress=time.monotonic()
 
 def _progress_ready():
     if not maintenance.required():return True
     try:
-        import json
         name,path=_progress_path()
-        if path.is_symlink():return False
-        state=json.loads(path.read_text());stamp=state['last_progress']
+        state=control_plane.read_json_nosymlink(path, error_cls=ValueError)
+        stamp=state['last_progress']
         return state['instance']==name and isinstance(stamp,(float,int)) and 0<=time.time()-stamp<=60
     except Exception:return False
 

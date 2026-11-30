@@ -8,9 +8,9 @@
 | 产品与范围 | [产品需求](PRD.md) · [用户故事](product/USER_STORIES.md) |
 | 架构与安全 | [架构](ARCHITECTURE.md) · [删除、清理与维护设计](design/DELETION_OPERATIONS.md) |
 | 验收与测试 | [验收标准](AC.md) · [端到端测试计划](E2E_TEST_PLAN.md) · [质量评估](testing/QUALITY_EVALUATION.md) |
-| 使用与运维 | [本机部署与运维](../deploy/README.md) · [资源保留与退役规则](../AGENTS.md#本机部署资源保留与退役) · [千问与 OSS 指南](guides/QWEN_OSS.md) |
+| 使用与运维 | [本机部署与运维](../deploy/README.md) · [资源保留与退役规则](../AGENTS.md#本机部署资源保留与退役) · [千问临时传输与模型配置指南](guides/QWEN_OSS.md) |
 
-现行模型行为见[模型流程](ARCHITECTURE.md#4-输入模型与输出流程)，正式 014 配置、维护和回退见[部署指南](../deploy/README.md#stage-c-014-正式运维)。阶段 B 的隔离及真实样本见[历史验证记录](E2E_TEST_PLAN.md#阶段-b-验证状态)。
+现行模型行为见[模型流程](ARCHITECTURE.md#4-输入模型与输出流程)，正式 014 配置、维护和回退见[部署指南](../deploy/README.md#stage-c-014-正式运维)，已执行验证和待验收范围见[实测验证记录](E2E_TEST_PLAN.md#实测验证记录)。
 
 ## 架构决策
 
@@ -22,14 +22,12 @@
 
 ## 构建验证指纹
 
-[冻结指纹](baseline/cr-wp07a-fingerprints.json)保留发布时记录的路径和 SHA-256。源码隔离验证读取其中受保护的迁移和前端基线字段。历史路径是当时的证据标识，执行验证只需仓库中的冻结清单与受检源码。
+- [冻结基线指纹](baseline/cr-wp07a-fingerprints.json)：记录 `001`～`011` 冻结数据库迁移及前端基线的 SHA-256 校验值，供隔离构建与迁移核对使用。
+- [014 迁移与运行模块指纹](baseline/stage-c-014-fingerprints.json)：记录 `001`～`014` 全部迁移及关键运行模块的 SHA-256 校验值，供 `verify_s3_12.py` 与升级校验工具核对。
 
-## Stage C
+## Bilibili 导入与专项边界
 
-- [正式开放与验证范围](E2E_TEST_PLAN.md#stage-c-014-正式验证记录)。
-- [014 迁移与关键运行模块的 SHA-256](baseline/stage-c-014-fingerprints.json)。
-
-- [轻量证据试点验收](E2E_TEST_PLAN.md#stage-c-轻量证据试点) · [部署变化](../deploy/README.md#stage-c-轻量证据试点)。
-
-- Bilibili 导入产品要求见 [PRD](PRD.md#stage-c-结果)，下载边界见 [架构](ARCHITECTURE.md#stage-c-下载边界)，测试与部署见 [E2E 计划](E2E_TEST_PLAN.md#stage-c-第一阶段验收目标)和[部署指引](../deploy/README.md#stage-c-第一阶段部署预备)。
-- [第二阶段发布演练](../deploy/README.md#stage-c-第二阶段发布演练)与 [Bilibili 视觉容量、传输与模型批次边界](design/STAGE_C_LIMITS.md)及[正式发布清单](../deploy/README.md#stage-c-正式发布清单)。
+- 产品要求见 [PRD Bilibili 导入与结果展示](PRD.md#bilibili-导入与结果展示)。
+- 网络隔离、下载与视觉取样边界见 [架构 Bilibili 导入与下载边界](ARCHITECTURE.md#bilibili-导入与下载边界) 与 [容量评估](design/STAGE_C_LIMITS.md)。
+- 运维构建与升级演练见 [发布与升级演练](../deploy/README.md#发布与升级演练)。
+- 专项断言与实测范围见 [Bilibili 与视觉路径专项回归](E2E_TEST_PLAN.md#bilibili-与视觉路径专项回归) 与 [实测验证记录](E2E_TEST_PLAN.md#实测验证记录)。

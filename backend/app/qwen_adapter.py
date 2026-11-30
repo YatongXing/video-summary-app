@@ -9,16 +9,24 @@ import re
 import socket
 import ssl
 import time
-from contextlib import ExitStack, contextmanager, suppress
-from threading import Event, Thread
+from contextlib import ExitStack
 
-from app import results
-from app.model_adapter import AdapterError, ModelResponse, TokenUsage, validate_usage
+from app.dashscope_transport import (
+    CHAT_COMPLETIONS_PATH,
+    DASHSCOPE_HOST,
+    ID_PATTERN,
+    classify_http_status,
+    interrupt_socket_on_cancel_or_deadline,
+    parse_token_usage,
+    summary_max_tokens,
+    validate_bilingual_candidates,
+)
+from app.model_adapter import AdapterError, ModelResponse, TokenUsage
 from app.media import MAX_DURATION
 
 
-HOST = 'maas.qianwenaiapi.com'
-PATH = '/compatible-mode/v1/chat/completions'
+HOST = DASHSCOPE_HOST
+PATH = CHAT_COMPLETIONS_PATH
 BASE_URL = f'https://{HOST}/compatible-mode/v1'
 MODEL = 'qwen3.8-omni-flash'
 TEMP_OSS_PATTERN = r'oss://dashscope-instant(?:/[A-Za-z0-9_-]+)+/[0-9a-f]{32}\.(?:mp4|mov)'
@@ -27,7 +35,6 @@ VISUAL_WRITE_GRACE_SECONDS = 5
 VISUAL_WRITE_SLICE = 64 * 1024
 MAX_OUTPUT_TOKENS = 8192
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
-ID_PATTERN = r'[A-Za-z0-9_.:-]{1,128}'
 UUID_PATTERN = r'[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}'
 MAX_ERROR_BYTES = 4096
 PROVIDER_CODES = frozenset({
@@ -96,52 +103,14 @@ def _transport_kind(error):
 
 
 def _provider_error(status):
-    if status in (401, 403):
-        return 'auth'
-    if status == 429:
-        return 'rate_limit'
-    if status == 408:
-        return 'timeout'
-    if status in (400, 413, 415, 422):
+    if status in (413, 415):
         return 'input'
-    return 'unavailable'
+    return classify_http_status(status, client_error_kind='input' if status in (400, 422) else 'unavailable')
 
 
 def _usage(value):
-    details = value.get('prompt_tokens_details') or {}
-    result = TokenUsage(value['prompt_tokens'], value['completion_tokens'], details.get('cached_tokens'))
-    validate_usage(result)
-    if result.input_tokens is None or result.output_tokens is None:
-        raise AdapterError('invalid_response')
-    if result.cached_tokens is not None and result.cached_tokens > result.input_tokens:
-        raise AdapterError('invalid_response')
+    result, _ = parse_token_usage(value, strict=True)
     return result
-
-
-@contextmanager
-def _interrupt_stream_read(sock, cancelled, deadline):
-    """Wake blocking socket I/O on cancellation or the absolute deadline."""
-    if sock is None or cancelled is None:
-        yield
-        return
-    finished = Event()
-
-    def watch():
-        while not finished.is_set():
-            remaining = deadline - time.monotonic()
-            if cancelled.is_set() or remaining <= 0:
-                with suppress(OSError):
-                    sock.shutdown(socket.SHUT_RDWR)
-                return
-            finished.wait(min(0.05, remaining))
-
-    watcher = Thread(target=watch, name='qwen-stream-cancel', daemon=True)
-    watcher.start()
-    try:
-        yield
-    finally:
-        finished.set()
-        watcher.join()
 
 
 class QwenModelAdapter:
@@ -227,8 +196,8 @@ class QwenModelAdapter:
         body = {
             'model': MODEL, 'messages': [{'role': 'user', 'content': content}],
             'modalities': ['text'], 'stream': True, 'stream_options': {'include_usage': True},
-            'reasoning_effort': 'none', 'enable_search': False, 'max_tokens': ((16384 if duration < 900 else 32768 if duration < 3600 else 49152)
-                           if request.batch_summaries else MAX_OUTPUT_TOKENS),
+            'reasoning_effort': 'none', 'enable_search': False,
+            'max_tokens': summary_max_tokens(duration) if request.batch_summaries else MAX_OUTPUT_TOKENS,
             'response_format': {'type': 'json_object'},
         }
         if request.frames:
@@ -322,7 +291,7 @@ class QwenModelAdapter:
                 enter('connect_tls')
                 conn.connect()
                 sock = conn.sock
-                transport.enter_context(_interrupt_stream_read(sock, cancelled, deadline))
+                transport.enter_context(interrupt_socket_on_cancel_or_deadline(sock, cancelled, deadline))
                 check()
                 enter('write_body')
                 write_deadline = min(deadline, time.monotonic() + VISUAL_WRITE_GRACE_SECONDS
@@ -350,7 +319,7 @@ class QwenModelAdapter:
                 conn.request('POST', PATH, body, headers)
                 # Retain the socket even when HTTPConnection detaches it on a close-delimited reply.
                 sock = getattr(conn, 'sock', None)
-                transport.enter_context(_interrupt_stream_read(sock, cancelled, deadline))
+                transport.enter_context(interrupt_socket_on_cancel_or_deadline(sock, cancelled, deadline))
             enter('await_headers')
             check()
             if sock is not None:
@@ -430,11 +399,7 @@ class QwenModelAdapter:
                 output = ''.join(text)
                 if request.video_url and ('x-oss-signature' in output.lower() or 'dashscope-instant/' in output.lower()):
                     raise AdapterError('invalid_response')
-                localized = results._parse(output)
-                if not isinstance(localized, dict) or set(localized) != {'zh', 'en'}:
-                    raise AdapterError('invalid_response')
-                for language, candidate in localized.items():
-                    results.validate_output(candidate, 'video.mp4', duration, language)
+                localized = validate_bilingual_candidates(output, duration)
                 if wire is not None:
                     logger.info('QWEN_VISUAL_WIRE %s', json.dumps({'wire': wire_status(), 'stream': stream,
                                                                   'http_status': http_status}))

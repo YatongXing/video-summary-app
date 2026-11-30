@@ -16,42 +16,78 @@ from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKER = """
+from email import policy
+from email.parser import BytesParser
+import hashlib
+import json
+import os
 import time
 from unittest.mock import patch
 
-from app.qwen_adapter import QwenModelAdapter
 from app.worker import main
-from test_qwen_adapter import MockCloudStore, MockTransport
+from test_qwen_adapter import (
+    HOST as QWEN_HOST, KEY as QWEN_KEY, MODEL as QWEN_MODEL, PATH as QWEN_PATH,
+    JsonResponse, Response, UPLOAD_DIR, UPLOAD_HOST, stream_fixture, upload_policy,
+)
 from test_deepseek_adapter import MockDeepSeekTransport
 
 
-if __import__('os').getenv('DEEPSEEK_ENABLED') == 'true':
+if os.getenv('DEEPSEEK_ENABLED') == 'true':
     MockDeepSeekTransport.integration = True
     with patch('app.deepseek_adapter.http.client.HTTPSConnection', MockDeepSeekTransport):
         raise SystemExit(main())
 
 
-class SyntheticTransport(MockTransport):
+class SyntheticTransport:
     calls = 0
+    uploaded = None
 
-    def request(self, *args, **kwargs):
-        super().request(*args, **kwargs)
+    def __init__(self, host, timeout):
+        assert host in (QWEN_HOST, UPLOAD_HOST) and timeout > 0
+        self.host = host
+        self.reply = None
+        self.number = 0
+
+    def request(self, method, path, body=None, headers=None):
+        headers = headers or {}
+        if self.host == UPLOAD_HOST:
+            assert method == 'POST' and path == '/' and set(headers) == {'Content-Type', 'Content-Length'}
+            contents = b''.join(body)
+            assert int(headers['Content-Length']) == len(contents)
+            message = BytesParser(policy=policy.default).parsebytes(
+                ('Content-Type: ' + headers['Content-Type'] + '\\r\\n\\r\\n').encode() + contents)
+            parts = list(message.iter_parts())
+            fields = {part.get_param('name', header='Content-Disposition'): part.get_payload(decode=True).decode()
+                      for part in parts[:-1]}
+            payload = parts[-1].get_payload(decode=True)
+            assert hashlib.sha256(payload).hexdigest() == os.environ['S3_11_FIXTURE_SHA256']
+            type(self).uploaded = 'oss://' + fields['key']
+            self.reply = Response(b'')
+            return
+        assert self.host == QWEN_HOST and headers['Authorization'] == 'Bearer ' + QWEN_KEY
+        if method == 'GET' and path.startswith('/api/v1/uploads?'):
+            assert path == f'/api/v1/uploads?action=getPolicy&model={QWEN_MODEL}'
+            self.reply = JsonResponse(upload_policy())
+            return
+        assert method == 'POST' and path == QWEN_PATH
+        assert headers.get('X-DashScope-OssResourceResolve') == 'enable'
+        data = json.loads(body)
+        assert data['messages'][0]['content'][0]['video_url']['url'] == type(self).uploaded
         SyntheticTransport.calls += 1
         self.number = SyntheticTransport.calls
         print(f'S312_MOCK_VALIDATED {self.number}', flush=True)
+        self.reply = Response(stream_fixture())
 
     def getresponse(self):
         if self.number == 2:
             time.sleep(10)
-        return super().getresponse()
+        return self.reply
+
+    def close(self):
+        pass
 
 
-with patch('app.qwen_adapter.http.client.HTTPSConnection', SyntheticTransport):
-    import os
-    if os.getenv('S3_11_FIXTURE_CLOUD'):
-        QwenModelAdapter.max_inline_video_bytes = 100
-        with patch('app.qwen_cloud.CloudVideoStore.from_environment', return_value=MockCloudStore()):
-            raise SystemExit(main())
+with patch('http.client.HTTPSConnection', SyntheticTransport):
     raise SystemExit(main())
 """
 
@@ -63,7 +99,7 @@ def main():
     parser.add_argument('--worker-image', default='video-summary-app-s312-worker:local')
     parser.add_argument('--web-image', default='video-summary-app-s312-web:local')
     modes = parser.add_mutually_exclusive_group()
-    modes.add_argument('--cloud', action='store_true', help='Exercise the Qwen OSS branch with a mock store')
+    modes.add_argument('--cloud', action='store_true', help='Deprecated alias; Qwen always uses temporary OSS')
     modes.add_argument('--deepseek', action='store_true', help='Exercise synthetic ASR and DeepSeek')
     parser.add_argument('--stage-c-source', action='store_true', help='Verify the full 001–014 source ledger')
     args = parser.parse_args()
@@ -271,7 +307,7 @@ networks:
                 evidence.update({'project': project, 'images': ids, 'migrations': len(approved), 'isolated_network': True,
                                  'migration_ledger_matches_frozen': True, 'database_permissions': True,
                                  'closed_gate_verified': True, 'non_root_app_services': True,
-                                 'paid_requests': 0, 'cloud_fixture': args.cloud, 'physical_cleanup': 2,
+                                 'paid_requests': 0, 'temp_oss_fixture': True, 'physical_cleanup': 2,
                                  'validated_mock_requests': 2})
             finally:
                 validate_owned()

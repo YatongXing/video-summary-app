@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import stat
 from uuid import UUID
+from app import control_plane
 try:
     import fcntl
 except ImportError:
@@ -15,17 +16,13 @@ class LockBusy(RuntimeError): pass
 class LockUnsafe(RuntimeError): pass
 _fds = ContextVar('producer_fds', default=())
 
+_DEFAULT_ROOT = '/var/lib/video-summary-app/deletion-control'
+
 def root():
-    p=Path(os.getenv('DELETION_JOURNAL_DIR','/var/lib/video-summary-app/deletion-control'))
-    if p.is_symlink(): raise LockUnsafe('CONTROL_UNSAFE')
-    p.mkdir(parents=True,exist_ok=True,mode=0o700)
-    return p
+    return control_plane.control_root(default=_DEFAULT_ROOT, create=True, error_cls=LockUnsafe, error_message='CONTROL_UNSAFE')
 
 def runtime():
-    p=root()/'runtime'
-    if p.is_symlink():raise LockUnsafe('CONTROL_UNSAFE')
-    p.mkdir(exist_ok=True,mode=0o700)
-    return p
+    return control_plane.runtime_dir(default=_DEFAULT_ROOT, create=True, error_cls=LockUnsafe, error_message='CONTROL_UNSAFE')
 
 def name(identifier):
     value=str(identifier)
@@ -68,12 +65,8 @@ def cleanup_global():return _hold('cleanup-global')
 def producer_ready():
     try:
         from app.deletion_control import identity_ready
-        r=Path(os.getenv('DELETION_JOURNAL_DIR','/var/lib/video-summary-app/deletion-control'))
-        directory=r/'runtime'
-        if not r.is_dir() or r.is_symlink() or not directory.is_dir() or directory.is_symlink():return False
-        identity=json.loads((r/'identity.json').read_text())
-        ready_path=directory/'producer-ready'
-        if ready_path.is_symlink():return False
-        ready=json.loads(ready_path.read_text())
+        directory=control_plane.runtime_dir(default=_DEFAULT_ROOT, error_cls=LockUnsafe, error_message='CONTROL_UNSAFE')
+        identity=control_plane.read_json_nosymlink(directory.parent/'identity.json', error_cls=LockUnsafe, error_message='CONTROL_UNSAFE')
+        ready=control_plane.read_json_nosymlink(directory/'producer-ready', error_cls=LockUnsafe, error_message='CONTROL_UNSAFE')
         return identity_ready() and ready=={'deployment_id':identity['deployment_id']}
     except Exception:return False

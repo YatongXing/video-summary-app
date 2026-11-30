@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
-import ImportForm, { DEEPSEEK_MODEL } from './ImportForm'
+import ImportForm from './ImportForm'
 import TaskPanel from './TaskPanel'
 import AdminPanel from './AdminPanel'
 import FeedbackFooter from './FeedbackFooter'
+import { apiFetch } from './api'
+import { DEEPSEEK_MODEL } from './format'
 
 type Health = 'checking' | 'healthy' | 'unavailable'
 type Mode = 'login' | 'register'
@@ -33,7 +35,7 @@ export default function App() {
     const controller = new AbortController()
     void (async () => {
       try {
-        const response = await fetch('/api/config/public', { cache: 'no-store', credentials: 'same-origin', signal: controller.signal })
+        const response = await apiFetch('/api/config/public', { signal: controller.signal })
         if (!response.ok) return
         const value: unknown = await response.json()
         if (!controller.signal.aborted && value && typeof value === 'object') setConfig(value)
@@ -65,7 +67,7 @@ export default function App() {
   const checkHealth = useCallback(async () => {
     setHealth('checking')
     try {
-      const response = await fetch('/api/health/live', { cache: 'no-store', credentials: 'same-origin' })
+      const response = await apiFetch('/api/health/live')
       setHealth(response.ok ? 'healthy' : 'unavailable')
     } catch {
       setHealth('unavailable')
@@ -76,7 +78,7 @@ export default function App() {
     if(authBusy.current)return
     const n=++authGeneration.current
     try {
-      const response = await fetch('/api/auth/me', { cache: 'no-store', credentials: 'same-origin' })
+      const response = await apiFetch('/api/auth/me')
       if(n!==authGeneration.current)return
       if (response.status === 401) {
         installSession(null)
@@ -120,9 +122,8 @@ export default function App() {
     setError('')
     setNotice('')
     try {
-      const response = await fetch(`/api/auth/${mode}`, {
+      const response = await apiFetch(`/api/auth/${mode}`, {
         method: 'POST',
-        credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email: email.trim(), password }),
       })
@@ -157,10 +158,9 @@ export default function App() {
     setError('')
     setNotice('')
     try {
-      const response = await fetch('/api/auth/logout', {
+      const response = await apiFetch('/api/auth/logout', {
         method: 'POST',
-        credentials: 'same-origin',
-        headers: { 'X-CSRF-Token': session.csrf_token },
+        csrfToken: session.csrf_token,
       })
       if(n!==authGeneration.current)return
       if (!response.ok && response.status !== 401) {

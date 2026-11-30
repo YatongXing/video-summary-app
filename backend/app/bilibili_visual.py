@@ -13,8 +13,15 @@ import subprocess
 import time
 
 from app.bilibili_evidence import AUDIO_BYTES, DISK_HEADROOM, VISUAL_BYTES
+from app.media_exec import (
+    ASTATS_FILTER,
+    PreprocessError,
+    SAFE_MOV_WHITELIST,
+    is_digital_silence,
+    run_media_command,
+)
 from app.model_adapter import AdapterError, VisualEvidence
-from app.preprocess import PreparedAudio, PreprocessError, _run
+from app.preprocess import PreparedAudio
 
 INTERVAL = 6
 MAX_SAMPLES = 1000
@@ -38,8 +45,7 @@ def sample_times(duration):
 
 
 def _video_sample_times(source, duration, run):
-    probe = [os.getenv('FFPROBE_BIN', 'ffprobe'), '-v', 'error', '-protocol_whitelist', 'file,pipe',
-             '-format_whitelist', 'mov', '-select_streams', 'v:0']
+    probe = [os.getenv('FFPROBE_BIN', 'ffprobe'), '-v', 'error', *SAFE_MOV_WHITELIST, '-select_streams', 'v:0']
     metadata = json.loads(run(probe + ['-show_entries', 'format=start_time:stream=start_time,duration',
                               '-of', 'json', str(source)], stdout=subprocess.PIPE).stdout)
     if not metadata.get('streams'):
@@ -105,7 +111,7 @@ def _sheet(inputs, run):
 
 def _prepare_audio(source, directory, duration, run):
     probe = run([os.getenv('FFPROBE_BIN', 'ffprobe'), '-v', 'error',
-        '-protocol_whitelist', 'file,pipe', '-format_whitelist', 'mov',
+        *SAFE_MOV_WHITELIST,
         '-show_entries', 'format=start_time:stream=codec_type,start_time', '-of', 'json', str(source)],
         stdout=subprocess.PIPE)
     metadata = json.loads(probe.stdout)
@@ -117,12 +123,10 @@ def _prepare_audio(source, directory, duration, run):
     audio = directory / 'visual-audio.m4a'
     encoded = run(_ffmpeg(verbose='info') + ['-format_whitelist', 'mov', '-i', str(source),
         '-map', '0:a:0', '-vn', '-af', f'atrim=start={max(0, -offset)},asetpts=PTS-STARTPTS,'
-        'astats=measure_perchannel=none:measure_overall=Peak_level+RMS_level',
+        + ASTATS_FILTER,
         '-t', str(duration - start), '-ac', '1', '-ar', '16000', '-c:a', 'aac', '-b:a', '48k',
         '-movflags', '+faststart', str(audio)], stderr=subprocess.PIPE)
-    levels = {kind: float(level) for kind, level in re.findall(
-        rb'astats[^\r\n]*? (Peak|RMS) level dB: (-inf|-?[0-9.]+)', encoded.stderr)}
-    if levels.get(b'Peak', 0) <= -85 and levels.get(b'RMS', 0) <= -95:
+    if is_digital_silence(encoded.stderr):
         audio.unlink()
         return None
     if not 0 < audio.stat().st_size <= AUDIO_BYTES:
@@ -147,7 +151,7 @@ def prepare_visual(source: Path, duration, *, needs_audio, checkpoint):
         if remaining <= 0:
             raise AdapterError('timeout')
         try:
-            return _run(command, checkpoint=checkpoint, timeout=min(60, remaining), check=True, **options)
+            return run_media_command(command, checkpoint=checkpoint, timeout=min(60, remaining), check=True, **options)
         except PreprocessError as error:
             if error.code == 'PREPROCESS_TIMEOUT':
                 raise AdapterError('timeout') from None

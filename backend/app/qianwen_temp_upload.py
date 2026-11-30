@@ -10,6 +10,7 @@ from urllib.parse import urlencode, urlsplit
 from uuid import uuid4
 from xml.etree import ElementTree
 
+from app.dashscope_transport import classify_http_status, read_bounded_json
 from app.model_adapter import AdapterError
 
 
@@ -33,40 +34,17 @@ def fetch_policy(host, api_key, model, checkpoint):
     path = '/api/v1/uploads?' + urlencode({'action': 'getPolicy', 'model': model})
     connection = http.client.HTTPSConnection(host, timeout=8)
     try:
-        connection.request('GET', path, headers={'Authorization': 'Bearer ' + api_key})
+        connection.request('GET', path, None, {'Authorization': 'Bearer ' + api_key})
         response = connection.getresponse()
         if not 200 <= response.status < 300:
-            if response.status in (401, 403):
-                raise AdapterError('auth')
-            if response.status in (408, 504):
-                raise AdapterError('timeout')
-            if response.status == 429:
-                raise AdapterError('rate_limit')
-            if 400 <= response.status < 500:
-                raise AdapterError('invalid_response')
-            raise AdapterError('unavailable')
-        data = bytearray()
-        while True:
-            checkpoint()
-            chunk = response.read1(min(65536, MAX_POLICY_BYTES - len(data) + 1))
-            if not chunk:
-                break
-            data.extend(chunk)
-            if len(data) > MAX_POLICY_BYTES:
-                raise AdapterError('invalid_response')
-        checkpoint()
-        payload = json.loads(data)
-        if not isinstance(payload, dict):
-            raise AdapterError('invalid_response')
-        return payload
+            raise AdapterError(classify_http_status(response.status, timeout_on_504=True))
+        return read_bounded_json(response, checkpoint, max_bytes=MAX_POLICY_BYTES)
     except AdapterError:
         raise
     except TimeoutError:
         raise AdapterError('timeout') from None
     except (OSError, http.client.HTTPException):
         raise AdapterError('unavailable') from None
-    except (UnicodeError, ValueError, RecursionError):
-        raise AdapterError('invalid_response') from None
     finally:
         connection.close()
 

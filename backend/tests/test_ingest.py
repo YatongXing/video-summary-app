@@ -318,7 +318,7 @@ def test_valid_upload_and_url_become_owned_queued_tasks_without_spend(ingest_db,
     async def fixture_download(source, path, *, combine_visual):
         assert source == ('BV1iW4113786', 2) and combine_visual
         path.write_bytes(with_audio.read_bytes())
-        return 1.0, 'FULL_MEDIA'
+        return 1.0, 'FULL_MEDIA', None
 
     monkeypatch.setattr(bilibili_import,'download',fixture_download)
     async def scenario():

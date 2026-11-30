@@ -7,7 +7,8 @@ from uuid import UUID
 import psycopg
 from psycopg.pq import TransactionStatus
 from psycopg.rows import dict_row
-from app.deletion_control import JournalError
+from app import control_plane
+from app.control_plane import JournalError
 
 class MaintenanceClosed(JournalError):
     pass
@@ -18,10 +19,9 @@ def required():
     return value=='true'
 
 def _paths():
-    value=os.getenv('DELETION_JOURNAL_DIR')
-    if not value:raise MaintenanceClosed('Maintenance control unavailable')
-    root=Path(value);runtime=root/'runtime';state=runtime/'maintenance.json'
-    if not root.is_dir() or root.is_symlink() or not runtime.is_dir() or runtime.is_symlink() or state.is_symlink() or (root/'identity.json').is_symlink():
+    directory=control_plane.runtime_dir(error_cls=MaintenanceClosed, error_message='Maintenance control unavailable')
+    root=directory.parent;state=directory/'maintenance.json'
+    if state.is_symlink() or (root/'identity.json').is_symlink():
         raise MaintenanceClosed('Maintenance control unavailable')
     return root,state
 
@@ -56,7 +56,6 @@ def set_state(state,connection=None):
         dsn=os.getenv('MAINTENANCE_DATABASE_URL')
         if not dsn:raise MaintenanceClosed('Maintenance owner required')
         with psycopg.connect(dsn,row_factory=dict_row) as c:return set_state(state,c)
-    from app.deletion_control import _write
     if state=='OPEN' and connection.info.transaction_status!=TransactionStatus.IDLE:
         raise MaintenanceClosed('Maintenance owner connection must be idle')
     require_owner(connection)
@@ -71,7 +70,7 @@ def set_state(state,connection=None):
             replay_as_owner(connection)
             connection.commit()
         value={'deployment_id':str(db['deployment_id']),'state':state}
-        _write(path,value)
+        control_plane.atomic_write_json(path,value)
         return value
     except Exception:raise MaintenanceClosed('Maintenance control unavailable') from None
 

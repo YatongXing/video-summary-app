@@ -1,7 +1,6 @@
 """Authenticated private import; queue admission follows full media validation."""
-from app import maintenance
+from app import database, maintenance
 import asyncio
-from contextlib import asynccontextmanager
 import os
 from pathlib import Path
 import threading
@@ -12,9 +11,10 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 from starlette.concurrency import run_in_threadpool
-from app.auth import Principal, connect, mutation_user
-from app import bilibili_import, media, object_store
+from app.auth import Principal, mutation_user
+from app import bilibili_import, cleanup, media, object_store
 from app.bilibili_evidence import AUDIO, SUBTITLES, FULL, fit_visual_subtitles, parse_subtitles
+from app.media_exec import PreprocessError, run_media_command
 from app.model_selection import QWEN_MODEL, validate_choice
 router=APIRouter()
 
@@ -45,7 +45,7 @@ def begin_import(user, *, expires_in=None):
     maintenance.ensure_open()
     identifier=uuid4(); key=f'originals/{user.id}/{identifier}'
     path=staging_dir()/str(identifier)
-    with connect() as connection:
+    with database.connect() as connection:
         if expires_in is not None:
             connection.execute("SET LOCAL statement_timeout = '5s'")
         connection.execute('SELECT pg_advisory_xact_lock(773504001)')
@@ -71,54 +71,36 @@ def cleanup_import(identifier,key,path,stored,stale_only=False):
     try:
         if not task_locks.producer_ready():return
         with task_locks.cleanup_global(),task_locks.exclusive('import-'+str(identifier)),io_activity(identifier):
-            with connect() as connection:
+            with database.connect() as connection:
                 row=connection.execute('SELECT * FROM input_imports WHERE id=%s',(identifier,)).fetchone()
                 if not row or stale_only and row['expires_at']>__import__('datetime').datetime.now(__import__('datetime').timezone.utc):return
                 if not import_location(row) or key!=row['object_key'] or path!=staging_dir()/str(identifier) or path.is_symlink():raise ValueError('Import ownership mismatch')
                 stored=stored or row['state']!='STAGING'
             if stored:
-                from app.cleanup import _delete_object
                 location = {field: row[field] for field in ('storage_backend','storage_bucket','storage_version','user_id')}
-                _delete_object(dict(location, storage_key=row['object_key']))
-                _delete_object(dict(location, storage_key=subtitle_key(row['user_id'], identifier)))
+                cleanup.delete_verified_object(dict(location, storage_key=row['object_key']))
+                cleanup.delete_verified_object(dict(location, storage_key=subtitle_key(row['user_id'], identifier)))
             path.unlink(missing_ok=True)
-            with connect() as connection:connection.execute('DELETE FROM input_imports WHERE id=%s',(identifier,))
+            with database.connect() as connection:connection.execute('DELETE FROM input_imports WHERE id=%s',(identifier,))
     except task_locks.LockBusy:
-        with connect() as connection:
+        with database.connect() as connection:
             connection.execute("UPDATE input_imports SET state='CLEANUP_REQUIRED',cleanup_error_code='PRODUCER_BUSY',expires_at=clock_timestamp() WHERE id=%s",(identifier,))
         return
     except Exception:
-        with connect() as connection:connection.execute("UPDATE input_imports SET state='CLEANUP_REQUIRED',cleanup_error_code='CLEANUP_FAILED',expires_at=now() WHERE id=%s",(identifier,))
+        with database.connect() as connection:connection.execute("UPDATE input_imports SET state='CLEANUP_REQUIRED',cleanup_error_code='CLEANUP_FAILED',expires_at=now() WHERE id=%s",(identifier,))
 
 def renew_import(identifier):
     maintenance.ensure_open()
-    with connect() as connection:
+    with database.connect() as connection:
         connection.execute("UPDATE input_imports SET expires_at=now()+interval '6 hours' WHERE id=%s AND state IN ('STAGING','STORING')",(identifier,))
         maintenance.ensure_open()
 
 def recover_staging():
     maintenance.ensure_open()
-    with connect() as connection:
+    with database.connect() as connection:
         rows=connection.execute('SELECT id,object_key,state FROM input_imports WHERE expires_at<=now()').fetchall()
     for row in rows:
         cleanup_import(row['id'],row['object_key'],staging_dir()/str(row['id']),row['state']!='STAGING',True)
-@asynccontextmanager
-async def lifespan(_app):
-    from app.deletion_control import replay_journal
-    if maintenance.ready():
-        try:await run_in_threadpool(replay_journal)
-        except maintenance.MaintenanceClosed:pass
-    async def loop():
-        while True:
-            try: await run_in_threadpool(recover_staging)
-            except Exception: pass
-            await asyncio.sleep(60)
-    task=asyncio.create_task(loop())
-    try: yield
-    finally:
-        task.cancel()
-        try: await task
-        except asyncio.CancelledError: pass
 
 def safe_filename(value):
     if len(value)>2048: raise media.InputError('INVALID_FILENAME','文件名无效。')
@@ -130,7 +112,7 @@ def safe_filename(value):
 def finish_import(user,identifier,key,path,info,name,cancelled,*,requested_model=QWEN_MODEL,deadline=None):
     maintenance.ensure_open()
     if cancelled.is_set(): raise media.InputError('IMPORT_CANCELLED','导入已中断。',499)
-    with connect() as connection:
+    with database.connect() as connection:
         if deadline is not None:
             connection.execute("SET LOCAL statement_timeout = '5s'")
         active_session(connection,user)
@@ -151,7 +133,7 @@ def finish_import(user,identifier,key,path,info,name,cancelled,*,requested_model
                     raise bilibili_import.failure('TIMEOUT')
                 object_store.put_bilibili_subtitles(subtitle_key(user.id, identifier), info['subtitle'])
         if cancelled.is_set(): raise media.InputError('IMPORT_CANCELLED','导入已中断。',499)
-        with connect() as connection:
+        with database.connect() as connection:
             if deadline is not None:
                 connection.execute("SET LOCAL statement_timeout = '5s'")
             ledger=connection.execute("SELECT * FROM input_imports WHERE id=%s AND state='STORING' AND expires_at>now() FOR UPDATE",(identifier,)).fetchone()
@@ -261,7 +243,6 @@ class URLInput(BaseModel):
 
 @router.post('/inputs/bilibili',status_code=201)
 async def import_bilibili(data:URLInput,request:Request,user:Principal=Depends(mutation_user)):
-    from app.preprocess import _run, PreprocessError
     from app.task_locks import producer
 
     maintenance.ensure_open()
@@ -298,7 +279,7 @@ async def import_bilibili(data:URLInput,request:Request,user:Principal=Depends(m
                 owner.cancel()
 
     def run_media(command, *, timeout, **options):
-        return _run(command,checkpoint=lambda:not cancelled.is_set() and time.monotonic()<deadline,
+        return run_media_command(command,checkpoint=lambda:not cancelled.is_set() and time.monotonic()<deadline,
                     timeout=max(.001,min(timeout,deadline-time.monotonic())),**options)
 
     async def wait_thread(function):

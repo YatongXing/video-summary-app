@@ -15,14 +15,16 @@ import time
 import wave
 
 from app.media import InputError, validate_media
+from app.media_exec import (
+    ASTATS_FILTER,
+    PreprocessError,
+    SAFE_MOV_WHITELIST,
+    check_media_checkpoint as _checkpoint,
+    is_digital_silence,
+    run_media_command as _run,
+)
 
 POLICY_VERSION = 'local-evidence-v1'
-
-
-class PreprocessError(Exception):
-    def __init__(self, code='PREPROCESS_FAILED', category='INTERNAL'):
-        self.code, self.category = code, category
-        super().__init__(code)
 
 
 @dataclass(frozen=True)
@@ -49,50 +51,6 @@ class PreparedMedia:
     limitations: tuple[str, ...]
     policy_version: str = POLICY_VERSION
     directory: Path = field(default=Path('.'), repr=False)
-
-
-def _checkpoint(checkpoint):
-    maintenance.ensure_open()
-    if checkpoint is None:
-        return
-    try:
-        if checkpoint() is False:
-            raise PreprocessError('PREPROCESS_CANCELLED')
-    except PreprocessError:
-        raise
-    except Exception:
-        raise PreprocessError('PREPROCESS_CANCELLED') from None
-
-
-def _run(command, *, checkpoint=None, timeout=3600, check=False,
-         capture_output=False, stdout=None, stderr=None, **kwargs):
-    """Drain output to private temporary files while polling cancellation."""
-    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
-        output = out if capture_output or stdout == subprocess.PIPE else stdout
-        errors = err if capture_output or stderr == subprocess.PIPE else stderr
-        _checkpoint(checkpoint)
-        from app.task_locks import inherited_fds
-        if os.name != 'nt':kwargs['pass_fds']=tuple(set(kwargs.get('pass_fds',())) | set(inherited_fds()))
-        process = subprocess.Popen(command, stdout=output, stderr=errors, **kwargs)
-        deadline = time.monotonic() + timeout
-        try:
-            while process.poll() is None:
-                _checkpoint(checkpoint)
-                if time.monotonic() >= deadline:
-                    raise PreprocessError('PREPROCESS_TIMEOUT')
-                time.sleep(.05)
-            _checkpoint(checkpoint)
-            out.seek(0); err.seek(0)
-            result = subprocess.CompletedProcess(command, process.returncode,
-                out.read() if output is out else None,
-                err.read() if errors is err else None)
-            if check and result.returncode:
-                raise subprocess.CalledProcessError(result.returncode, command)
-            return result
-        finally:
-            if process.poll() is None:
-                process.kill()
-                process.wait()
 
 
 def _finite(value, default=0.0):
@@ -127,8 +85,7 @@ def prepare_media(source_path, work_dir, checkpoint=None, *, max_frames=None) ->
         elif not parent.is_dir():
             raise PreprocessError('PREPROCESS_CANCELLED')
         owned = Path(tempfile.mkdtemp(prefix='evidence-', dir=parent))
-        probe = _run([os.getenv('FFPROBE_BIN', 'ffprobe'), '-v', 'error',
-            '-protocol_whitelist', 'file,pipe', '-format_whitelist', 'mov',
+        probe = _run([os.getenv('FFPROBE_BIN', 'ffprobe'), '-v', 'error', *SAFE_MOV_WHITELIST,
             '-show_entries', 'format=start_time:stream=index,codec_type,start_time,duration',
             '-of', 'json', str(source)], checkpoint=checkpoint,
             capture_output=True, check=True, timeout=min(120, timeout))
@@ -142,7 +99,7 @@ def prepare_media(source_path, work_dir, checkpoint=None, *, max_frames=None) ->
             interval = max(interval, info.duration_seconds / (max_frames - 1))
             width = min(width, 768)
         base = [os.getenv('FFMPEG_BIN', 'ffmpeg'), '-nostdin', '-v', 'info', '-xerror',
-            '-protocol_whitelist', 'file,pipe', '-format_whitelist', 'mov', '-threads', '2']
+            *SAFE_MOV_WHITELIST, '-threads', '2']
         # select and showinfo preserve actual selected frame PTS, including non-zero origins.
         filters = []
         scale = f"scale='min({width},iw)':-2"
@@ -190,7 +147,7 @@ def prepare_media(source_path, work_dir, checkpoint=None, *, max_frames=None) ->
                            f'duration={max(0.0, info.duration_seconds-start)},asetpts=PTS-STARTPTS')
                 if compressed:
                     # Measure the source channels before downmixing and AAC quantization.
-                    filters += ',astats=measure_perchannel=none:measure_overall=Peak_level+RMS_level'
+                    filters += ',' + ASTATS_FILTER
                     # A source packet can decode to more samples than its container duration.
                     # Reblock at the AAC frame size and repair only non-increasing PTS.
                     # Keep the samples and forward timestamps, including gaps.
@@ -200,10 +157,8 @@ def prepare_media(source_path, work_dir, checkpoint=None, *, max_frames=None) ->
                     '-ac', '1', '-ar', '16000', *codec, str(owned / f'audio-{index}.{extension}')]
             encoded = _run(command, checkpoint=checkpoint, capture_output=True, check=True, timeout=timeout)
             if compressed:
-                stats = re.findall(rb'astats[^\r\n]*? (Peak|RMS) level dB: (-inf|-?[0-9.]+)', encoded.stderr)
-                levels = {kind: float(level) for kind, level in stats}
                 # Skip only signals near the digital floor over the entire track.
-                silent_audio = levels.get(b'Peak', 0) <= -85 and levels.get(b'RMS', 0) <= -95
+                silent_audio = is_digital_silence(encoded.stderr)
             for index, start in enumerate(starts):
                 path = owned / f'audio-{index}.{extension}'
                 if compressed:

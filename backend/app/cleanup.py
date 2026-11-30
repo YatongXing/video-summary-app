@@ -11,7 +11,7 @@ import time
 from uuid import UUID
 from fastapi import HTTPException
 from botocore.exceptions import ClientError
-from app import tasks,object_store,task_locks
+from app import control_plane, maintenance, tasks, object_store, task_locks
 logger=logging.getLogger(__name__)
 _io_deadline=ContextVar('cleanup_io_deadline',default=None)
 class BudgetExhausted(Exception):pass
@@ -24,28 +24,35 @@ class CleanupFailure(Exception):
 def _audit(c,t,actor,reason,result,now):
     c.execute("INSERT INTO audit_events(actor_user_id,target_user_id,task_id,event_type,reason_code,result,retention_class,created_at) VALUES(%s,%s,%s,'TASK_DELETION',%s,%s,'DELETION_90D',%s)",(actor,t['user_id'],t['id'],reason,result,now))
 
+def record_deletion_audit(c,t,actor,reason,result,now):
+    return _audit(c,t,actor,reason,result,now)
+
 def _alert(c,j,code,now):
     inserted=c.execute("INSERT INTO cleanup_alerts(cleanup_job_id,task_id,user_id,alert_code,created_at) VALUES(%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING id",(j['id'],j['task_id'],j['user_id'],code,now)).fetchone()
     if inserted:logger.warning('cleanup_signal code=%s',code)
 
-def _receipt(c,j):
+def job_receipt(c,j):
     return {k:j[k] for k in ('id','task_id','status','started_at','online_completed_at','completed_at','job_version','attempt_count','consecutive_failures','next_attempt_at','blocked_reason','last_error_code')}
 
-def _locks(c,job_id):
+_receipt = job_receipt
+
+def lock_job(c,job_id):
     found=c.execute('SELECT task_id,user_id FROM cleanup_jobs WHERE id=%s',(job_id,)).fetchone()
     if not found:return None,None
-    tasks._user(c,found['user_id'])
+    tasks.lock_user(c,found['user_id'])
     t=c.execute('SELECT * FROM tasks WHERE id=%s FOR UPDATE',(found['task_id'],)).fetchone()
     j=c.execute('SELECT * FROM cleanup_jobs WHERE id=%s FOR UPDATE',(job_id,)).fetchone()
     return t,j
 
-def request_delete(task_id,user_id,reason='USER_DELETE',record=True,requested_at=None):
-    return _request_delete(task_id,user_id,reason,record,requested_at)
+_locks = lock_job
+
+def request_delete(task_id,user_id,reason='USER_DELETE',record=True,requested_at=None,owner=None):
+    return _request_delete(task_id,user_id,reason,record,requested_at,owner)
 
 def _request_delete(task_id,user_id,reason,record,requested_at,owner=None):
     if owner is None:maintenance.ensure_open()
     with (tasks.connect() if owner is None else nullcontext(owner)) as c:
-        tasks._user(c,user_id)
+        tasks.lock_user(c,user_id)
         t=c.execute('SELECT * FROM tasks WHERE id=%s AND user_id=%s FOR UPDATE',(task_id,user_id)).fetchone()
         if not t:raise HTTPException(404,'Task not found')
         if owner is None:maintenance.ensure_open()
@@ -72,7 +79,6 @@ def _request_delete(task_id,user_id,reason,record,requested_at,owner=None):
         if owner is None:maintenance.ensure_open()
         return result
 
-def list_jobs(*args,**kwargs):raise HTTPException(410,'Deletion history retired')
 def retry_job(*args,**kwargs):raise HTTPException(410,'Use controlled maintenance')
 
 def _purge_bodies_and_logs(c,t):
@@ -85,18 +91,17 @@ def _purge_bodies_and_logs(c,t):
     c.execute('UPDATE tasks SET display_filename=NULL,duration_seconds=NULL,bilibili_transcript=NULL,failure_category=NULL,failure_code=NULL,retry_count=0,cooldown_level=0,cooldown_until=NULL,started_at=NULL,finished_at=NULL,last_heartbeat_at=NULL WHERE id=%s',(tid,))
 
 def _progress(**values):
-    from app.deletion_control import _write
     io='active_io_started' in values
     p=task_locks.runtime()/('cleanup-io.json' if io else 'cleanup-progress.json')
     if io:
         if values.get('active_io_started') is None:values['last_io_completed']=time.time()
-        _write(p,values)
+        control_plane.atomic_write_json(p,values)
     else:
         old={}
         if p.exists():
             try:old=json.loads(p.read_text())
             except Exception:pass
-        _write(p,dict(old,**values))
+        control_plane.atomic_write_json(p,dict(old,**values))
 
 @contextmanager
 def io_activity(identifier=None):
@@ -111,15 +116,14 @@ def io_activity(identifier=None):
 
 def _rate():
     # All callers hold cleanup-global; retain pacing across processes/restarts.
-    from app.deletion_control import _write
     p=task_locks.runtime()/'s3-rate.json'
     try:previous=float(json.loads(p.read_text())['at']) if p.exists() else 0
     except Exception:raise CleanupFailure('CONFIG','RATE_CONTROL_UNREADABLE')
     delay=.1-(time.time()-previous)
     if delay>0:time.sleep(delay)
-    _write(p,{'at':time.time()})
+    control_plane.atomic_write_json(p,{'at':time.time()})
 
-def _s3call(client,method,**kw):
+def s3_call(client,method,**kw):
     maintenance.ensure_open()
     deadline=_io_deadline.get()
     if deadline is not None and time.monotonic()>=deadline:raise BudgetExhausted()
@@ -128,6 +132,8 @@ def _s3call(client,method,**kw):
     result=getattr(client,method)(**kw)
     maintenance.ensure_open()
     return result
+
+_s3call = s3_call
 
 def _multipart(client,bucket,key):
     def uploads():
@@ -146,7 +152,7 @@ def _multipart(client,bucket,key):
             if str(exc.response['Error']['Code'])!='NoSuchUpload':raise
     if next(uploads(),None) is not None:raise CleanupFailure('TRANSIENT','MULTIPART_REMAINS')
 
-def _delete_object(asset):
+def delete_verified_object(asset):
     bucket=asset['storage_bucket'];key=asset['storage_key'];version=asset['storage_version']
     if asset['storage_backend']!=object_store.backend_id() or not bucket or bucket!=object_store.bucket():raise CleanupFailure('CONFIG','BUCKET_UNCONFIRMED')
     if (not re.match(r'^(originals|derived|evaluation|evaluations|frames|audio|results|exports|cache|temp|annotations|failure-cases)/',key) and not(asset.get('asset_kind')=='BACKUP' and asset.get('cleanup_approved_at') and key.startswith('backups/'))) or '..' in key.split('/') or '\\' in key:raise CleanupFailure('UNSAFE','INVALID_ASSET_KEY')
@@ -175,15 +181,16 @@ def _delete_object(asset):
 def _physical(asset):
     maintenance.ensure_open()
     if asset['storage_backend'].startswith('WORKSPACE'):
-        from app.processing import _workspace_path,_remove_workspace
-        from app.processing import workspace_backend
-        if asset['storage_backend']!=workspace_backend():raise CleanupFailure('CONFIG','WORKSPACE_UNCONFIRMED')
-        path,_=_workspace_path(asset['storage_key'])
+        from app import processing
+        if asset['storage_backend']!=processing.workspace_backend():raise CleanupFailure('CONFIG','WORKSPACE_UNCONFIRMED')
+        path,_=processing.workspace_path(asset['storage_key'])
         if path.is_symlink():raise CleanupFailure('UNSAFE','WORKSPACE_LINK')
-        _remove_workspace(path)
+        processing.remove_workspace(path)
         if path.exists():raise CleanupFailure('TRANSIENT','WORKSPACE_REMAINS')
-    elif asset['storage_backend'].startswith('S3'):_delete_object(asset)
+    elif asset['storage_backend'].startswith('S3'):delete_verified_object(asset)
     else:raise CleanupFailure('UNSAFE','UNKNOWN_BACKEND')
+
+_delete_object = delete_verified_object
 
 def _classify(exc):
     if isinstance(exc,CleanupFailure):return exc.kind,exc.code
@@ -355,13 +362,13 @@ def run_once():
         c.execute("DELETE FROM audit_events WHERE retention_class='DELETION_90D' AND created_at<=%s",(now-timedelta(days=90),))
         c.execute("DELETE FROM audit_events a WHERE retention_class='TASK_30D' AND ((task_id IS NULL AND created_at<=%s) OR EXISTS(SELECT 1 FROM tasks t WHERE t.id=a.task_id AND t.created_at<=%s))",(now-timedelta(days=30),now-timedelta(days=30)))
         maintenance.ensure_open()
-    from app.deletion_control import prune_journal,_root,identity_ready
+    from app.deletion_control import prune_journal,identity_ready
     prune_journal(now)
     with tasks.connect() as c:
         old=c.execute("SELECT * FROM cleanup_jobs WHERE status='COMPLETED' AND completed_at<=%s",(now-timedelta(days=90),)).fetchall()
         for j in old:
             if not identity_ready() or not task_locks.producer_ready():continue
-            journal=_root()
+            journal=control_plane.optional_root()
             if journal and(journal/(str(j['task_id'])+'.json')).exists():continue
             _,fresh=_locks(c,j['id'])
             if not fresh or fresh['job_version']!=j['job_version'] or fresh['status']!='COMPLETED':continue

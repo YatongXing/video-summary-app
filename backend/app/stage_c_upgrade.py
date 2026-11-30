@@ -3,8 +3,7 @@ import argparse
 import hashlib
 import json
 
-from app import maintenance
-from app.auth import connect
+from app import database, maintenance
 from app.migrate import MIGRATIONS_DIR, run_migrations
 
 UPGRADES = ('013_bilibili_input.sql', '014_bilibili_evidence.sql')
@@ -19,7 +18,7 @@ def approved_migrations():
 
 def execute(apply):
     expected = approved_migrations()
-    with connect() as connection:
+    with database.connect() as connection:
         connection.execute("SET LOCAL lock_timeout = '5s'")
         connection.execute("SET LOCAL statement_timeout = '60s'")
         maintenance.require_owner(connection)

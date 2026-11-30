@@ -3,6 +3,7 @@ import argparse
 import json
 import os
 import re
+from app import control_plane, object_store
 from pathlib import Path
 import psycopg
 from psycopg import sql
@@ -31,20 +32,6 @@ def configuration():
     return dsns,parts,root
 
 
-def _create_new_bucket():
-    # Check existence only; never enumerate or adopt existing storage.
-    import boto3
-    from botocore.config import Config
-    from botocore.exceptions import ClientError
-    client=boto3.client('s3',endpoint_url=os.environ['S3_ENDPOINT_URL'],aws_access_key_id=os.environ['S3_ACCESS_KEY'],aws_secret_access_key=os.environ['S3_SECRET_KEY'],region_name='us-east-1',config=Config(connect_timeout=3,read_timeout=5,retries={'max_attempts':1},s3={'addressing_style':'path'}))
-    bucket=os.environ['S3_BUCKET']
-    try:client.head_bucket(Bucket=bucket)
-    except ClientError as exc:
-        if str(exc.response['Error']['Code']) not in ('404','NoSuchBucket','NotFound'):raise
-    else:raise ValueError('NEW_BUCKET_REQUIRED')
-    client.create_bucket(Bucket=bucket)
-
-
 def initialize():
     dsns,parts,root=configuration()
     init,maint,runtime=[x['user'] for x in parts]
@@ -52,7 +39,7 @@ def initialize():
         existing=c.execute("SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname NOT LIKE 'pg_%' AND n.nspname<>'information_schema' AND c.relkind IN ('r','p','v','m','S','f')").fetchone()[0]
         if existing:raise ValueError('NEW_EMPTY_DATABASE_REQUIRED')
         if c.execute('SELECT 1 FROM pg_roles WHERE rolname IN (%s,%s)',(maint,runtime)).fetchone():raise ValueError('NEW_ROLES_REQUIRED')
-        _create_new_bucket()
+        object_store.create_new_bucket()
         for p in parts[1:]:
             c.execute(sql.SQL('CREATE ROLE {} LOGIN PASSWORD {} NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS').format(sql.Identifier(p['user']),sql.Literal(p['password'])))
         database=c.execute('SELECT current_database()').fetchone()[0]
@@ -76,11 +63,11 @@ def initialize():
         if c.execute("SELECT rolsuper OR rolcreatedb OR rolcreaterole OR rolbypassrls FROM pg_roles WHERE rolname=current_user").fetchone()[0]:raise ValueError('UNSAFE_RUNTIME_ROLE')
     old=os.environ.get('DATABASE_URL');os.environ['DATABASE_URL']=dsns[1]
     try:
-        from app.deletion_control import initialize as journal_initialize,_write
+        from app.deletion_control import initialize as journal_initialize
         journal_initialize()
         identity=json.loads((root/'identity.json').read_text())
         runtime_path=root/'runtime';runtime_path.mkdir(mode=0o700)
-        _write(runtime_path/'producer-ready',identity)
+        control_plane.atomic_write_json(runtime_path/'producer-ready',identity)
         from app.maintenance import set_state
         with psycopg.connect(dsns[1],row_factory=dict_row) as c:set_state('CLOSED',connection=c)
     finally:

@@ -14,7 +14,3 @@ services:
       DASHSCOPE_API_KEY: ${VSA_S312_KEY:-}
       DASHSCOPE_BASE_URL: https://maas.qianwenaiapi.com/compatible-mode/v1
       QWEN_MODEL: qwen3.8-omni-flash
-      QWEN_OSS_REGION: ${VSA_S312_OSS_REGION:-}
-      QWEN_OSS_BUCKET: ${VSA_S312_OSS_BUCKET:-}
-      QWEN_OSS_ACCESS_KEY_ID: ${VSA_S312_OSS_ACCESS_KEY_ID:-}
-      QWEN_OSS_ACCESS_KEY_SECRET: ${VSA_S312_OSS_ACCESS_KEY_SECRET:-}

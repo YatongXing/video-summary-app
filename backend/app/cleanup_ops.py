@@ -6,7 +6,7 @@ import time
 from uuid import UUID
 import psycopg
 from psycopg.rows import dict_row
-from app import cleanup,tasks,task_locks,object_store
+from app import cleanup, control_plane, database, object_store, task_locks, tasks
 
 class OpsError(RuntimeError):
     def __init__(self,code,exit_code=2):self.code,self.exit_code=code,exit_code;super().__init__(code)
@@ -16,21 +16,14 @@ def status(job_id,connection=None):
         with tasks.connect() as c:return status(job_id,c)
     row=connection.execute('SELECT * FROM cleanup_jobs WHERE id=%s',(job_id,)).fetchone()
     if not row:raise OpsError('JOB_UNAVAILABLE')
-    return cleanup._receipt(connection,row)
+    return cleanup.job_receipt(connection,row)
 
 def health():
     try:
-        from pathlib import Path
-        root=Path(os.getenv('DELETION_JOURNAL_DIR','/var/lib/video-summary-app/deletion-control'))
-        directory=root/'runtime'
-        if not root.is_dir() or root.is_symlink() or not directory.is_dir() or directory.is_symlink():raise ValueError()
-        p=directory/'cleanup-progress.json'
-        if p.is_symlink():raise ValueError()
-        state=json.loads(p.read_text());now=time.time()
+        directory=control_plane.runtime_dir(default='/var/lib/video-summary-app/deletion-control', error_cls=ValueError)
+        state=control_plane.read_json_nosymlink(directory/'cleanup-progress.json', error_cls=ValueError);now=time.time()
         completed=state.get('last_loop_completed')
-        io_path=directory/'cleanup-io.json'
-        if io_path.is_symlink():raise ValueError()
-        io=json.loads(io_path.read_text());active=io.get('active_io_started')
+        io=control_plane.read_json_nosymlink(directory/'cleanup-io.json', error_cls=ValueError);active=io.get('active_io_started')
         completed=max(completed or 0,io.get('last_io_completed') or 0)
         healthy=bool(isinstance(completed,(float,int)) and 0<=now-completed<=60 and(active is None or 0<=now-active<=60))
         from app.deletion_control import identity_ready
@@ -49,9 +42,9 @@ def _maintenance(c):
 def retry(job_id,expected_version,reason='STORAGE_RECOVERED',connection=None):
     if reason!='STORAGE_RECOVERED' or type(expected_version)!=int or expected_version<0:raise OpsError('INVALID_ARGUMENT',3)
     if connection is None:
-        dsn=os.environ.get('MAINTENANCE_DATABASE_URL')
-        if not dsn:raise OpsError('MAINTENANCE_REQUIRED')
-        with psycopg.connect(dsn,row_factory=dict_row) as c:return retry(job_id,expected_version,reason,c)
+        with database.connect_maintenance() as c:
+            if c is None:raise OpsError('MAINTENANCE_REQUIRED')
+            return retry(job_id,expected_version,reason,c)
     c=connection
     with task_locks.cleanup_global():
         with c.transaction():
@@ -68,9 +61,9 @@ def retry(job_id,expected_version,reason='STORAGE_RECOVERED',connection=None):
             # Probe outside row locks. Never delete from a maintenance request.
             if assets:
                 client=object_store.cleanup_client()
-                cleanup._s3call(client,'head_bucket',Bucket=object_store.bucket())
-                if cleanup._s3call(client,'get_bucket_versioning',Bucket=object_store.bucket()).get('Status') in ('Enabled','Suspended'):raise OpsError('VERSION_UNCONFIRMED')
-            t,j=cleanup._locks(c,job_id)
+                cleanup.s3_call(client,'head_bucket',Bucket=object_store.bucket())
+                if cleanup.s3_call(client,'get_bucket_versioning',Bucket=object_store.bucket()).get('Status') in ('Enabled','Suspended'):raise OpsError('VERSION_UNCONFIRMED')
+            t,j=cleanup.lock_job(c,job_id)
             if j['job_version']!=expected_version:raise OpsError('VERSION_CONFLICT',5)
             if j['blocked_reason']!='CONFIG':raise OpsError('UNSAFE_RETRY')
             now=tasks.utcnow()
@@ -80,9 +73,9 @@ def retry(job_id,expected_version,reason='STORAGE_RECOVERED',connection=None):
             uid=os.getuid() if hasattr(os,'getuid') else -1
             if not identity:raise OpsError('CONTROL_UNKNOWN',4)
             evidence='STORAGE_RECOVERED:'+str(identity['deployment_id'])+':'+str(role)+':'+str(uid)
-            cleanup._audit(c,t,None,evidence,'REQUESTED',now)
+            cleanup.record_deletion_audit(c,t,None,evidence,'REQUESTED',now)
             # This is an instance/DB identity attestation, never a human operator ID.
-            return dict(cleanup._receipt(c,row),maintenance_role=actor,container_uid=os.getuid() if hasattr(os,'getuid') else None)
+            return dict(cleanup.job_receipt(c,row),maintenance_role=actor,container_uid=os.getuid() if hasattr(os,'getuid') else None)
 
 class SafeParser(argparse.ArgumentParser):
     def error(self,message):raise OpsError('INVALID_ARGUMENT',3)

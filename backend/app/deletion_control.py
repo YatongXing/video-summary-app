@@ -11,30 +11,11 @@ import os
 from pathlib import Path
 from uuid import UUID, uuid4
 from psycopg.rows import dict_row
-class JournalError(RuntimeError):
-    pass
+from app import control_plane, database
+from app.control_plane import JournalError
 
-from app import tasks
-
-
-def _root():
-    value=os.getenv('DELETION_JOURNAL_DIR')
-    return Path(value) if value else None
-
-
-def _write(path,value):
-    temporary=path.with_name(path.name+'.'+uuid4().hex+'.tmp')
-    try:
-        with temporary.open('x',encoding='utf-8') as target:
-            json.dump(value,target,ensure_ascii=True,sort_keys=True)
-            target.flush();os.fsync(target.fileno())
-        os.replace(temporary,path)
-        # Persist the directory entry on the Linux runtime volume as well.
-        if os.name!='nt':
-            descriptor=os.open(path.parent,os.O_RDONLY)
-            try:os.fsync(descriptor)
-            finally:os.close(descriptor)
-    finally:temporary.unlink(missing_ok=True)
+_root = control_plane.optional_root
+_write = control_plane.atomic_write_json
 
 
 def _instant(value):
@@ -48,7 +29,7 @@ def initialize():
     if root is None:return
     root.mkdir(parents=True,exist_ok=True,mode=0o700)
     identity=root/'identity.json'
-    with tasks.connect() as c:
+    with database.connect(bounded=True) as c:
         c.execute('SELECT pg_advisory_xact_lock(773509009)')
         stored=c.execute('SELECT deployment_id FROM deletion_control_state WHERE singleton').fetchone()
         try: external=json.loads(identity.read_text(encoding='utf-8')) if identity.exists() else None
@@ -67,7 +48,7 @@ def identity_ready(connection=None):
     if root is None:return True
     try:
         external=json.loads((root/'identity.json').read_text(encoding='utf-8'))
-        with (tasks.connect() if connection is None else nullcontext(connection)) as c:
+        with (database.connect(bounded=True) if connection is None else nullcontext(connection)) as c:
             with c.cursor(row_factory=dict_row) as cursor:
                 row=cursor.execute('SELECT deployment_id FROM deletion_control_state WHERE singleton').fetchone()
         return bool(row and external.get('deployment_id')==str(row['deployment_id']))
@@ -123,7 +104,7 @@ def _replay_journal(force, owner=None):
     root=_root()
     if root is None:return []
     if owner is None and not maintenance.required():initialize()
-    connect = tasks.connect if owner is None else lambda: nullcontext(owner)
+    connect = (lambda: database.connect(bounded=True)) if owner is None else lambda: nullcontext(owner)
     replayed=[];seen=set()
     for path in sorted(root.glob('*.json')):
         if path.name=='identity.json':continue
@@ -135,7 +116,7 @@ def _replay_journal(force, owner=None):
         if task is None:continue
         if str(task['user_id'])!=entry['user_id']:raise JournalError('Restored task owner does not match deletion journal')
         if force or task['deletion_requested_at'] is None:
-            cleanup._request_delete(entry['task_id'],entry['user_id'],'RESTORE_REPLAY',False,when,owner)
+            cleanup.request_delete(entry['task_id'],entry['user_id'],'RESTORE_REPLAY',False,when,owner=owner)
             if force:
                 with connect() as c:
                     c.execute("UPDATE media_assets SET cleanup_state='REGISTERED',deleted_at=NULL WHERE task_id=%s",(entry['task_id'],))
@@ -152,7 +133,7 @@ def _replay_journal(force, owner=None):
             check_gate()
         for task in remaining:
             if str(task['id']) not in seen:
-                cleanup._request_delete(task['id'],task['user_id'],'RESTORE_REPLAY',False,task['deletion_requested_at'],owner)
+                cleanup.request_delete(task['id'],task['user_id'],'RESTORE_REPLAY',False,task['deletion_requested_at'],owner=owner)
                 replayed.append(str(task['id']))
         # A snapshot must not revive an old session or revoked content consent.
         # Owners sign in and grant fresh task-specific access after restoration.
@@ -173,12 +154,12 @@ def prune_journal(now=None):
     root=_root()
     if root is None:return
     if not identity_ready():raise JournalError('Deletion identity unavailable')
-    now=now or tasks.utcnow()
+    now=now or datetime.now(timezone.utc)
     for path in root.glob('*.json'):
         if path.name=='identity.json':continue
         entry=_read(path)
         if now-_instant(entry['requested_at'])>=timedelta(days=90):
-            with tasks.connect() as c:
+            with database.connect(bounded=True) as c:
                 job=c.execute("SELECT status,completed_at FROM cleanup_jobs WHERE task_id=%s",(entry['task_id'],)).fetchone()
             if job and job['status']=='COMPLETED' and job['completed_at'] is not None and now-job['completed_at']>=timedelta(days=90):
                 maintenance.ensure_open()
@@ -188,7 +169,7 @@ def prune_journal(now=None):
 def cleanup_backups(task_id):
     # Compatibility entry; approval and all physical work share cleanup locks.
     from app.cleanup import process_job
-    with tasks.connect() as c:
+    with database.connect(bounded=True) as c:
         j=c.execute('SELECT id FROM cleanup_jobs WHERE task_id=%s',(task_id,)).fetchone()
     if not j:return 'PENDING'
     result=process_job(j['id'])
@@ -204,7 +185,7 @@ def main():
     if _root() is None:raise JournalError('An independent deletion journal must be configured')
     force=args.command=='restore'
     if force:
-        stamp=_instant(args.snapshot_created_at);age=tasks.utcnow()-stamp
+        stamp=_instant(args.snapshot_created_at);age=datetime.now(timezone.utc)-stamp
         if age<timedelta(0) or age>=timedelta(days=90):
             raise JournalError('Snapshot is outside the retained deletion journal window; cannot safely reopen it')
     from app import maintenance
