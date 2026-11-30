@@ -217,38 +217,68 @@ def test_unconfirmed_request_cleans_workspace_and_preserves_only_asr_uncertainty
     assert db.execute("SELECT count(*) FROM media_assets WHERE asset_kind='ASR_AUDIO_TRANSFER'").fetchone() == (0,)
 
 
-def test_legacy_asr_asset_recovers_with_switch_off(bridge, monkeypatch):
-    from app import qwen_cloud
+def test_qwen_local_video_uses_temp_oss_without_qwen_transfer(bridge, monkeypatch):
+    from app import qwen_adapter
+    from app.model_adapter import ModelResponse, TokenUsage
 
     db, context, uid, root, calls = bridge
-    upload_key = f'vsa-qwen/asr/{context.id}/{uuid4().hex}.wav'
-    objects = {upload_key, 'another-owner-object'}
-    delete_calls = []
+    db.execute('UPDATE tasks SET duration_seconds=1.0 WHERE id=%s', (context.id,))
+    adapter = qwen_adapter.QwenModelAdapter('sk-ws-synthetic-test')
+    seen = {}
 
-    class Cloud:
-        bucket = 'synthetic-asr'
-        backend = 'S3:' + 'b' * 64
+    def upload_video(path, filename, checkpoint):
+        checkpoint()
+        assert filename == 'private-name.mp4'
+        assert path.read_bytes()[:8][4:] == b'ftyp'
+        seen['uploaded'] = True
+        return 'oss://dashscope-instant/fixture/0123456789abcdef0123456789abcdef.mp4'
 
-        def remove(self, asset, checkpoint=None):
-            checkpoint()
-            assert asset['storage_key'] == upload_key
-            delete_calls.append(upload_key)
-            if len(delete_calls) == 1:
-                raise OSError('synthetic temporary removal failure')
-            objects.remove(upload_key)
+    def analyze(request, checkpoint=None, cancelled=None):
+        checkpoint()
+        seen['video_url'] = request.video_url
+        seen['open_video'] = request.open_video
+        candidate = {'language': 'zh', 'summary': 'ok', 'overview': 'ok', 'points': ['a', 'b', 'c'],
+                     'chapters': [{'timestamp_seconds': 0, 'title': 't'}],
+                     'key_events': [{'timestamp_seconds': 0, 'title': 't', 'description': 'd'}],
+                     'limitations': ['l']}
+        localized = {'zh': candidate, 'en': {**candidate, 'language': 'en'}}
+        return ModelResponse(candidate, (), 'req-qwen-temp', TokenUsage(10, 5),
+                             adapter.model_version, adapter.adapter_version, localized)
 
-    store = Cloud()
-    tasks.cancel_task(context.id, uid)
-    db.execute('''INSERT INTO media_assets(task_id,user_id,asset_kind,storage_key,storage_backend,storage_bucket)
-                  VALUES (%s,%s,'ASR_AUDIO_TRANSFER',%s,%s,%s)''',
-               (context.id, uid, upload_key, store.backend, store.bucket))
-    monkeypatch.setenv('DEEPSEEK_ENABLED', 'false')
-    monkeypatch.setattr(qwen_cloud.CloudVideoStore, 'from_environment', lambda: store)
-    processing.recover_workspaces()
-    assert db.execute("SELECT cleanup_state FROM media_assets WHERE asset_kind='ASR_AUDIO_TRANSFER'").fetchone() == ('REGISTERED',)
-    assert processing.recover_workspaces()
-    assert db.execute("SELECT cleanup_state FROM media_assets WHERE asset_kind='ASR_AUDIO_TRANSFER'").fetchone() == ('DELETED',)
-    assert objects == {'another-owner-object'} and delete_calls == [upload_key, upload_key]
+    monkeypatch.setattr(adapter, 'upload_video', upload_video)
+    monkeypatch.setattr(adapter, 'analyze', analyze)
+    response = processing.prepare_and_analyze(context, adapter)
+    assert seen == {
+        'uploaded': True,
+        'video_url': 'oss://dashscope-instant/fixture/0123456789abcdef0123456789abcdef.mp4',
+        'open_video': None,
+    }
+    assert response.request_id == 'req-qwen-temp'
+    assert db.execute('SELECT status,policy_version FROM model_calls').fetchone() == ('SUCCEEDED', 'qwen-temp-oss-video-v1')
+    assert db.execute("SELECT count(*) FROM media_assets WHERE asset_kind='QWEN_TRANSFER'").fetchone() == (0,)
+    assert not list(root.iterdir())
+
+
+def test_qwen_temp_upload_oversize_records_user_input_failure(bridge, monkeypatch):
+    from app import qwen_adapter
+
+    db, context, uid, root, calls = bridge
+    db.execute('UPDATE tasks SET duration_seconds=1.0 WHERE id=%s', (context.id,))
+    adapter = qwen_adapter.QwenModelAdapter('sk-ws-synthetic-test')
+
+    def fail_oversize(path, filename, checkpoint):
+        raise AdapterError('temp_upload_too_large')
+
+    monkeypatch.setattr(adapter, 'upload_video', fail_oversize)
+    with pytest.raises(AdapterError) as failure:
+        processing.prepare_and_analyze(context, adapter)
+    assert failure.value.kind == 'temp_upload_too_large'
+    assert db.execute('SELECT status,error_category,policy_version FROM model_calls').fetchone() == (
+        'FAILED', 'USER_INPUT', 'qwen-temp-oss-video-v1')
+    assert db.execute('SELECT status,failure_category,failure_code FROM tasks').fetchone() == (
+        'FAILED', 'USER_INPUT', 'MODEL_TEMP_UPLOAD_TOO_LARGE')
+    assert db.execute("SELECT count(*) FROM media_assets WHERE asset_kind='QWEN_TRANSFER'").fetchone() == (0,)
+    assert not list(root.iterdir())
 
 
 @pytest.mark.parametrize('interruption', ('cancel', 'lease_expired', 'maintenance'))

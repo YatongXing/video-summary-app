@@ -1,41 +1,41 @@
-"""No-network contract tests and an injectable response for the isolated Compose run."""
-import base64
-import hashlib
+"""No-network contract tests for Qwen temp-OSS video upload and inference."""
+from base64 import b64encode
+from datetime import datetime, timedelta, timezone
+from email import policy
+from email.parser import BytesParser
 import http.client
 import io
 import json
 import os
-import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
-from urllib.parse import parse_qs, urlsplit
-from uuid import uuid4
+import unittest
+from unittest.mock import patch
 
-from app.media import MAX_BYTES
 from app.model_adapter import AdapterError, ModelRequest
-from app.processing import _clean_cloud_asset
-from app.qwen_adapter import HOST, PATH, QwenModelAdapter
-from app.qwen_cloud import CloudVideoStore
+from app.qwen_adapter import HOST, MODEL, PATH, QwenModelAdapter
 from app.worker import _configured_processor
 
 
 KEY = 'sk-ws-synthetic-fixture'
-MEDIA = b'fixture-video-with-audio'
-CLOUD_HOST = 'fixture-bucket.oss-cn-hangzhou.aliyuncs.com'
+VIDEO_BYTES = b'\x00\x00\x00\x18ftypmp42' + b'synthetic-video' * 5000
+UPLOAD_HOST = 'dashscope-file-mgr.oss-cn-beijing.aliyuncs.com'
+UPLOAD_DIR = 'dashscope-instant/fixture/2026-11-30/probe'
+TEMP_URL = f'oss://{UPLOAD_DIR}/0123456789abcdef0123456789abcdef.mp4'
 TASK_ID = '10000000-0000-4000-8000-000000000001'
 REQUEST_ID = '20000000-0000-4000-8000-000000000002'
-PRIVATE_URL = f'https://{CLOUD_HOST}/vsa-qwen/video?X-Oss-Signature=secret-fixture'
 
 
-def stream_fixture():
+def stream_fixture(summary_extra=''):
     bilingual = {}
     for language in ('zh', 'en'):
-        words = '蓝色画面和合成音' if language == 'zh' else 'Blue picture and a tone'
-        bilingual[language] = dict(language=language, summary=words, overview=words,
+        words = ('蓝色画面和合成音' if language == 'zh' else 'Blue picture and a tone') + summary_extra
+        bilingual[language] = dict(
+            language=language, summary=words, overview=words,
             points=[words, words, words], chapters=[dict(timestamp_seconds=0, title=words)],
-            key_events=[dict(timestamp_seconds=1, title=words, description=words)], limitations=[words])
+            key_events=[dict(timestamp_seconds=1, title=words, description=words)], limitations=[words],
+        )
     output = json.dumps(bilingual)
     chunks = [
         dict(id='chatcmpl-fixture', choices=[dict(delta=dict(content=output[:100]))]),
@@ -45,6 +45,22 @@ def stream_fixture():
     return b''.join(b'data: ' + json.dumps(chunk).encode() + b'\n\n' for chunk in chunks) + b'data: [DONE]\n\n'
 
 
+def upload_policy(limit=1024**3, *, max_mb=1024, expires_in=300, host=UPLOAD_HOST, directory=UPLOAD_DIR):
+    expiration = datetime.now(timezone.utc) + timedelta(seconds=expires_in)
+    signed = {'expiration': expiration.isoformat(), 'conditions': [['content-length-range', 0, limit]]}
+    return {'data': {
+        'upload_host': 'https://' + host,
+        'upload_dir': directory,
+        'policy': b64encode(json.dumps(signed).encode()).decode(),
+        'signature': 'synthetic-signature',
+        'oss_access_key_id': 'synthetic-upload-id',
+        'x_oss_object_acl': 'private',
+        'x_oss_forbid_overwrite': 'true',
+        'expire_in_seconds': 300,
+        'max_file_size_mb': max_mb,
+    }}
+
+
 class Response(io.BytesIO):
     status = 200
 
@@ -52,8 +68,17 @@ class Response(io.BytesIO):
         return 'text/event-stream' if key.lower() == 'content-type' else default
 
 
+class JsonResponse(io.BytesIO):
+    def __init__(self, payload, status=200):
+        super().__init__(json.dumps(payload).encode())
+        self.status = status
+
+    def read1(self, size=-1):
+        return self.read(size)
+
+
 class MockTransport:
-    """Use only in tests. Any second request on this transport fails."""
+    """Use only in tests. Any second inference request on this transport fails."""
     def __init__(self, host, timeout):
         assert host == HOST and timeout > 0
         self.requests = 0
@@ -62,20 +87,11 @@ class MockTransport:
         self.requests += 1
         assert self.requests == 1 and method == 'POST' and path == PATH
         assert headers['Authorization'] == 'Bearer ' + KEY
+        assert headers.get('X-DashScope-OssResourceResolve') == 'enable'
+        assert TASK_ID.encode() not in body
         payload = json.loads(body)
-        media = payload['messages'][0]['content'][0]['video_url']['url']
-        digest = os.getenv('S3_11_FIXTURE_SHA256')
-        if os.getenv('S3_11_FIXTURE_CLOUD'):
-            assert media.startswith(f'https://{CLOUD_HOST}/vsa-qwen/')
-            assert media.endswith('?X-Oss-Signature=fixture')
-        else:
-            assert TASK_ID.encode() not in body
-            decoded = base64.b64decode(media.removeprefix('data:;base64,'), validate=True)
-            if digest:
-                assert hashlib.sha256(decoded).hexdigest() == digest
-            else:
-                assert decoded == MEDIA
-        assert payload['model'] == 'qwen3.8-omni-flash'
+        assert payload['messages'][0]['content'][0]['video_url']['url'] == TEMP_URL
+        assert payload['model'] == MODEL
         assert payload['reasoning_effort'] == 'none' and payload['enable_search'] is False
         assert payload['stream'] and payload['stream_options']['include_usage']
 
@@ -86,10 +102,67 @@ class MockTransport:
         pass
 
 
+class MockUploadTransport:
+    uploaded = None
+    last_part_filename = None
+    last_part_content_type = None
+    posts = 0
+
+    def __init__(self, host, timeout):
+        assert host in (HOST, UPLOAD_HOST) and timeout <= 8
+        self.host = host
+        self.reply = None
+
+    def request(self, method, path, body=None, headers=None):
+        headers = headers or {}
+        if self.host == HOST:
+            assert method == 'GET'
+            assert path == f'/api/v1/uploads?action=getPolicy&model={MODEL}'
+            assert headers['Authorization'] == 'Bearer ' + KEY
+            self.reply = JsonResponse(upload_policy())
+            return
+        type(self).posts += 1
+        assert method == 'POST' and path == '/' and set(headers) == {'Content-Type', 'Content-Length'}
+        chunks = list(body)
+        assert len(chunks) > 2 and all(len(chunk) <= 65536 for chunk in chunks)
+        contents = b''.join(chunks)
+        assert int(headers['Content-Length']) == len(contents)
+        message = BytesParser(policy=policy.default).parsebytes(
+            ('Content-Type: ' + headers['Content-Type'] + '\r\n\r\n').encode() + contents)
+        parts = list(message.iter_parts())
+        fields = {part.get_param('name', header='Content-Disposition'): part.get_payload(decode=True).decode()
+                  for part in parts[:-1]}
+        assert fields['OSSAccessKeyId'] == 'synthetic-upload-id'
+        assert fields['Signature'] == 'synthetic-signature'
+        assert fields['x-oss-object-acl'] == 'private'
+        assert fields['x-oss-forbid-overwrite'] == 'true'
+        assert fields['key'].startswith(UPLOAD_DIR + '/')
+        file_part = parts[-1]
+        assert file_part.get_payload(decode=True) == VIDEO_BYTES
+        type(self).last_part_filename = file_part.get_filename()
+        type(self).last_part_content_type = file_part.get_content_type()
+        type(self).uploaded = 'oss://' + fields['key']
+        self.reply = Response(b'')
+
+    def getresponse(self):
+        return self.reply
+
+    def close(self):
+        pass
+
+
 class QwenTests(unittest.TestCase):
     def setUp(self):
         self.adapter = QwenModelAdapter(KEY)
-        self.request = ModelRequest(3, (), open_video=lambda: io.BytesIO(MEDIA), task_id=TASK_ID)
+        self.request = ModelRequest(3, (), video_url=TEMP_URL, task_id=TASK_ID)
+        temp_dir = TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
+        self.video_path = Path(temp_dir.name) / 'sample.mp4'
+        self.video_path.write_bytes(VIDEO_BYTES)
+        MockUploadTransport.uploaded = None
+        MockUploadTransport.last_part_filename = None
+        MockUploadTransport.last_part_content_type = None
+        MockUploadTransport.posts = 0
 
     def test_bilingual_video_and_usage(self):
         with patch('app.qwen_adapter.http.client.HTTPSConnection', MockTransport):
@@ -98,6 +171,92 @@ class QwenTests(unittest.TestCase):
         self.assertEqual(result.request_id, 'chatcmpl-fixture')
         self.assertEqual(result.usage.input_tokens, 270)
         self.assertEqual(result.usage.output_tokens, 21)
+
+    def test_upload_video_mp4_and_mov_temp_oss(self):
+        for filename, expected_name, expected_mime, expected_ext in (
+            ('clip.mp4', 'video.mp4', 'video/mp4', '.mp4'),
+            ('clip.MOV', 'video.mov', 'video/quicktime', '.mov'),
+        ):
+            with self.subTest(filename=filename), patch('http.client.HTTPSConnection', MockUploadTransport):
+                uri = self.adapter.upload_video(self.video_path, filename, lambda: True)
+            self.assertEqual(uri, MockUploadTransport.uploaded)
+            self.assertTrue(uri.endswith(expected_ext))
+            self.assertEqual(MockUploadTransport.last_part_filename, expected_name)
+            self.assertEqual(MockUploadTransport.last_part_content_type, expected_mime)
+
+    def test_upload_video_rejects_oversize_untrusted_and_cancelled(self):
+        for policy_doc, kind in (
+            (upload_policy(len(VIDEO_BYTES) - 1, max_mb=1), 'temp_upload_too_large'),
+            (upload_policy(host='example.invalid'), 'invalid_response'),
+            (upload_policy(directory='other-prefix/fixture'), 'invalid_response'),
+        ):
+            with self.subTest(kind=kind), \
+                    patch('app.qianwen_temp_upload.fetch_policy', return_value=policy_doc), \
+                    patch('http.client.HTTPSConnection') as transport:
+                with self.assertRaises(AdapterError) as raised:
+                    self.adapter.upload_video(self.video_path, 'video.mp4', lambda: True)
+                self.assertEqual(raised.exception.kind, kind)
+                transport.assert_not_called()
+
+        with patch('http.client.HTTPSConnection') as transport:
+            with self.assertRaises(AdapterError) as cancelled:
+                self.adapter.upload_video(self.video_path, 'video.mp4', lambda: False)
+            self.assertEqual(cancelled.exception.kind, 'cancelled')
+            transport.assert_not_called()
+
+    def test_upload_video_refreshes_expired_policy_once(self):
+        class Expired(io.BytesIO):
+            status = 403
+
+        class ExpiringUploadTransport(MockUploadTransport):
+            def request(self, method, path, body=None, headers=None):
+                super().request(method, path, body, headers)
+                if self.host == UPLOAD_HOST and type(self).posts == 1:
+                    self.reply = Expired(b'<Error><Message>Invalid according to Policy: Policy expired.</Message></Error>')
+
+        with patch('http.client.HTTPSConnection', ExpiringUploadTransport):
+            uri = self.adapter.upload_video(self.video_path, 'video.mp4', lambda: True)
+        self.assertEqual(uri, ExpiringUploadTransport.uploaded)
+        self.assertEqual(ExpiringUploadTransport.posts, 2)
+
+    def test_upload_video_lost_response_is_never_replayed(self):
+        class LostResponse(MockUploadTransport):
+            def getresponse(self):
+                if self.host == UPLOAD_HOST:
+                    raise TimeoutError
+                return super().getresponse()
+
+        with patch('http.client.HTTPSConnection', LostResponse):
+            with self.assertLogs('app.qianwen_temp_upload', 'WARNING'), self.assertRaises(AdapterError) as raised:
+                self.adapter.upload_video(self.video_path, 'video.mp4', lambda: True)
+        self.assertEqual(raised.exception.kind, 'timeout')
+        self.assertEqual(LostResponse.posts, 1)
+
+    def test_rejects_inline_open_video_and_untrusted_video_url(self):
+        invalid_requests = (
+            ModelRequest(3, (), open_video=lambda: io.BytesIO(VIDEO_BYTES), task_id=TASK_ID),
+            ModelRequest(3, (), video_url='https://example.invalid/vsa-qwen/video.mp4', task_id=TASK_ID),
+            ModelRequest(3, (), video_url='oss://other-bucket/video.mp4', task_id=TASK_ID),
+        )
+        with patch('app.qwen_adapter.http.client.HTTPSConnection') as transport:
+            for req in invalid_requests:
+                with self.subTest(req=req), self.assertRaises(AdapterError) as raised:
+                    self.adapter.analyze(req, lambda: True)
+                self.assertEqual(raised.exception.kind, 'input')
+            with self.assertRaises(AdapterError) as cancelled:
+                self.adapter.analyze(self.request, lambda: False)
+            self.assertEqual(cancelled.exception.kind, 'cancelled')
+            transport.assert_not_called()
+
+    def test_rejects_leaked_temp_oss_path_in_output(self):
+        class Leaked(MockTransport):
+            def getresponse(self):
+                return Response(stream_fixture(' oss://dashscope-instant/fixture/leak.mp4'))
+
+        with patch('app.qwen_adapter.http.client.HTTPSConnection', Leaked):
+            with self.assertRaises(AdapterError) as raised:
+                self.adapter.analyze(self.request)
+        self.assertEqual(raised.exception.kind, 'invalid_response')
 
     def test_truncated_response_preserves_usage(self):
         class Truncated(MockTransport):
@@ -108,17 +267,6 @@ class QwenTests(unittest.TestCase):
                 self.adapter.analyze(self.request)
         self.assertEqual(raised.exception.kind, 'invalid_response')
         self.assertEqual(raised.exception.usage.input_tokens, 270)
-
-    def test_over_limit_or_cancellation_never_connects(self):
-        self.adapter.max_inline_video_bytes = len(MEDIA) - 1
-        with patch('app.qwen_adapter.http.client.HTTPSConnection') as transport:
-            with self.assertRaises(AdapterError) as oversized:
-                self.adapter.analyze(self.request)
-            with self.assertRaises(AdapterError) as cancelled:
-                self.adapter.analyze(self.request, lambda: False)
-            transport.assert_not_called()
-        self.assertEqual(oversized.exception.kind, 'inline_video_too_large')
-        self.assertEqual(cancelled.exception.kind, 'cancelled')
 
     def test_provider_statuses_do_not_retry(self):
         for status, kind in ((401, 'auth'), (429, 'rate_limit'), (413, 'input'), (503, 'unavailable')):
@@ -142,12 +290,12 @@ class QwenTests(unittest.TestCase):
             connection.assert_called_once()
         self.assertEqual(len(logs.output), 1)
         self.assertNotIn(KEY, logs.output[0])
-        self.assertNotIn(PRIVATE_URL, logs.output[0])
+        self.assertNotIn(TEMP_URL, logs.output[0])
         self.assertNotIn('private fixture content', logs.output[0])
         return raised.exception, json.loads(logs.output[0].split('QWEN_CALL_FAILED ', 1)[1])
 
     def test_http_failure_records_status_known_code_and_body_request_id(self):
-        class JsonResponse(Response):
+        class JsonFailureResponse(Response):
             status = 503
 
             def getheader(self, key, default=''):
@@ -155,8 +303,8 @@ class QwenTests(unittest.TestCase):
 
         class JsonFailure(MockTransport):
             def getresponse(self):
-                return JsonResponse(json.dumps({
-                    'error': {'code': 'ServiceUnavailable', 'message': f'{KEY} {PRIVATE_URL} private fixture content'},
+                return JsonFailureResponse(json.dumps({
+                    'error': {'code': 'ServiceUnavailable', 'message': f'{KEY} {TEMP_URL} private fixture content'},
                     'request_id': REQUEST_ID,
                 }).encode())
 
@@ -170,22 +318,15 @@ class QwenTests(unittest.TestCase):
         self.assertEqual(entry['stage'], 'http_error')
         self.assertGreaterEqual(entry['elapsed_ms'], 0)
 
-    def test_stream_failure_records_oss_download_error_without_signed_url(self):
+    def test_stream_failure_records_temp_oss_error_without_url(self):
         class StreamFailure(MockTransport):
-            def request(self, method, path, body, headers):
-                self.requests += 1
-                assert TASK_ID.encode() not in body
-                self.payload = json.loads(body)
-                assert self.payload['messages'][0]['content'][0]['video_url']['url'] == PRIVATE_URL
-
             def getresponse(self):
-                data = {'error': {'code': 'InvalidURL.Timeout', 'message': PRIVATE_URL, 'requestId': REQUEST_ID}}
+                data = {'error': {'code': 'InvalidURL.Timeout', 'message': TEMP_URL, 'requestId': REQUEST_ID}}
                 return Response(b'data: ' + json.dumps(data).encode() + b'\n\n')
 
-        self.adapter.cloud = SimpleNamespace(host=CLOUD_HOST)
-        error, entry = self.failure_log(StreamFailure, ModelRequest(3, (), video_url=PRIVATE_URL, task_id=TASK_ID))
+        error, entry = self.failure_log(StreamFailure)
         self.assertEqual(error.kind, 'unavailable')
-        self.assertEqual(entry['input_mode'], 'oss')
+        self.assertEqual(entry['input_mode'], 'temp_oss')
         self.assertEqual(entry['stage'], 'stream_error')
         self.assertEqual(entry['http_status'], 200)
         self.assertEqual(entry['provider_code'], 'InvalidURL.Timeout')
@@ -194,7 +335,7 @@ class QwenTests(unittest.TestCase):
     def test_error_envelope_omits_unrecognized_codes_and_untrusted_identifiers(self):
         class Untrusted(MockTransport):
             def getresponse(self):
-                payload = {'id': KEY, 'error': {'code': PRIVATE_URL, 'message': 'private fixture content'}}
+                payload = {'id': KEY, 'error': {'code': TEMP_URL, 'message': 'private fixture content'}}
                 return Response(b'data: ' + json.dumps(payload).encode() + b'\n\n')
 
         error, entry = self.failure_log(Untrusted)
@@ -205,7 +346,7 @@ class QwenTests(unittest.TestCase):
     def test_disconnect_while_waiting_for_headers_has_no_http_status(self):
         class Disconnected(MockTransport):
             def getresponse(self):
-                raise http.client.RemoteDisconnected(f'{KEY} {PRIVATE_URL}')
+                raise http.client.RemoteDisconnected(f'{KEY} {TEMP_URL}')
 
         error, entry = self.failure_log(Disconnected)
         self.assertEqual(error.kind, 'unavailable')
@@ -214,7 +355,7 @@ class QwenTests(unittest.TestCase):
         self.assertIsNone(entry['http_status'])
         self.assertIsNone(entry['request_id'])
 
-    def test_mode_requires_both_switches_and_valid_key(self):
+    def test_mode_requires_both_switches_and_valid_key_without_oss_env(self):
         with patch.dict(os.environ, {'WORKER_PROCESSOR_MODE': 'qwen', 'MODEL_CALLS_ENABLED': 'false'}, clear=True):
             with self.assertRaises(ValueError):
                 _configured_processor()
@@ -230,99 +371,6 @@ class QwenTests(unittest.TestCase):
             with patch('app.pipeline.run_pipeline') as pipeline:
                 _configured_processor()(SimpleNamespace(task={}))
                 self.assertIsNone(pipeline.call_args.kwargs['adapter'])
-
-
-class MockCloudStore:
-    host = CLOUD_HOST
-    bucket = 'fixture-bucket'
-    backend = 'S3:' + 'f' * 64
-
-    def check_bucket(self):
-        pass
-
-    def asset_key(self, task_id, filename):
-        return f'vsa-qwen/{task_id}/{uuid4().hex}.mp4'
-
-    def upload(self, path, key, checkpoint):
-        checkpoint()
-        assert hashlib.sha256(path.read_bytes()).hexdigest() == os.environ['S3_11_FIXTURE_SHA256']
-        return f'https://{self.host}/{key}?X-Oss-Signature=fixture'
-
-    def remove(self, asset):
-        assert asset['storage_key'].startswith(f"vsa-qwen/{asset['task_id']}/")
-        assert asset['storage_bucket'] == self.bucket and asset['storage_backend'] == self.backend
-
-
-class CloudTests(unittest.TestCase):
-    def setUp(self):
-        self.store = CloudVideoStore('cn-hangzhou', 'fixture-bucket', 'fixture-id', 'fixture-secret')
-        self.task_id = uuid4()
-        self.key = self.store.asset_key(self.task_id, 'video.mov')
-        gate = patch.dict(os.environ, {'MAINTENANCE_GATE_REQUIRED': 'false'})
-        gate.start()
-        self.addCleanup(gate.stop)
-
-    def test_signs_get_for_two_gb_without_loading_file_into_memory(self):
-        def upload(request, path):
-            self.assertEqual(request.content_length, MAX_BYTES)
-            self.assertEqual(request.acl, 'private')
-            self.assertEqual(request.content_type, 'video/quicktime')
-            self.assertEqual(Path(path).stat().st_size, MAX_BYTES)
-
-        with TemporaryDirectory() as temp, patch.object(self.store.client, 'put_object_from_file', side_effect=upload):
-            path = Path(temp) / 'sparse'
-            with path.open('wb') as stream:
-                stream.truncate(MAX_BYTES)
-            parsed = urlsplit(self.store.upload(path, self.key, lambda: True))
-        self.assertEqual(parsed.netloc, CLOUD_HOST)
-        self.assertEqual(parsed.path, '/' + self.key)
-        query = parse_qs(parsed.query)
-        self.assertIn(int(query['x-oss-expires'][0]), (899, 900))
-        self.assertIn('x-oss-signature', query)
-
-    def test_refuses_public_versioned_and_unprotected_buckets(self):
-        self.store.client = Mock()
-        client = self.store.client
-        client.get_bucket_versioning.return_value.version_status = None
-        client.get_bucket_acl.return_value.acl = 'private'
-        public_access = SimpleNamespace(block_public_access=True)
-        client.get_bucket_public_access_block.return_value.public_access_block_configuration = public_access
-        rule = SimpleNamespace(status='Enabled', prefix='vsa-qwen/', tags=None, filter=None,
-                               expiration=SimpleNamespace(days=1))
-        client.get_bucket_lifecycle.return_value.lifecycle_configuration.rules = [rule]
-        self.store.check_bucket()
-        for obj, field, value in ((rule.expiration, 'days', 2),
-                                  (public_access, 'block_public_access', False),
-                                  (client.get_bucket_acl.return_value, 'acl', 'public-read'),
-                                  (client.get_bucket_versioning.return_value, 'version_status', 'Suspended')):
-            with patch.object(obj, field, value), self.assertRaises(ValueError):
-                self.store.check_bucket()
-
-    def test_delete_confirms_absence_and_refuses_another_task(self):
-        self.store.client = Mock()
-        self.store.client.get_bucket_versioning.return_value.version_status = None
-        error = self.store.oss.exceptions.ServiceError(
-            status_code=404, code='NoSuchKey', request_id='', message='', ec='', timestamp='', request_target='')
-        self.store.client.head_object.side_effect = self.store.oss.exceptions.OperationError(name='HeadObject', error=error)
-        asset = dict(task_id=self.task_id, storage_key=self.key, storage_bucket=self.store.bucket,
-                     storage_backend=self.store.backend, storage_version=None)
-        self.store.remove(asset)
-        with self.assertRaises(ValueError):
-            self.store.remove(dict(asset, task_id=uuid4()))
-        self.store.client.delete_object.assert_called_once()
-        self.assertEqual(self.store.client.get_bucket_versioning.call_count, 2)
-
-    def test_failed_cleanup_keeps_locator_for_recovery(self):
-        cloud = Mock()
-        cloud.remove.side_effect = (OSError('simulated outage'), None)
-        asset = {'id': uuid4()}
-        with patch('app.processing.tasks.connect') as connect:
-            with self.assertLogs('app.processing', level='WARNING'):
-                self.assertFalse(_clean_cloud_asset(asset, cloud))
-            connect.assert_not_called()
-            self.assertTrue(_clean_cloud_asset(asset, cloud))
-            connection = connect.return_value.__enter__.return_value
-            self.assertEqual(connection.execute.call_args.args[1], (asset['id'],))
 
 
 if __name__ == '__main__':

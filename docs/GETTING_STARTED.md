@@ -226,7 +226,7 @@ VSA_S312_KEY=replace_with_your_authorized_key
 VSA_S312_TIMEOUT=600
 ```
 
-要在下一次导入时选择 DeepSeek，将 `VSA_S312_DEEPSEEK_ENABLED` 设为 `true`。如果需要 Qwen 大视频转存，在同一个文件设置 `VSA_S312_OSS_REGION`、`VSA_S312_OSS_BUCKET`、`VSA_S312_OSS_ACCESS_KEY_ID` 和 `VSA_S312_OSS_ACCESS_KEY_SECRET`，使用独立私有 OSS 桶及最小权限。 `WP07_OBJECT_*` 仍是本地 RustFS 凭据。[千问与 OSS 配置](guides/QWEN_OSS.md)
+要在下一次导入时选择 DeepSeek，将 `VSA_S312_DEEPSEEK_ENABLED` 设为 `true`。Qwen 本地视频与 DeepSeek 音轨均复用千问平台临时 OSS，无需配置私有阿里云 OSS 桶。`WP07_OBJECT_*` 仍是本地 RustFS 凭据。[千问临时传输指南](guides/QWEN_OSS.md)
 
 保存后重新加载 API 和 Worker，确认就绪，再新建任务验证真实模式。恢复离线时将模式设为 `offline`，两项模型开关设为 `false`，移除模型与 OSS 密钥后执行同一组命令。
 

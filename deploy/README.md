@@ -74,9 +74,9 @@ powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\deploy\Update-Vs
 
 **反馈与凭据。** 阶段 B 的 S3-12 启动器从仓库根 `.env` 将模型和 OSS 配置传给 Worker，将 `SUPPORT_EMAIL` 单独传给 API。留空关闭反馈入口，省略会保留已运行 API 的地址，API 仅公开合法的邮件地址。数据库和 RustFS 凭据由仓库外 `compose.env` 提供。012 更新器从 API 的 Compose 标签定位该文件，也可用 `-PrivateEnvPath` 指定。以交付包清单核验启动器和配方。
 
-**DeepSeek 配置。** 标准入口 `Update-VsaLocal.ps1` 读取交付包清单的布尔值 `default_deepseek_enabled`，为正式包自动传入 `-EnableDeepSeek`，由启动器同时配置 API 和 Worker。当时的阶段 B 正式包和 012 回退包均为 `true`。入口使用仓库根 `.env` 作为 `-ModelEnvPath`。Qwen、DeepSeek 和 ASR 使用 Worker 的 `DASHSCOPE_API_KEY` 和千问兼容地址。DeepSeek 临时上传无需专用桶，自有 OSS 配置仍用于 Qwen 大视频与历史音轨清理。
+**DeepSeek 配置。** 标准入口 `Update-VsaLocal.ps1` 读取交付包清单的布尔值 `default_deepseek_enabled`，为正式包自动传入 `-EnableDeepSeek`，由启动器同时配置 API 和 Worker。当时的阶段 B 正式包和 012 回退包均为 `true`。入口使用仓库根 `.env` 作为 `-ModelEnvPath`。Qwen、DeepSeek 和 ASR 使用 Worker 的 `DASHSCOPE_API_KEY` 和千问兼容地址。新版统一临时上传方案使 Qwen 本地视频与 DeepSeek 音轨一样直接走平台临时 OSS，不再依赖用户自有私有 OSS 桶（正式实例镜像升级后即可移除历史 `QWEN_OSS_*` 参数）。
 
-**摘要等待与处置。** `DEEPSEEK_SUMMARY_TIMEOUT_SECONDS` 接受 1–3600 整数，默认 3600 秒，由 Worker 与 HTTP 读取共用。发布条件及传输实现见[架构说明](../docs/ARCHITECTURE.md#4-输入模型与输出流程)。断流或超时保留未知提交状态；账本仍为 `SUMMARY_SUBMITTING` 时，先按供应商调用记录和用量对账。`MODEL_OUTPUT_TRUNCATED` 表示供应商明确截断；`MODEL_INVALID_RESPONSE` 可用脱敏原因和请求 ID 摘要排查。平台临时音轨自然到期，与自有 OSS 清理及供应商处理副本保留分别处理。
+**摘要等待与处置。** `DEEPSEEK_SUMMARY_TIMEOUT_SECONDS` 接受 1–3600 整数，默认 3600 秒，由 Worker 与 HTTP 读取共用。发布条件及传输实现见[架构说明](../docs/ARCHITECTURE.md#4-输入模型与输出流程)。断流或超时保留未知提交状态；账本仍为 `SUMMARY_SUBMITTING` 时，先按供应商调用记录和用量对账。`MODEL_OUTPUT_TRUNCATED` 表示供应商明确截断；`MODEL_INVALID_RESPONSE` 可用脱敏原因和请求 ID 摘要排查。平台临时视频与临时音轨均由供应商 48 小时自然到期清理，与供应商处理副本保留分别处理。
 
 ## 维护门禁与故障恢复
 

@@ -1,4 +1,4 @@
-"""Qianwen AI Chat Completions with inline or private staged video."""
+"""Qianwen AI Chat Completions with DashScope temporary OSS video or evidence."""
 import base64
 import http.client
 import json
@@ -21,9 +21,7 @@ HOST = 'maas.qianwenaiapi.com'
 PATH = '/compatible-mode/v1/chat/completions'
 BASE_URL = f'https://{HOST}/compatible-mode/v1'
 MODEL = 'qwen3.8-omni-flash'
-DATA_PREFIX = 'data:;base64,'
-# Stay below the documented 10 MB encoded-video boundary, including the prefix.
-MAX_INLINE_VIDEO_BYTES = ((10_000_000 - len(DATA_PREFIX) - 1) // 4) * 3
+TEMP_OSS_PATTERN = r'oss://dashscope-instant(?:/[A-Za-z0-9_-]+)+/[0-9a-f]{32}\.(?:mp4|mov)'
 VISUAL_WRITE_BYTES_PER_SECOND = 96 * 1024
 VISUAL_WRITE_GRACE_SECONDS = 5
 VISUAL_WRITE_SLICE = 64 * 1024
@@ -148,14 +146,14 @@ def _interrupt_stream_read(sock, cancelled, deadline):
 
 class QwenModelAdapter:
     model_version = MODEL
-    adapter_version = 'qwen-video-v2'
+    adapter_version = 'qwen-video-v3'
     prompt_version = 'qwen-bilingual-v2'
-    max_inline_video_bytes = MAX_INLINE_VIDEO_BYTES
+    local_video_mode = 'temp_oss'
     max_summary_images = 250
     visual_batch_bytes = 4 * 1024 * 1024
     max_summary_bytes = 45 * 1024 * 1024
 
-    def __init__(self, api_key, cloud=None):
+    def __init__(self, api_key):
         key = api_key.strip()
         prefix = 'sk-ws-' if key.startswith('sk-ws-') else 'sk-'
         if key.startswith('sk-sp-') or not key.startswith(prefix) or not re.fullmatch(
@@ -163,29 +161,21 @@ class QwenModelAdapter:
         ):
             raise ValueError('A Qianwen pay-as-you-go API key is required')
         self._api_key = key
-        self.cloud = cloud
 
     @classmethod
     def from_environment(cls):
         if os.getenv('DASHSCOPE_BASE_URL', BASE_URL).rstrip('/') != BASE_URL or os.getenv('QWEN_MODEL', MODEL) != MODEL:
             raise ValueError('Unsupported Qianwen endpoint or model')
-        from app.qwen_cloud import CloudVideoStore
-        return cls(os.getenv('DASHSCOPE_API_KEY', ''), CloudVideoStore.from_environment())
+        return cls(os.getenv('DASHSCOPE_API_KEY', ''))
 
-    def _inline_url(self, open_video, check):
-        video = bytearray()
-        with open_video() as stream:
-            while True:
-                check()
-                chunk = stream.read(min(1024 * 1024, self.max_inline_video_bytes - len(video) + 1))
-                if not chunk:
-                    break
-                video.extend(chunk)
-                if len(video) > self.max_inline_video_bytes:
-                    raise AdapterError('inline_video_too_large')
-        if not video:
-            raise AdapterError('input')
-        return DATA_PREFIX + base64.b64encode(video).decode('ascii')
+    def upload_video(self, path, filename, checkpoint):
+        from app.qianwen_temp_upload import fetch_policy, upload_video
+        return upload_video(
+            path,
+            filename,
+            lambda check: fetch_policy(HOST, self._api_key, MODEL, check),
+            checkpoint,
+        )
 
     def summary_payload(self, request, *, video_url=None):
         duration = request.duration_seconds
@@ -248,8 +238,8 @@ class QwenModelAdapter:
     def analyze(self, request, checkpoint=None, *, cancelled=None, deadline=None):
         duration = request.duration_seconds
         evidence_input = bool(request.transcript or request.frames or request.batch_summaries)
-        video_input = request.open_video is not None or request.video_url is not None
-        if (evidence_input == video_input or (request.open_video is not None and request.video_url is not None)
+        video_input = request.video_url is not None
+        if (request.open_video is not None or evidence_input == video_input
                 or request.batch_summaries and (request.frames or request.transcript)
                 or any(not frame.sampled_seconds for frame in request.frames)
                 or not math.isfinite(duration) or not 0 < duration <= MAX_DURATION
@@ -266,9 +256,7 @@ class QwenModelAdapter:
                 raise AdapterError('timeout')
 
         video_url = request.video_url
-        if video_url is None and video_input:
-            video_url = self._inline_url(request.open_video, check)
-        elif video_url is not None and (self.cloud is None or not video_url.startswith(f'https://{self.cloud.host}/vsa-qwen/')):
+        if video_url is not None and (not isinstance(video_url, str) or not re.fullmatch(TEMP_OSS_PATTERN, video_url)):
             raise AdapterError('input')
 
         body = self.summary_payload(request, video_url=video_url)
@@ -314,7 +302,7 @@ class QwenModelAdapter:
                 logger.warning('QWEN_CALL_FAILED %s', json.dumps({
                     'task_id': task_id if isinstance(task_id, str) and re.fullmatch(UUID_PATTERN, task_id) else None,
                     'model': MODEL, 'input_mode': ('synthesis' if request.batch_summaries else 'sheets' if request.frames
-                                                    else 'transcript' if request.transcript else 'oss' if request.video_url else 'inline'),
+                                                    else 'transcript' if request.transcript else 'temp_oss'),
                     'stage': stage, 'kind': kind, 'elapsed_ms': elapsed_ms(),
                     'http_status': http_status, 'provider_code': provider_code,
                     'request_id': diagnostic_id or _diagnostic_id(request_id),
@@ -328,6 +316,8 @@ class QwenModelAdapter:
             check()
             headers = {'Authorization': 'Bearer ' + self._api_key, 'Content-Type': 'application/json',
                        'Accept': 'text/event-stream'}
+            if request.video_url:
+                headers['X-DashScope-OssResourceResolve'] = 'enable'
             if wire is not None:
                 enter('connect_tls')
                 conn.connect()
@@ -438,7 +428,7 @@ class QwenModelAdapter:
                     raise AdapterError('invalid_response')
                 enter('validate_result')
                 output = ''.join(text)
-                if request.video_url and 'x-oss-signature' in output.lower():
+                if request.video_url and ('x-oss-signature' in output.lower() or 'dashscope-instant/' in output.lower()):
                     raise AdapterError('invalid_response')
                 localized = results._parse(output)
                 if not isinstance(localized, dict) or set(localized) != {'zh', 'en'}:

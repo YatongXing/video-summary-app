@@ -1,6 +1,6 @@
 """Private media -> model candidate. Final output validation belongs to S3-08."""
 from app import maintenance
-from contextlib import contextmanager, ExitStack
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from psycopg.types.json import Jsonb
@@ -80,7 +80,7 @@ def recover_workspaces():
     from app.cleanup import io_activity
     if not task_locks.producer_ready():return []
     with tasks.connect() as c:
-        rows=c.execute("SELECT * FROM media_assets WHERE asset_kind IN ('PROCESSING_WORKSPACE','QWEN_TRANSFER','ASR_AUDIO_TRANSFER') AND cleanup_state<>'DELETED'").fetchall()
+        rows=c.execute("SELECT * FROM media_assets WHERE asset_kind='PROCESSING_WORKSPACE' AND cleanup_state<>'DELETED'").fetchall()
         maintenance.ensure_open()
     recovered=[]
     for row in rows:
@@ -91,64 +91,11 @@ def recover_workspaces():
                     if not task or task['user_id']!=row['user_id']:continue
                     if task['status']=='PROCESSING' and not task['deletion_requested_at'] and not task['deleted_at']:continue
                     maintenance.ensure_open()
-                if row['asset_kind'] == 'QWEN_TRANSFER':
-                    cleaned = _clean_cloud_asset(row)
-                elif row['asset_kind'] == 'ASR_AUDIO_TRANSFER':
-                    from app.asr_transfer import clean_audio_asset
-                    cleaned = clean_audio_asset(row)
-                else:
-                    if row['storage_backend']!=workspace_backend():continue
-                    cleaned = _clean_registered(row['id'],row['storage_key'])
-                if cleaned:recovered.append(str(row['id']))
+                if row['storage_backend']!=workspace_backend():continue
+                if _clean_registered(row['id'],row['storage_key']):recovered.append(str(row['id']))
         except task_locks.LockBusy:continue
     return recovered
 
-
-def _clean_cloud_asset(asset, cloud=None):
-    if not maintenance.ready():
-        return False
-    from app.qwen_cloud import CloudVideoStore
-    try:
-        store = cloud or CloudVideoStore.from_environment()
-        if store is None:
-            raise ValueError('Missing OSS configuration')
-        store.remove(asset)
-        maintenance.ensure_open()
-        with tasks.connect() as connection:
-            connection.execute("UPDATE media_assets SET cleanup_state='DELETED',deleted_at=now() WHERE id=%s",
-                               (asset['id'],))
-        return True
-    except Exception:
-        # Keep the opaque locator for the next recovery pass.
-        logger.warning('Temporary Qwen video cleanup pending for asset %s', asset['id'])
-        return False
-
-
-@contextmanager
-def _cloud_video(context, cloud, path, filename):
-    try:
-        cloud.check_bucket()
-    except Exception:
-        raise AdapterError('cloud_transfer') from None
-
-    def register(connection, task):
-        key = cloud.asset_key(task['id'], filename)
-        return connection.execute(
-            """INSERT INTO media_assets(task_id,user_id,asset_kind,storage_key,storage_backend,storage_bucket,byte_size)
-               VALUES (%s,%s,'QWEN_TRANSFER',%s,%s,%s,%s) RETURNING *""",
-            (task['id'], task['user_id'], key, cloud.backend, cloud.bucket, path.stat().st_size),
-        ).fetchone()
-
-    asset = context.fenced_write(register)
-    try:
-        try:
-            url = cloud.upload(path, asset['storage_key'], lambda: _check(context))
-        except Exception:
-            _check(context)
-            raise AdapterError('cloud_transfer') from None
-        yield url
-    finally:
-        _clean_cloud_asset(asset, cloud)
 
 @contextmanager
 def _workspace(context):
@@ -283,7 +230,8 @@ def _prepare_and_analyze(context,adapter,language='zh') -> ModelResponse:
         text_only=kind in (SUBTITLES,AUDIO)
         visual_bilibili = (kind == FULL and task['input_kind'] == 'BILIBILI'
                            and isinstance(adapter, (QwenModelAdapter, DeepSeekModelAdapter)))
-        with _workspace(context) as directory, ExitStack() as transfers:
+        temp_oss_video = getattr(adapter, 'local_video_mode', None) == 'temp_oss'
+        with _workspace(context) as directory:
             original=directory/('audio.m4a' if kind == AUDIO else 'original')
             if visual_bilibili and not deepseek:
                 timeout = float(os.getenv('QWEN_VISUAL_CALL_TIMEOUT_SECONDS', '300'))
@@ -291,7 +239,6 @@ def _prepare_and_analyze(context,adapter,language='zh') -> ModelResponse:
                 timeout = int(os.getenv('DEEPSEEK_SUMMARY_TIMEOUT_SECONDS', '3600'))
             else:
                 timeout = float(os.getenv('MODEL_ADAPTER_TIMEOUT_SECONDS', '120'))
-            inline_limit=getattr(adapter,'max_inline_video_bytes',None)
             if visual_bilibili:
                 from app.bilibili_visual import ensure_space, prepare_visual
                 if duration is None:
@@ -333,17 +280,15 @@ def _prepare_and_analyze(context,adapter,language='zh') -> ModelResponse:
                     prompt_version=adapter.prompt_version, task_id=str(context.id),
                     transcript=tuple(TranscriptSegment(*item) for item in (transcript or ())))
                 policy_version='bilibili-text-evidence-v1'
-            elif inline_limit is not None:
-                if duration is None:raise AdapterError('input')
-                cloud = getattr(adapter, 'cloud', None)
-                download_original(key,original,lambda:_check(context),inline_limit=None if cloud else inline_limit)
-                use_cloud = original.stat().st_size > inline_limit
-                url = transfers.enter_context(_cloud_video(context, cloud, original, filename)) if use_cloud else None
-                request=ModelRequest(float(duration),(),language=language,timeout_seconds=timeout,
-                    prompt_version=adapter.prompt_version,
-                    open_video=None if use_cloud else lambda:_AudioReader(context,original),video_url=url,
-                    task_id=str(context.id))
-                policy_version='qwen-oss-video-v1' if use_cloud else 'qwen-inline-video-v1'
+            elif temp_oss_video:
+                if duration is None:
+                    raise AdapterError('input')
+                download_original(key, original, lambda: _check(context))
+                request = ModelRequest(
+                    float(duration), (), language=language, timeout_seconds=timeout,
+                    prompt_version=adapter.prompt_version, task_id=str(context.id),
+                )
+                policy_version = 'qwen-temp-oss-video-v1'
             elif deepseek:
                 download_original(key, original, lambda: _check(context))
                 prepared = prepare_media(original, directory, checkpoint=lambda: _check(context), max_frames=MAX_FRAMES)
@@ -393,6 +338,9 @@ def _prepare_and_analyze(context,adapter,language='zh') -> ModelResponse:
                                 'UPDATE tasks SET bilibili_transcript=%s WHERE id=%s AND user_id=%s',
                                 (Jsonb(cues), t['id'], t['user_id'])))
                         request = replace(request, transcript=tuple(TranscriptSegment(*cue) for cue in cues))
+                elif temp_oss_video and not text_only and not visual_bilibili:
+                    url = adapter.upload_video(original, filename, lambda: _check(context))
+                    request = replace(request, video_url=url)
                 elif deepseek and not text_only and not visual_bilibili and prepared.audio is not None:
                     url = adapter.upload_audio(prepared.audio.path, lambda: _check(context))
                     asr_check = _deadline_checkpoint(context, time.monotonic() + ASR_SECONDS)

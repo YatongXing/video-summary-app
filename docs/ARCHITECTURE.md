@@ -9,8 +9,8 @@
 | 模块化应用、持久队列、独立 Worker | 已批准 | [ADR-001](adr/ADR-001-modular-app-queue-worker.md) |
 | 因普通用户活动任务或额度受阻时有限越过队首 | 已批准 | [ADR-002](adr/ADR-002-conditional-bypass.md)；原排序键仍有效 |
 | 评测资料反向关联并随源任务删除 | 已批准 | [ADR-003](adr/ADR-003-linked-evaluation-cleanup.md) |
-| 本地 API、数据库、队列、媒体、结果与日志 | 已采用 | 应用保留无内容的软件重建资料。历史副本按 [ADR-005](adr/ADR-005-cr-001-deletion-troubleshooting.md) 核实和处置。外部服务用于千问推理和大视频的临时 OSS 传输。 |
-| TypeScript + React + Vite、Qwen3.8-Omni-Flash | 已部署 | 实际短视频内联和长视频 OSS 路径均有成功样本 |
+| 本地 API、数据库、队列、媒体、结果与日志 | 已采用 | 应用保留无内容的软件重建资料。历史副本按 [ADR-005](adr/ADR-005-cr-001-deletion-troubleshooting.md) 核实和处置。外部服务用于千问和 DeepSeek 推理，以及平台临时 OSS 媒体传输。 |
+| TypeScript + React + Vite、Qwen3.8-Omni-Flash | 已部署 | 本地 Qwen 统一改用千问平台临时 OSS（`oss://`），移除 Base64 内联与自有私有 OSS 依赖；`vsa-local` 已切换至 `:unified-oss-20261130` 并移除 `QWEN_OSS_*`。 |
 | DeepSeek-V4.1-Flash 与迁移 012 | 已部署并启用 | B-5 两条真实素材及 B-6 SSE 已隔离验收。正式实例账本为 001～014，DeepSeek 常驻可选，Qwen 仍为默认。 |
 | Python API/Worker、PostgreSQL 17、私有 RustFS 1.0.4 | 已部署 | ADR-004；当前运行镜像 ID 见经核对的 014 交付清单 |
 | PostgreSQL 持久队列、同源静态前端、Docker Compose | 已批准首轮实施默认 | ADR-004；保留配置和实测后调整空间 |
@@ -30,13 +30,11 @@ flowchart LR
   W[独立 Python Worker] --> P
   W --> O
   W --> M[模型适配器]
-  M --> Q[外部 Qwen 推理 API]
-  M --> C[(私有 OSS 临时副本)]
-  C --> Q
-  M --> T[千问临时文件 · 阶段 B]
+  M --> T[千问平台临时 OSS · 统一上传]
+  T --> Q[外部 Qwen 推理 API]
   T --> R[千问异步 ASR]
   R --> M
-  M --> D[DeepSeek 图文摘要 · 阶段 B]
+  M --> D[DeepSeek 图文摘要]
   A --> J[(独立无内容删除控制)]
   W --> J
 ```
@@ -75,11 +73,11 @@ PostgreSQL 是账户、会话、任务、额度、尝试、资产、审计及删
 
 1. API 校验会话与导入授权，将本地上传或独立下载器返回的单 P 完整音视频暂存。两种方式均验证容器、编码、时长及可解码性。
 2. 通过校验并存入私有 RustFS 后才创建任务。Web 等待 API 确认创建，随后显示「导入成功」。上传进度和任务处理进度分别展示。
-3. Worker 按租约领取任务。正式实例调用千问 AI 按量端点的 `qwen3.8-omni-flash`，使用 OpenAI 兼容流式接口。原文件不超过 7,499,988 字节时走 Base64 内联。更大的文件整份上传至专用私有 OSS 桶，Worker 提供有效期约 15 分钟的 HTTPS 签名读取链接。两条路径均交付视频画面和音轨。
-4. OSS 临时对象写入清理账本，任务结束后尝试立即删除并确认，未完成项由 Worker 恢复处理。桶须保持私有、阻止公共访问、从未启用版本控制，并对 `vsa-qwen/` 启用 1 天到期删除规则作为兜底。
+3. Worker 按租约领取任务。本地视频选择 `qwen3.8-omni-flash` 时，统一通过千问平台临时上传接口（`GET /api/v1/uploads?action=getPolicy`）将 MP4/MOV 直传千问平台临时 OSS 获取 `oss://dashscope-instant/...` URI，在请求头附带 `X-DashScope-OssResourceResolve: enable` 调用 OpenAI 兼容流式接口，交付完整视频画面与音轨（单文件上限由平台策略限定，当前实测为 1,024 MiB；超限返回 `MODEL_TEMP_UPLOAD_TOO_LARGE`）。
+4. 平台临时 OSS 副本由供应商在 48 小时后自然到期清理，应用不登记 `QWEN_TRANSFER`，删除任务也不会即时物理删除平台临时副本（与 DeepSeek 临时音轨边界一致）。历史自有私有 OSS 模块（`qwen_cloud.py` / `asr_transfer.py`）在确认正式库无 `QWEN_TRANSFER`/`ASR_AUDIO_TRANSFER` 残留后随本变更退役。
 5. Worker 读取文本流和返回的用量，校验中英文结果、字段和时间戳后发布。下载复用读取时对内部 1.0 文档与展示字段的校验，在本人下载路由把已保存的摘要和章节转成 UTF-8 Markdown，无须改写旧结果。适配器一次调用的等待预算为 600 秒，调用失败后由用户按重试规则决定是否再次处理。原始用户 URL、账号、任务归属和本地路径排除在模型请求之外。
 
-模型和 OSS 凭据从仓库根 `.env` 传给正式 Worker。可运行配置及计费边界见[千问与 OSS 操作指南](guides/QWEN_OSS.md)。
+模型凭据从仓库根 `.env` 或实例私密配置传给 Worker，不再要求配置私有阿里云 OSS 桶。可运行配置及计费边界见[千问平台临时传输指南](guides/QWEN_OSS.md)。
 
 ### DeepSeek 处理路径
 
@@ -154,7 +152,7 @@ media_assets 和 evaluation_links 覆盖原片、音频、帧/片段、SQL结果
 | 容量与质量 | 正式长视频成功样本已确认。接近产品上限的组合、并发、P90 和大样本质量仍待实测。 |
 | 历史副本 | 外部介质、自动快照和基础设施副本单独核实及审批。 |
 | 阶段 B 实测边界 | B-6 覆盖一条近两小时视频。后续仍需核实供应商处理副本留存，并在各样本和负载条件下评估稳定性。正式部署和兼容回退状态见本机运维。 |
-| 独立阶段 | Qwen 整视频改用平台临时存储仍暂停。Stage C 近两小时全流程与正式容量待验收。 |
+| 统一本地导入 | Qwen 本地视频改用千问平台临时 OSS（1,024 MiB 上限）已完成离线回归、隔离合成样本实测、`vsa-local` 切换上线及私有 OSS 退役。Stage C 近两小时全流程与正式容量待验收。 |
 | 本机状态检查 | Windows 定时巡检和桌面通知已停用。日常检查使用本机健康接口和受控维护入口。 |
 
 ## 10. 本机部署安全

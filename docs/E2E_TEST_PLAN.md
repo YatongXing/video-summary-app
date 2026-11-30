@@ -43,7 +43,7 @@
 
 当时保留的 012 回退包已通过配置、依赖指纹、正式卷挂载和账本核对，`-WhatIf` 预演通过。此包的正式切换尚未执行。历史隔离演练的停用包已退役，证据仍在本地 Stage B 归档。
 
-B-6 此前两次非流式请求均在供应商平台约 61 秒登记中断，应用随后在不同等待上限超时。流式复测 4.312 秒收到响应头，98.121 秒收到首个正文片段，支持流式方案对该素材有效。前两次中断的具体链路位置、供应商处理副本留存与实际扣费未核实。单次结果无法推定全量视频的稳定性或总体质量；Qwen 整视频改用平台临时存储仍暂停。阶段 B 的开关与回退见[部署指南](../deploy/README.md#阶段-b-与-012-回退)。
+B-6 此前两次非流式请求均在供应商平台约 61 秒登记中断，应用随后在不同等待上限超时。流式复测 4.312 秒收到响应头，98.121 秒收到首个正文片段，支持流式方案对该素材有效。前两次中断的具体链路位置、供应商处理副本留存与实际扣费未核实。单次结果无法推定全量视频的稳定性或总体质量。阶段 B 的开关与回退见[部署指南](../deploy/README.md#阶段-b-与-012-回退)。
 
 ## 执行前待确定与专项规格
 
@@ -133,3 +133,13 @@ B-6 此前两次非流式请求均在供应商平台约 61 秒登记中断，应
 | 开放前离线冒烟 | 正式 014 的合成普通任务验证本地播放、Range、双语 Markdown 和访问限制，模型替身记录确认零付费请求。初次冒烟的计量断言误把正常的替身记录当作失败，门禁随即关闭。后续复核更正了断言，从受控内部入口通过普通所有者删除，核对删除作业完成、原片对象与结果清退、独立 journal 意图及审计保留。两个测试账号均已停用，无未撤销测试会话。 |
 | 2026-11-26 正式开放 | 08:07（太平洋时间）打开门禁，08:09 独立复查持续 OPEN、live/ready 200、001～014 账本、交付镜像、五个原有卷和三个 Stage C 卷。确认新导入开关已持久化并加载、登录浏览器显示个人任务和 Bilibili 入口，匿名访问和提交均受拒。实际下载器套接字连通，无效路由受拒，受限出口能为批准的 Bilibili API 建立有效 TLS，并对本机和未批准目标返回 403。 |
 | 开放检查以外 | 开放检查未新提交任务、下载真实媒体、调用供应商或产生费用。新的正式 Bilibili 端到端导入、真实模型语义、接近上限的容量和本次开放后从历史所有者会话播放或导出，均未在本轮验证。014 同账本回退仅有隔离演练记录，正式开放未使用。 |
+
+## 统一本地视频导入验证记录（Qwen 平台临时 OSS）
+
+| 项目 | 实际验证与结果 |
+| --- | --- |
+| 正式库只读盘点 | 2026-11-30 只读核对 `vsa-local` 数据库（共 23 条任务）：`QWEN_TRANSFER` 0 条、`ASR_AUDIO_TRANSFER` 0 条、`policy_version='qwen-oss-video-v1'` 0 条，无需删库任务即可退役私有 OSS 代码。 |
+| 网关 `getPolicy` 探测 | 2026-11-30 只读探测 `GET /api/v1/uploads?action=getPolicy&model=qwen3.8-omni-flash` 返回 HTTP 200，`upload_host=https://dashscope-file-mgr.oss-cn-beijing.aliyuncs.com`，`upload_dir` 前缀 `dashscope-instant/...`，`max_file_size_mb=1024`（1 GiB），`expire_in_seconds=300`。 |
+| 离线自动化回归 | 在隔离测试数据库运行 18 个核心后端测试模块（含 `test_qwen_adapter.py`、`test_deepseek_adapter.py`、`test_processing.py`、`test_cleanup.py` 等）：268 passed、46 subtests passed；`frontend` 运行 `npm run test:ui`（`tsc --noEmit && vite build` + `ui-smoke.mjs` + `import-wait-smoke.mjs`）全部通过。注：未包含的 `test_ingest.py` 中 2 项既有 Bilibili 用例因仓库既有的 2 元组/3 元组 mock 签名差异失败，与本次改动无关。 |
+| 隔离真实模型验证 | 2026-11-30 在一次性隔离容器（挂载修改后 `backend/app`，未挂载正式 DB/卷）生成 5 秒合成 MP4（49,532 字节 H.264+AAC），经 `QwenModelAdapter.upload_video` 直传 `oss://dashscope-instant/...mp4`（2.29 秒），携带 `X-DashScope-OssResourceResolve: enable` 调用 `qwen3.8-omni-flash`（17.47 秒），返回有效双语 JSON（中文 3 章、英文 3 章，`input_tokens=576`、`output_tokens=932`，请求摘要 `15233c06a7d1`）。 |
+| 正式上线与退役 | 2026-11-30 完成 `vsa-local` 镜像构建与受控切换（`api`/`worker`/`web` 均运行 `:unified-oss-20261130`），移除 `.env` 中 `QWEN_OSS_*` 参数，重开维护门禁后 `ready=200`、`config/public=200`；阿里云 `vsa-2gb` 桶与 RAM 密钥已由负责人手动清理退役。 |
