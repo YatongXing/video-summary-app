@@ -37,6 +37,7 @@ from app.model_adapter import (
     validate_usage,
 )
 from app.preprocess import PreparedAudio, prepare_media
+from app.subtitles import extract_embedded_subtitles
 
 logger = logging.getLogger(__name__)
 
@@ -604,6 +605,7 @@ def _prepare_and_analyze(context, adapter, language="zh") -> ModelResponse:
         with _workspace(context) as directory:
             original = directory / ("audio.m4a" if kind == AUDIO else "original")
             timeout = _resolve_call_timeout(visual_bilibili=visual_bilibili, deepseek=deepseek)
+            embedded_subtitles = ()
             if visual_bilibili:
                 request, policy_version, visual_audio, prepared = _stage_bilibili_visual(
                     context, adapter, original, directory, key, has_audio, duration, subtitle_asset, language, timeout
@@ -616,6 +618,10 @@ def _prepare_and_analyze(context, adapter, language="zh") -> ModelResponse:
                 request, policy_version, visual_audio, prepared = _stage_local_temp_oss(
                     context, adapter, original, key, duration, language, timeout
                 )
+                if original.exists():
+                    embedded_subtitles = extract_embedded_subtitles(
+                        original, float(duration), checkpoint=lambda: _check(context)
+                    )
             elif deepseek:
                 request, policy_version, visual_audio, prepared = _stage_local_deepseek(
                     context, adapter, original, directory, key, timeout
@@ -670,6 +676,10 @@ def _prepare_and_analyze(context, adapter, language="zh") -> ModelResponse:
                     visual_audio=visual_audio,
                     prepared=prepared,
                 )
+                if deepseek and not text_only and not visual_bilibili and not request.transcript and original.exists():
+                    embedded_subtitles = extract_embedded_subtitles(
+                        original, request.duration_seconds, checkpoint=lambda: _check(context)
+                    )
                 response = _invoke_adapter(
                     context,
                     adapter,
@@ -678,7 +688,9 @@ def _prepare_and_analyze(context, adapter, language="zh") -> ModelResponse:
                     visual_bilibili=visual_bilibili,
                     deepseek=deepseek,
                 )
-                return _validate_and_record(context, request, response)
+                validated = _validate_and_record(context, request, response)
+                resolved_subtitles = request.transcript or embedded_subtitles
+                return replace(validated, subtitles=resolved_subtitles) if resolved_subtitles else validated
             except AdapterError as error:
                 if error.kind == "cancelled":
                     raise ProcessingCancelled("Processing cancelled") from None

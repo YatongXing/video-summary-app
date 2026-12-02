@@ -402,6 +402,7 @@ def test_deepseek_stream_publishes_only_after_complete_response(bridge, monkeypa
     if complete:
         assert db.execute("SELECT language FROM task_results ORDER BY language").fetchall() == [('en',), ('zh',)]
         assert db.execute("SELECT status FROM tasks").fetchone() == ('SUCCEEDED',)
+        assert db.execute("SELECT subtitles FROM tasks").fetchone()[0] == [[0.1, 0.5, 'Fixture']]
         assert db.execute("SELECT status,deepseek_phase,input_tokens,output_tokens FROM model_calls").fetchone() == (
             'SUCCEEDED', 'FINISHED', 23000, 9000)
     else:
@@ -461,4 +462,32 @@ def test_deepseek_asr_and_summary_outcomes_at_publication(bridge, monkeypatch, o
     if outcome != 'service_failure':
         expected.append(('POST', deepseek_adapter.CHAT_PATH))
     assert requests == expected
+    assert not list(root.iterdir())
+
+
+def test_qwen_temp_oss_attaches_embedded_subtitles_without_polluting_model_request(bridge, monkeypatch):
+    from app import qwen_adapter
+    from app.model_adapter import TranscriptSegment
+
+    db, context, _, root, _ = bridge
+    db.execute("UPDATE tasks SET duration_seconds=10 WHERE id=%s", (context.id,))
+    processor = qwen_adapter.QwenModelAdapter('sk-ws-synthetic-fixture')
+    monkeypatch.setattr(processor, 'upload_video', lambda *_: 'oss://dashscope-instant/fixture/2026-11-30/probe/0123456789abcdef0123456789abcdef.mp4')
+    extracted = (TranscriptSegment(1.0, 3.0, 'Embedded subtitle cue'),)
+    monkeypatch.setattr(processing, 'extract_embedded_subtitles', lambda *args, **kwargs: extracted)
+    seen = {}
+
+    def fake_analyze(request, checkpoint=None, *, cancelled=None, deadline=None):
+        seen['transcript'] = request.transcript
+        seen['video_url'] = request.video_url
+        from test_results import candidate
+        from app.model_adapter import ModelResponse, TokenUsage
+        localized = {'zh': candidate('zh'), 'en': candidate('en')}
+        return ModelResponse(localized['zh'], (), 'req-qwen-sub', TokenUsage(10, 20), processor.model_version, processor.adapter_version, localized)
+
+    monkeypatch.setattr(processor, 'analyze', fake_analyze)
+    response = processing.prepare_and_analyze(context, processor)
+    assert seen['transcript'] == ()
+    assert seen['video_url'].startswith('oss://')
+    assert response.subtitles == extracted
     assert not list(root.iterdir())

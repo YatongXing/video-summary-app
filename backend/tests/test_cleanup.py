@@ -83,10 +83,13 @@ def test_tenant_cannot_delete_other_users_task(cleanup_db):
 
 def test_completed_bilingual_result_bodies_and_assets_clear(cleanup_db):
     from app import cleanup
-    db=cleanup_db;uid,tid,generation=claimed(db);publish(tid,generation)
+    from app.model_adapter import TranscriptSegment
+    db=cleanup_db;uid,tid,generation=claimed(db);publish(tid,generation,subtitles=(TranscriptSegment(0.5,2.0,'Private cue'),))
+    assert db.execute('SELECT subtitles FROM tasks WHERE id=%s',(tid,)).fetchone()[0] is not None
     cleanup.request_delete(tid,uid)
     cleanup.process_job(job(db,tid)[0])
     assert db.execute('SELECT count(*) FROM task_results WHERE task_id=%s',(tid,)).fetchone()[0]==0
+    assert db.execute('SELECT subtitles FROM tasks WHERE id=%s',(tid,)).fetchone()[0] is None
     assert db.execute("SELECT count(*) FROM media_assets WHERE task_id=%s AND cleanup_state<>'DELETED'",(tid,)).fetchone()[0]==0
     receipt=job_receipt(db,tid)
     assert receipt['online_completed_at'] is not None

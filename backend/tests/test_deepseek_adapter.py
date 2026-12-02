@@ -487,7 +487,7 @@ class DeepSeekTests(unittest.TestCase):
                         log.assert_not_called()
                 http.assert_called_once()
                 submitted = json.loads(http.call_args.args[4])
-                self.assertEqual(submitted['max_tokens'], 32768)
+                self.assertEqual(submitted['max_tokens'], 49152)
                 self.assertIs(submitted['enable_thinking'], True)
                 self.assertIs(submitted['stream'], True)
                 self.assertNotIn('reasoning_effort', submitted)
@@ -515,7 +515,7 @@ class DeepSeekTests(unittest.TestCase):
                             self.assertEqual(item[field][0]['timestamp_seconds'], 12.34567)
                             self.assertNotIn('frame_id', item[field][0])
                 submitted = json.loads(http.call_args.args[4])
-                self.assertEqual(submitted['max_tokens'], 16384)
+                self.assertEqual(submitted['max_tokens'], 32768)
                 self.assertIn('Frame 2 at', submitted['messages'][1]['content'][3]['text'])
                 evidence = json.loads(submitted['messages'][1]['content'][0]['text'])
                 self.assertEqual(evidence['transcript'], [])
@@ -525,8 +525,8 @@ class DeepSeekTests(unittest.TestCase):
         raw = {'id': 'budget', 'model': 'deepseek-v4.1-flash',
                'choices': [{'finish_reason': 'stop', 'message': {'content': json.dumps(visual_candidates())}}],
                'usage': {'prompt_tokens': 10, 'completion_tokens': 20}}
-        for seconds, budget in ((899.999, 16384), (900, 32768), (3599.999, 32768),
-                                (3600, 49152), (7200, 49152)):
+        for seconds, budget in ((899.999, 32768), (900, 49152), (3599.999, 49152),
+                                (3600, 65536), (7200, 65536)):
             with self.subTest(seconds=seconds), patch.object(adapter, '_json_request', return_value=raw) as http:
                 self.adapter.analyze(ModelRequest(seconds, (VisualEvidence(0, b'JPEG'),)),
                                      lambda: None, self.phase)
@@ -565,3 +565,96 @@ class DeepSeekTests(unittest.TestCase):
                 {'cell_id': 1, 'source': 'visual', 'text': 'slide shown'},
                 {'timestamp_seconds': 12.0, 'source': 'speech', 'text': 'invented speech'},
             ]}, no_speech)
+
+    def test_chronological_knowledge_prompt_and_compact_budget(self):
+        from app.visual_summary import _compact
+
+        self.assertEqual(self.adapter.prompt_version, 'deepseek-bilingual-v4')
+        payload = json.loads(
+            self.adapter.summary_payload(ModelRequest(60.0, (VisualEvidence(0, b'JPEG'),)))
+        )
+        system_prompt = payload['messages'][0]['content']
+        self.assertIn('chronological summary', system_prompt)
+        self.assertIn('[00:00-02:30]', system_prompt)
+
+        facts_payload = json.loads(
+            self.adapter.summary_payload(
+                ModelRequest(60.0, (VisualEvidence(0, b'JPEG', sampled_seconds=(0,)),), visual_facts_only=True)
+            )
+        )
+        self.assertEqual(facts_payload['max_tokens'], 4096)
+        self.assertIn('formulas', facts_payload['messages'][0]['content'])
+
+        batch = ModelRequest(120.0, (VisualEvidence(0, b'JPEG', sampled_seconds=(0, 6)),))
+        long_summary = 'x' * 3500
+        compacted = _compact(
+            batch,
+            SimpleNamespace(
+                localized_candidates={
+                    'zh': {'summary': long_summary, 'chapters': [{'timestamp_seconds': 0, 'title': 'A'}]},
+                    'en': {'summary': long_summary, 'chapters': [{'timestamp_seconds': 0, 'title': 'A'}]},
+                }
+            ),
+        )
+        self.assertEqual(len(compacted['zh']['summary']), 3500)
+
+    def test_asr_poll_retries_transient_disconnect_and_5xx_without_retrying_definitive_errors(self):
+        from app.preprocess import PreparedAudio
+        audio = PreparedAudio(Path('audio.m4a'), 0.0, 2.0)
+
+        def poll_case(outcomes, expected_calls):
+            calls = []
+
+            def fake_api(method, path, checkpoint, body=None, *, temporary_audio=False):
+                calls.append((method, path))
+                if method == 'POST' and path == adapter.ASR_PATH:
+                    return {'output': {'task_id': JOB, 'task_status': 'PENDING'}}
+                if method == 'POST' and path.endswith('/cancel'):
+                    return {}
+                outcome = outcomes.pop(0)
+                if isinstance(outcome, Exception):
+                    raise outcome
+                return outcome
+
+            with patch.object(self.adapter, '_api', side_effect=fake_api), \
+                 patch.object(adapter, '_json_request', return_value={
+                     'transcripts': [{'channel_id': 0, 'sentences': [{'begin_time': 0, 'end_time': 1000, 'text': 'Recovered'}]}]
+                 }), \
+                 patch.object(adapter.time, 'sleep'):
+                result = self.adapter.transcribe(AUDIO_URL, audio, 2.0, lambda: True, self.phase)
+            self.assertEqual([s.text for s in result], ['Recovered'])
+            self.assertEqual(calls, expected_calls)
+
+        poll_case(
+            [
+                AdapterError('unavailable'),
+                adapter.ProviderStatus(503),
+                {'output': {'task_id': JOB, 'task_status': 'SUCCEEDED',
+                            'results': [{'subtask_status': 'SUCCEEDED',
+                                         'transcription_url': f'https://{RESULT_HOST}{RESULT_PATH}'}]}},
+            ],
+            [('POST', adapter.ASR_PATH), ('GET', f'/api/v1/tasks/{JOB}'),
+             ('GET', f'/api/v1/tasks/{JOB}'), ('GET', f'/api/v1/tasks/{JOB}')],
+        )
+
+        for terminal_err, expected_kind in (
+            ([AdapterError('unavailable'), adapter.ProviderStatus(503), AdapterError('unavailable')], 'unavailable'),
+            ([adapter.ProviderStatus(400)], 'invalid_response'),
+            ([adapter.ProviderStatus(401)], 'auth'),
+        ):
+            calls = []
+
+            def failing_api(method, path, checkpoint, body=None, *, temporary_audio=False):
+                calls.append((method, path))
+                if method == 'POST' and path == adapter.ASR_PATH:
+                    return {'output': {'task_id': JOB, 'task_status': 'PENDING'}}
+                if method == 'POST' and path.endswith('/cancel'):
+                    return {}
+                raise terminal_err.pop(0)
+
+            with patch.object(self.adapter, '_api', side_effect=failing_api), \
+                 patch.object(adapter.time, 'sleep'), \
+                 self.assertRaises(AdapterError) as raised:
+                self.adapter.transcribe(AUDIO_URL, audio, 2.0, lambda: True, self.phase)
+            self.assertEqual(raised.exception.kind, expected_kind)
+            self.assertEqual(calls.count(('POST', adapter.ASR_PATH)), 1)

@@ -2,11 +2,40 @@ import { useEffect, useRef, useState } from 'react'
 import { apiFetch } from './api'
 import { formatChapterStamp, formatTimestampHMS } from './format'
 
+type SubtitleCue = {
+  start_seconds: number
+  end_seconds: number
+  text: string
+}
+
 type Result = {
   evidence?: string
   language: 'zh' | 'en'
   export: { summary: string }
   presentation: { chapters: { timestamp_seconds: number; title: string }[] }
+  subtitles: SubtitleCue[]
+}
+
+function validSubtitleCue(value: unknown): value is SubtitleCue {
+  if (!value || typeof value !== 'object') return false
+  const cue = value as Partial<SubtitleCue>
+  return (
+    typeof cue.start_seconds === 'number' &&
+    Number.isFinite(cue.start_seconds) &&
+    typeof cue.end_seconds === 'number' &&
+    Number.isFinite(cue.end_seconds) &&
+    typeof cue.text === 'string' &&
+    cue.text.trim().length > 0
+  )
+}
+
+function findSubtitleIndex(cues: SubtitleCue[], targetSeconds: number): number {
+  const inside = cues.findIndex(
+    (cue) => cue.start_seconds <= targetSeconds && targetSeconds <= cue.end_seconds,
+  )
+  if (inside !== -1) return inside
+  const upcoming = cues.findIndex((cue) => cue.end_seconds >= targetSeconds)
+  return upcoming !== -1 ? upcoming : cues.length - 1
 }
 
 export default function ResultPanel({
@@ -24,12 +53,24 @@ export default function ResultPanel({
   const [loading, setLoading] = useState(false)
   const [downloading, setDownloading] = useState(false)
   const [failed, setFailed] = useState(false)
+  const [subtitlesOpen, setSubtitlesOpen] = useState(false)
+  const [activeSubtitleIndex, setActiveSubtitleIndex] = useState<number | null>(null)
+  const [pendingScrollIndex, setPendingScrollIndex] = useState<number | null>(null)
 
   const video = useRef<HTMLVideoElement>(null)
+  const subtitleListRef = useRef<HTMLOListElement>(null)
+  const subtitleItemRefs = useRef<(HTMLLIElement | null)[]>([])
   const generation = useRef(0)
   const downloads = useRef(new Set<AbortController>())
   const urls = useRef(new Set<string>())
   const base = `/api/tasks/${taskId}`
+
+  useEffect(() => {
+    setSubtitlesOpen(false)
+    setActiveSubtitleIndex(null)
+    setPendingScrollIndex(null)
+    subtitleItemRefs.current = []
+  }, [taskId])
 
   useEffect(() => {
     const current = ++generation.current
@@ -54,11 +95,15 @@ export default function ResultPanel({
         if (
           payload.language !== language ||
           typeof payload.export?.summary !== 'string' ||
-          !Array.isArray(payload.presentation?.chapters)
+          !Array.isArray(payload.presentation?.chapters) ||
+          (payload.subtitles !== undefined &&
+            (!Array.isArray(payload.subtitles) || !payload.subtitles.every(validSubtitleCue)))
         ) {
           throw Error()
         }
-        setResult(payload)
+        const subtitles = Array.isArray(payload.subtitles) ? payload.subtitles : []
+        subtitleItemRefs.current = []
+        setResult({ ...payload, subtitles })
       } catch {
         if (valid()) {
           setResult(null)
@@ -90,6 +135,23 @@ export default function ResultPanel({
       }
     }
   }, [base, failed])
+
+  useEffect(() => {
+    if (!subtitlesOpen || pendingScrollIndex === null) return
+    const list = subtitleListRef.current
+    const item = subtitleItemRefs.current[pendingScrollIndex]
+    if (list && item) {
+      const offset =
+        item.getBoundingClientRect().top - list.getBoundingClientRect().top + list.scrollTop
+      const targetTop = Math.max(0, offset - Math.max(0, (list.clientHeight - item.clientHeight) / 2))
+      if (typeof list.scrollTo === 'function') {
+        list.scrollTo({ top: targetTop, behavior: 'smooth' })
+      } else {
+        list.scrollTop = targetTop
+      }
+    }
+    setPendingScrollIndex(null)
+  }, [subtitlesOpen, pendingScrollIndex, result])
 
   async function download() {
     if (!result || downloading) return
@@ -131,6 +193,21 @@ export default function ResultPanel({
   }
 
   const showVideo = playback && !failed
+  const subtitles = result?.subtitles ?? []
+  const hasSubtitles = subtitles.length > 0
+
+  function handleChapterClick(timestampSeconds: number) {
+    if (playback && showVideo && video.current) {
+      video.current.currentTime = timestampSeconds
+    }
+    if (hasSubtitles) {
+      const idx = findSubtitleIndex(subtitles, timestampSeconds)
+      setSubtitlesOpen(true)
+      setActiveSubtitleIndex(idx)
+      setPendingScrollIndex(idx)
+    }
+  }
+
   return (
     <section className="result-panel" aria-label="视频总结结果">
       <div className="result-toolbar">
@@ -177,12 +254,18 @@ export default function ResultPanel({
                   <button
                     type="button"
                     className="timestamp"
-                    disabled={!showVideo}
-                    onClick={() => {
-                      if (video.current) video.current.currentTime = chapter.timestamp_seconds
-                    }}
+                    disabled={!showVideo && !hasSubtitles}
+                    onClick={() => handleChapterClick(chapter.timestamp_seconds)}
                   >
                     {formatChapterStamp(chapter.timestamp_seconds)}
+                  </button>
+                ) : hasSubtitles ? (
+                  <button
+                    type="button"
+                    className="timestamp"
+                    onClick={() => handleChapterClick(chapter.timestamp_seconds)}
+                  >
+                    {formatTimestampHMS(chapter.timestamp_seconds)}
                   </button>
                 ) : (
                   <span>{formatTimestampHMS(chapter.timestamp_seconds)}</span>
@@ -191,6 +274,54 @@ export default function ResultPanel({
               </li>
             ))}
           </ol>
+          <div className="subtitle-section">
+            <div className="subtitle-header">
+              <h3>字幕</h3>
+              {hasSubtitles && (
+                <button
+                  type="button"
+                  className="secondary subtitle-toggle"
+                  aria-expanded={subtitlesOpen}
+                  onClick={() => setSubtitlesOpen((open) => !open)}
+                >
+                  {subtitlesOpen ? '收起字幕' : `展开字幕（共 ${subtitles.length} 条）`}
+                </button>
+              )}
+            </div>
+            {!hasSubtitles ? (
+              <p className="subtitle-empty">无</p>
+            ) : (
+              subtitlesOpen && (
+                <ol ref={subtitleListRef} className="subtitle-list" aria-label="视频字幕">
+                  {subtitles.map((cue, index) => (
+                    <li
+                      key={index}
+                      ref={(el) => {
+                        subtitleItemRefs.current[index] = el
+                      }}
+                      className={index === activeSubtitleIndex ? 'subtitle-item active' : 'subtitle-item'}
+                    >
+                      {playback && showVideo ? (
+                        <button
+                          type="button"
+                          className="timestamp"
+                          onClick={() => {
+                            if (video.current) video.current.currentTime = cue.start_seconds
+                            setActiveSubtitleIndex(index)
+                          }}
+                        >
+                          {formatChapterStamp(cue.start_seconds)}
+                        </button>
+                      ) : (
+                        <span className="subtitle-time">{formatTimestampHMS(cue.start_seconds)}</span>
+                      )}{' '}
+                      <span className="subtitle-text">{cue.text}</span>
+                    </li>
+                  ))}
+                </ol>
+              )
+            )}
+          </div>
         </div>
       )}
     </section>

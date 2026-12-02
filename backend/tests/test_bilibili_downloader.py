@@ -207,6 +207,109 @@ class TestBilibiliDownloader(unittest.TestCase):
         self.assertFalse(egress.permitted('127.0.0.1'))
         self.assertFalse(egress.permitted('example.com'))
 
+    def test_filter_permitted_formats_excludes_non_443_mcdn_urls(self):
+        extract = _load_extract()
+        info = {
+            'formats': [
+                {'format_id': '30280', 'url': 'https://xy58x19x174x144xy.mcdn.bilivideo.cn:8082/upgcxcode/a.m4a', 'protocol': 'https'},
+                {'format_id': '30216', 'url': 'https://upos-sz-mirrorcoso1.bilivideo.com/upgcxcode/b.m4a', 'protocol': None},
+                {'format_id': 'bad-scheme', 'url': 'http://upos-sz-mirrorcos.bilivideo.com/c.m4a', 'protocol': 'http'},
+            ]
+        }
+        extract._filter_permitted_formats(info)
+        self.assertEqual([f['format_id'] for f in info['formats']], ['30216'])
+
+    def test_download_track_retries_mid_read_drop_without_corrupting_bytes(self):
+        import http.client
+        extract = _load_extract()
+        body = b'0123456789abcdef'
+        calls = {'count': 0}
+
+        class FakeResponse:
+            def __init__(self, data, fail_after=None):
+                self._data = data
+                self._pos = 0
+                self._fail_after = fail_after
+                self.status = 206
+                self.headers = {'Content-Encoding': 'identity', 'Content-Range': f'bytes 0-{len(body) - 1}/{len(body)}', 'ETag': '"v1"'}
+
+            def read(self, size=-1):
+                if self._fail_after is not None and self._pos >= self._fail_after:
+                    raise http.client.IncompleteRead(self._data[:self._pos], len(self._data) - self._pos)
+                if size == -1 or size is None:
+                    out = self._data[self._pos:]
+                else:
+                    out = self._data[self._pos:self._pos + size]
+                if self._fail_after is not None and self._pos + len(out) > self._fail_after:
+                    out = self._data[self._pos:self._fail_after]
+                self._pos += len(out)
+                return out
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+        class FakeYDL:
+            def urlopen(self, _req):
+                calls['count'] += 1
+                if calls['count'] == 1:
+                    return FakeResponse(body, fail_after=5)
+                return FakeResponse(body)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / 'track.bin'
+            size = extract.download_track(FakeYDL(), {'url': 'https://upos-sz-estgoss.bilivideo.com/test.mp4', 'protocol': 'https'}, target, 1024, retry_delay=0)
+            self.assertEqual(size, len(body))
+            self.assertEqual(target.read_bytes(), body)
+            self.assertEqual(calls['count'], 2)
+
+    def test_download_any_track_falls_back_when_primary_redirects_to_blocked_host(self):
+        extract = _load_extract()
+        body = b'fallback-stream-bytes'
+
+        class FakeResponse:
+            status = 206
+            headers = {'Content-Encoding': 'identity', 'Content-Range': f'bytes 0-{len(body) - 1}/{len(body)}', 'ETag': '"v2"'}
+
+            def __init__(self):
+                self._done = False
+
+            def read(self, _size=-1):
+                if self._done:
+                    return b''
+                self._done = True
+                return body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+        class FakeYDL:
+            def urlopen(self, req):
+                url = req[0] if isinstance(req, tuple) else req.url
+                if 'mirrorbd' in url:
+                    raise extract.RequestError('Tunnel connection failed: 403 Forbidden')
+                return FakeResponse()
+
+        candidates = [
+            {'url': 'https://upos-sz-mirrorbd.bilivideo.com/480.mp4', 'protocol': 'https', 'height': 480},
+            {'url': 'https://upos-sz-mirrorcoso1.bilivideo.com/360.mp4', 'protocol': 'https', 'height': 360},
+        ]
+        selected = []
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / 'video.mp4'
+            size = extract._download_any_track(
+                FakeYDL(), candidates, target, 1024,
+                on_select=lambda t: selected.append(t['height']), retry_delay=0,
+            )
+            self.assertEqual(selected, [480, 360])
+            self.assertEqual(size, len(body))
+            self.assertEqual(target.read_bytes(), body)
+
 
 if __name__ == '__main__':
     unittest.main()

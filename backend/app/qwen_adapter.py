@@ -116,7 +116,7 @@ def _usage(value):
 class QwenModelAdapter:
     model_version = MODEL
     adapter_version = 'qwen-video-v3'
-    prompt_version = 'qwen-bilingual-v2'
+    prompt_version = 'qwen-bilingual-v3'
     local_video_mode = 'temp_oss'
     max_summary_images = 250
     visual_batch_bytes = 4 * 1024 * 1024
@@ -157,9 +157,14 @@ class QwenModelAdapter:
             '(a list of nonempty strings). Use numeric timestamps from the start of the original video, '
             'in ascending order and within duration. If there are fewer than three defensible events, '
             'explain why in limitations. Describe missing audio or uncertain evidence without inventing it. '
-            'Write a detailed standalone summary in each language, covering the main ideas, '
-            'specific examples or steps, and conclusions supported by the video. Include any '
-            'material audio or visual limitations in the summary itself. '
+            'Write a thorough, standalone chronological summary in each language so a learner can master '
+            'the video content without watching it in full: start with a 1-2 sentence overview of the core '
+            'topic and takeaway, then organize the rest strictly in video time order using timestamped topic '
+            'sections separated by blank lines (for example, "[00:00-02:30] Topic Title" or "[00:00-02:30] 主题标题"). '
+            'In every section, explain the key concepts or definitions, step-by-step reasoning or methods, '
+            'concrete examples, formulas or data, and conclusions supported by the evidence—avoid vague '
+            'high-level generalizations. Keep summary readable plain text without noisy Markdown formatting. '
+            'Include any material audio or visual limitations in the summary itself. '
             'Omit the input URL and its parameters from the output.'
         )
         if request.batch_summaries:
@@ -197,7 +202,7 @@ class QwenModelAdapter:
             'model': MODEL, 'messages': [{'role': 'user', 'content': content}],
             'modalities': ['text'], 'stream': True, 'stream_options': {'include_usage': True},
             'reasoning_effort': 'none', 'enable_search': False,
-            'max_tokens': summary_max_tokens(duration) if request.batch_summaries else MAX_OUTPUT_TOKENS,
+            'max_tokens': summary_max_tokens(duration),
             'response_format': {'type': 'json_object'},
         }
         if request.frames:

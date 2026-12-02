@@ -11,7 +11,7 @@ from psycopg.types.json import Jsonb
 
 from app import database, maintenance, object_store, tasks
 from app.auth import Principal, current_user
-from app.bilibili_evidence import FULL, LABELS
+from app.bilibili_evidence import FULL, LABELS, segments
 from app.content_auth import authorize_owner
 from app.control_plane import JournalError
 from app.queue import assert_fence
@@ -27,7 +27,32 @@ from app.result_contract import (
 router = APIRouter()
 
 
-def publish(task_id, generation, owner, candidates, synthetic=False):
+def _normalize_subtitles(subtitles, duration):
+    if not subtitles:
+        return None
+    rows = [
+        [item.start_seconds, item.end_seconds, item.text]
+        if hasattr(item, "start_seconds")
+        else list(item)
+        for item in subtitles
+    ]
+    try:
+        return segments(rows, float(duration), require_coverage=False)
+    except (ValueError, TypeError):
+        return None
+
+
+def _serialize_subtitles(raw_subtitles, duration):
+    cues = _normalize_subtitles(raw_subtitles, duration)
+    if not cues:
+        return []
+    return [
+        {"start_seconds": float(start), "end_seconds": float(end), "text": text}
+        for start, end, text in cues
+    ]
+
+
+def publish(task_id, generation, owner, candidates, synthetic=False, subtitles=()):
     """The validated bodies, asset ledger and successful state commit together."""
     maintenance.ensure_open()
     if not isinstance(candidates, dict) or set(candidates) != {"zh", "en"}:
@@ -35,10 +60,15 @@ def publish(task_id, generation, owner, candidates, synthetic=False):
     with tasks.connect() as connection:
         user, task = tasks.lock_user_and_task(connection, task_id)
         assert_fence(task, user, generation, owner, tasks.utcnow())
+        normalized_subtitles = _normalize_subtitles(subtitles, task["duration_seconds"])
         results = {
             language: validate_output(candidate, task["display_filename"], task["duration_seconds"], language)
             for language, candidate in candidates.items()
         }
+        connection.execute(
+            "UPDATE tasks SET subtitles=%s WHERE id=%s AND user_id=%s",
+            (Jsonb(normalized_subtitles) if normalized_subtitles else None, task_id, user["id"]),
+        )
         for language, result in results.items():
             identifier = uuid4()
             connection.execute(
@@ -109,6 +139,10 @@ def get_result(task_id, user, language, purpose=None, *, request_id=None, displa
         except (OutputError, TypeError, KeyError, ValueError):
             raise HTTPException(409, "Stored result failed validation") from None
         _active_content(connection, task_id, user, purpose, "summary", request_id=request_id)
+        subtitle_items = _serialize_subtitles(
+            task.get("subtitles") or task.get("bilibili_transcript"),
+            task["duration_seconds"],
+        )
         if task["input_kind"] == "BILIBILI":
             evidence = LABELS[task.get("bilibili_evidence", FULL)][language]
             if display_only:
@@ -117,9 +151,21 @@ def get_result(task_id, user, language, purpose=None, *, request_id=None, displa
                     "export": {"summary": validated["export"]["summary"]},
                     "presentation": {"chapters": validated["presentation"]["chapters"]},
                     "evidence": evidence,
+                    "subtitles": subtitle_items,
                 }
-            return dict(validated, language=language, offline_test=row["synthetic"], evidence=evidence)
-        return dict(validated, language=language, offline_test=row["synthetic"])
+            return dict(
+                validated,
+                language=language,
+                offline_test=row["synthetic"],
+                evidence=evidence,
+                subtitles=subtitle_items,
+            )
+        return dict(
+            validated,
+            language=language,
+            offline_test=row["synthetic"],
+            subtitles=subtitle_items,
+        )
 
 
 @router.get("/tasks/{task_id}/result")

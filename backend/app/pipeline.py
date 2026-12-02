@@ -15,7 +15,8 @@ def run_pipeline(context, adapter=None):
                 raise processing.ProcessingCancelled('Processing cancelled')
             metadata = results.publish(context.id, context.generation, context.worker_id,
                 response.localized_candidates,
-                synthetic=response.model_version.startswith('offline-fake-'))
+                synthetic=response.model_version.startswith('offline-fake-'),
+                subtitles=getattr(response, 'subtitles', ()))
             context.settled.set()
             return metadata
     except processing.ProcessingCancelled:

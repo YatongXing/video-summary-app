@@ -76,6 +76,7 @@ class ModelResponse:
     adapter_version: str
     localized_candidates: dict | None = None
     visual_facts: tuple[dict, ...] | None = field(default=None, repr=False)
+    subtitles: tuple[TranscriptSegment, ...] = field(default=(), repr=False)
 
 class AdapterError(Exception):
     CATEGORIES = {'timeout':'EXTERNAL_TIMEOUT', 'rate_limit':'EXTERNAL_RATE_LIMIT',

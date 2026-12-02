@@ -28,7 +28,7 @@ from yt_dlp.version import __version__
 
 VERSION = '2026.10.26'
 VIEW_METADATA_BYTES = 8 * 1024 * 1024
-RANGE_BYTES = 16 * 1024 * 1024
+RANGE_BYTES = 4 * 1024 * 1024
 VISUAL_VIDEO = 'bv[protocol=https][ext=mp4][vcodec^=avc]'
 VISUAL_AUDIO = 'ba[protocol=https][ext=m4a][acodec^=mp4a]'
 COMBINED = 'b[protocol=https][ext=mp4][vcodec^=avc][acodec^=mp4a]'
@@ -152,11 +152,34 @@ def platform_subtitles(ydl, bvid, cid, duration):
     return None
 
 
-def download_track(ydl, track, target, budget):
+def _permitted_https_url(value):
+    if not isinstance(value, str) or not value:
+        return False
+    try:
+        url = urlsplit(value)
+    except ValueError:
+        return False
+    return (
+        url.scheme == 'https'
+        and permitted(url.hostname or '')
+        and url.port in (None, 443)
+        and not url.username
+        and not url.password
+    )
+
+
+def _filter_permitted_formats(info):
+    formats = info.get('formats')
+    if isinstance(formats, list):
+        info['formats'] = [
+            fmt for fmt in formats
+            if fmt.get('protocol') in (None, 'https') and _permitted_https_url(fmt.get('url'))
+        ]
+
+
+def download_track(ydl, track, target, budget, *, retry_delay=1):
     """Read one selected track, in ranges small enough for the restricted tunnel."""
-    url = urlsplit(track['url'])
-    if (url.scheme != 'https' or not permitted(url.hostname or '') or url.port not in (None, 443)
-            or url.username or url.password or track.get('protocol') != 'https'):
+    if track.get('protocol') not in (None, 'https') or not _permitted_https_url(track.get('url')):
         raise Rejected('EGRESS')
     headers = dict(track.get('http_headers') or {})
     headers['Accept-Encoding'] = 'identity'
@@ -165,46 +188,113 @@ def download_track(ydl, track, target, budget):
     validator = None
     with target.open('xb') as output:
         while expected is None or offset < expected:
-            end = offset + RANGE_BYTES - 1 if expected is None else min(expected - 1, offset + RANGE_BYTES - 1)
-            headers['Range'] = f'bytes={offset}-{end}'
-            if validator:
-                headers['If-Range'] = validator
-            with ydl.urlopen(Request(track['url'], headers=headers)) as response:
-                if response.headers.get('Content-Encoding', 'identity') != 'identity':
-                    raise Rejected('NO_MEDIA')
-                if response.status == 206:
-                    match = re.fullmatch(r'bytes (\d+)-(\d+)/(\d+)', response.headers.get('Content-Range', ''))
-                    if match is None:
-                        raise Rejected('NO_MEDIA')
-                    start, last, length = map(int, match.groups())
-                    if start != offset or last != min(end, length - 1) or expected not in (None, length):
-                        raise Rejected('NO_MEDIA')
-                    if offset == 0:
-                        etag = response.headers.get('ETag', '')
-                        validator = etag if etag and not etag.startswith('W/') else response.headers.get('Last-Modified')
-                    count = last - start + 1
-                elif response.status == 200 and offset == 0:
-                    length = count = int(response.headers.get('Content-Length', 0))
-                else:
-                    raise Rejected('NO_MEDIA')
-                if length > budget:
-                    raise Rejected('TOO_LARGE')
-                if count <= 0 or not 0 < length <= budget:
-                    raise Rejected('NO_MEDIA')
-                expected = length
-                remaining = count
-                while remaining:
-                    chunk = response.read(min(1024 * 1024, remaining))
-                    if not chunk:
-                        raise Rejected('NO_MEDIA')
-                    if shutil.disk_usage(target.parent).free < len(chunk) + DISK_HEADROOM:
-                        raise Rejected('NO_SPACE')
-                    output.write(chunk)
-                    remaining -= len(chunk)
-                    offset += len(chunk)
-                if response.read(1):
-                    raise Rejected('NO_MEDIA')
+            chunk_start = offset
+            end = chunk_start + RANGE_BYTES - 1 if expected is None else min(expected - 1, chunk_start + RANGE_BYTES - 1)
+            for attempt in range(1, 5):
+                req_headers = dict(headers)
+                req_headers['Range'] = f'bytes={chunk_start}-{end}'
+                if validator:
+                    req_headers['If-Range'] = validator
+                offset = chunk_start
+                output.seek(chunk_start)
+                output.truncate(chunk_start)
+                try:
+                    with ydl.urlopen(Request(track['url'], headers=req_headers)) as response:
+                        if response.headers.get('Content-Encoding', 'identity') != 'identity':
+                            raise Rejected('NO_MEDIA')
+                        if response.status == 206:
+                            match = re.fullmatch(r'bytes (\d+)-(\d+)/(\d+)', response.headers.get('Content-Range', ''))
+                            if match is None:
+                                raise Rejected('NO_MEDIA')
+                            start, last, length = map(int, match.groups())
+                            if start != chunk_start or last != min(end, length - 1) or expected not in (None, length):
+                                raise Rejected('NO_MEDIA')
+                            if chunk_start == 0:
+                                etag = response.headers.get('ETag', '')
+                                validator = etag if etag and not etag.startswith('W/') else response.headers.get('Last-Modified')
+                            count = last - start + 1
+                        elif response.status == 200 and chunk_start == 0:
+                            length = count = int(response.headers.get('Content-Length', 0))
+                        else:
+                            raise Rejected('NO_MEDIA')
+                        if length > budget:
+                            raise Rejected('TOO_LARGE')
+                        if count <= 0 or not 0 < length <= budget:
+                            raise Rejected('NO_MEDIA')
+                        expected = length
+                        remaining = count
+                        while remaining:
+                            chunk = response.read(min(1024 * 1024, remaining))
+                            if not chunk:
+                                raise http.client.IncompleteRead(b'', remaining)
+                            if shutil.disk_usage(target.parent).free < len(chunk) + DISK_HEADROOM:
+                                raise Rejected('NO_SPACE')
+                            output.write(chunk)
+                            remaining -= len(chunk)
+                            offset += len(chunk)
+                        if response.read(1):
+                            raise Rejected('NO_MEDIA')
+                    break
+                except Rejected:
+                    raise
+                except HTTPError as error:
+                    if 400 <= error.status < 500 or attempt == 4:
+                        raise
+                    time.sleep(retry_delay * attempt)
+                except (RequestError, OSError, http.client.HTTPException, TimeoutError) as error:
+                    if attempt == 4 or 'tunnel connection failed: 403' in str(error).lower():
+                        raise
+                    time.sleep(retry_delay * attempt)
     return offset
+
+
+def _merge_headers(track, default_headers):
+    merged = dict(default_headers or {})
+    merged.update(track.get('http_headers') or {})
+    if merged == (track.get('http_headers') or {}):
+        return track
+    return {**track, 'http_headers': merged}
+
+
+def _candidate_tracks(primary, formats, predicate, sort_key, default_headers):
+    seen = set()
+    candidates = []
+    for item in [primary, *sorted((f for f in (formats or []) if predicate(f)), key=sort_key, reverse=True)]:
+        if not item:
+            continue
+        url = item.get('url')
+        if not url or url in seen or not _permitted_https_url(url):
+            continue
+        seen.add(url)
+        candidates.append(_merge_headers(item, default_headers))
+    return candidates
+
+
+def _download_any_track(ydl, candidates, target, budget, *, on_select=None, retry_delay=1):
+    if not candidates:
+        raise Rejected('NO_MEDIA')
+    last_error = None
+    egress_failures = 0
+    for track in candidates:
+        target.unlink(missing_ok=True)
+        if on_select is not None:
+            on_select(track)
+        try:
+            return download_track(ydl, track, target, budget, retry_delay=retry_delay)
+        except Rejected as error:
+            if error.args and error.args[0] == 'NO_SPACE':
+                raise
+            if error.args and error.args[0] == 'EGRESS':
+                egress_failures += 1
+            last_error = error
+        except (RequestError, OSError, http.client.HTTPException, TimeoutError) as error:
+            if 'tunnel connection failed: 403' in str(error).lower():
+                egress_failures += 1
+            last_error = error
+    target.unlink(missing_ok=True)
+    if egress_failures == len(candidates):
+        raise Rejected('EGRESS')
+    raise last_error
 
 
 def download_visual(ydl, info, directory, logger, subtitle, duration):
@@ -215,16 +305,53 @@ def download_visual(ydl, info, directory, logger, subtitle, duration):
     tracks = selected.get('requested_formats') or [selected]
     if not 1 <= len(tracks) <= 2:
         raise Rejected('NO_MEDIA')
+    formats = info.get('formats') or []
+    is_avc = lambda f: (
+        f.get('ext') == 'mp4'
+        and (f.get('vcodec') or '').startswith('avc')
+        and (f.get('acodec') in (None, 'none') if len(tracks) == 2 or not subtitle else True)
+    )
+    is_aac = lambda f: (
+        f.get('ext') == 'm4a'
+        and f.get('vcodec') == 'none'
+        and (f.get('acodec') or '').startswith('mp4a')
+    )
+    video_headers = tracks[0].get('http_headers') or {'Referer': info.get('webpage_url') or ''}
+    video_candidates = _candidate_tracks(
+        tracks[0],
+        formats,
+        is_avc,
+        lambda f: (f.get('height') or 0, f.get('tbr') or 0),
+        video_headers,
+    )
     target = directory / FILES[FULL]
     video = target if len(tracks) == 1 else directory / 'video.mp4'
-    logger.stage('video_start', height=tracks[0].get('height'), codec='avc')
-    video_bytes = download_track(ydl, tracks[0], video, VISUAL_BYTES)
+    video_bytes = _download_any_track(
+        ydl,
+        video_candidates,
+        video,
+        VISUAL_BYTES,
+        on_select=lambda t: logger.stage('video_start', height=t.get('height'), codec='avc'),
+    )
     logger.stage('video_done', video_bytes=video_bytes)
     audio_bytes = 0
     if len(tracks) == 2:
         audio = directory / 'audio.m4a'
+        audio_headers = tracks[1].get('http_headers') or video_headers
+        audio_candidates = _candidate_tracks(
+            tracks[1],
+            formats,
+            is_aac,
+            lambda f: (f.get('abr') or 0, f.get('tbr') or 0),
+            audio_headers,
+        )
         logger.stage('audio_start')
-        audio_bytes = download_track(ydl, tracks[1], audio, min(AUDIO_BYTES, VISUAL_BYTES - video_bytes))
+        audio_bytes = _download_any_track(
+            ydl,
+            audio_candidates,
+            audio,
+            min(AUDIO_BYTES, VISUAL_BYTES - video_bytes),
+        )
         logger.stage('audio_done', audio_bytes=audio_bytes)
         if shutil.disk_usage(directory).free < video_bytes + audio_bytes + DISK_HEADROOM:
             raise Rejected('NO_SPACE')
@@ -289,7 +416,7 @@ def open_admission_metadata(ydl, url, logger):
 
     HTTPHandler._make_conn_class = staticmethod(factory)
     try:
-        for attempt in range(1, 4):
+        for attempt in range(1, 6):
             failure = None
             try:
                 return ydl.urlopen(url)
@@ -298,8 +425,8 @@ def open_admission_metadata(ydl, url, logger):
                     raise
                 stage, reason, category = failure
                 logger.stage('admission_connect_failed', attempt=attempt, phase=stage,
-                             reason=reason, category=category, final=attempt == 3)
-                if attempt == 3:
+                             reason=reason, category=category, final=attempt == 5)
+                if attempt == 5:
                     raise Rejected(category) from None
                 time.sleep(1)
     finally:
@@ -355,7 +482,7 @@ def extract(bvid, part, directory, logger, *, combine_visual=False):
         if combine_visual:
             logger.stage('metadata_done', part=part, cid_fingerprint=sha256(str(cid).encode()).hexdigest()[:12],
                          duration=duration)
-        install_tls_eof_retries(ydl)
+        install_tls_eof_retries(ydl, max_attempts=5, delay=1)
 
         class VerifiedPart(BiliBiliIE):
             verified = False
@@ -392,6 +519,7 @@ def extract(bvid, part, directory, logger, *, combine_visual=False):
                 or not isinstance(info.get('duration'), (int, float))
                 or not abs(info['duration'] - duration) <= 2):
             raise Rejected('PART_MISMATCH')
+        _filter_permitted_formats(info)
         subtitle = platform_subtitles(ydl, bvid, cid, duration)
         if combine_visual:
             logger.stage('subtitles_done', available=bool(subtitle))
@@ -399,13 +527,26 @@ def extract(bvid, part, directory, logger, *, combine_visual=False):
         if subtitle is not None:
             (directory / FILES[SUBTITLES]).write_bytes(subtitle)
             return {'duration': duration, 'evidence': SUBTITLES}
-        if not any(f.get('vcodec') == 'none' and f.get('ext') == 'm4a'
-                   and (f.get('acodec') or '').startswith('mp4a')
-                   and urlsplit(f.get('url') or '').scheme == 'https'
-                   for f in info.get('formats') or []):
+        audio_formats = [
+            f for f in info.get('formats') or []
+            if f.get('vcodec') == 'none' and f.get('ext') == 'm4a'
+            and (f.get('acodec') or '').startswith('mp4a')
+            and _permitted_https_url(f.get('url') or '')
+        ]
+        if not audio_formats:
             raise Rejected('NO_AUDIO')
-        ydl.process_ie_result(info, download=True, extra_info={'extractor': 'bilibili',
-                              'extractor_key': 'BiliBili', 'webpage_url': url, 'original_url': url})
+        ydl.format_selector = ydl.build_format_selector('ba[protocol=https][ext=m4a][vcodec=none][acodec^=mp4a]')
+        selected_audio = ydl.process_ie_result(info, download=False)
+        primary_audio = (selected_audio.get('requested_formats') or [selected_audio])[0]
+        audio_headers = primary_audio.get('http_headers') or {'Referer': url}
+        audio_candidates = _candidate_tracks(
+            primary_audio,
+            audio_formats,
+            lambda _f: True,
+            lambda f: (f.get('abr') or 0, f.get('tbr') or 0),
+            audio_headers,
+        )
+        _download_any_track(ydl, audio_candidates, directory / FILES[AUDIO], AUDIO_BYTES)
     media = directory / FILES[AUDIO]
     if not media.is_file() or media.is_symlink() or media.stat().st_size <= 0:
         raise Rejected(logger.reason if logger.reason != 'UNAVAILABLE' else 'NO_MEDIA')

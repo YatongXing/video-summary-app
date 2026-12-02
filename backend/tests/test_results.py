@@ -345,3 +345,51 @@ def test_private_video_range_and_revoked_session_during_read(result_db,monkeypat
     asyncio.run(scenario())
 
 
+def test_subtitles_published_queried_and_excluded_from_markdown(result_db):
+    from app import results
+    from app.model_adapter import TranscriptSegment
+
+    db = result_db
+    uid, tid, gen = claimed(db)
+    cues = (
+        TranscriptSegment(1.5, 4.0, 'First cue'),
+        TranscriptSegment(5.0, 9.5, 'Second cue'),
+    )
+    results.publish(tid, gen, 'result-test-worker', {'zh': candidate(), 'en': candidate('en')}, synthetic=True, subtitles=cues)
+
+    # Legacy Bilibili AUDIO_ONLY row with bilibili_transcript only and NULL tasks.subtitles.
+    bili_uid = identity(db)
+    bili_tid = db.execute(
+        "INSERT INTO tasks(user_id,input_kind,display_filename,duration_seconds,bilibili_evidence,bilibili_transcript,status) "
+        "VALUES (%s,'BILIBILI','bili.mp4',60,'AUDIO_ONLY',%s,'PROCESSING') RETURNING id",
+        (bili_uid, json.dumps([[0.5, 2.0, 'Bili speech']])),
+    ).fetchone()[0]
+    from app import queue
+    db.execute("UPDATE tasks SET status='QUEUED' WHERE id=%s", (bili_tid,))
+    bili_claim = queue.claim_next('result-test-worker')
+    results.publish(bili_tid, bili_claim['generation'], 'result-test-worker', {'zh': candidate(), 'en': candidate('en')}, synthetic=True)
+
+    async def scenario():
+        async with client() as c:
+            authenticated(db, c, uid)
+            zh = await c.get(f'/tasks/{tid}/result?language=zh')
+            en = await c.get(f'/tasks/{tid}/result?language=en')
+            assert zh.status_code == 200 and en.status_code == 200
+            expected = [
+                {'start_seconds': 1.5, 'end_seconds': 4.0, 'text': 'First cue'},
+                {'start_seconds': 5.0, 'end_seconds': 9.5, 'text': 'Second cue'},
+            ]
+            assert zh.json()['subtitles'] == expected
+            assert en.json()['subtitles'] == expected
+            exported = await c.get(f'/tasks/{tid}/export?language=zh')
+            assert exported.status_code == 200
+            assert 'First cue' not in exported.text
+
+            authenticated(db, c, bili_uid)
+            bili_res = await c.get(f'/tasks/{bili_tid}/result?language=zh')
+            assert bili_res.status_code == 200
+            assert bili_res.json()['subtitles'] == [{'start_seconds': 0.5, 'end_seconds': 2.0, 'text': 'Bili speech'}]
+
+    asyncio.run(scenario())
+
+

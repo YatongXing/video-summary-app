@@ -372,6 +372,18 @@ class QwenTests(unittest.TestCase):
                 _configured_processor()(SimpleNamespace(task={}))
                 self.assertIsNone(pipeline.call_args.kwargs['adapter'])
 
+    def test_chronological_knowledge_prompt_and_tiered_max_tokens(self):
+        qwen = QwenModelAdapter(KEY)
+        self.assertEqual(qwen.prompt_version, 'qwen-bilingual-v3')
+        for seconds, expected_tokens in ((300.0, 32768), (1200.0, 49152), (4000.0, 65536)):
+            payload = json.loads(
+                qwen.summary_payload(ModelRequest(seconds, (), language='zh'), video_url=TEMP_URL)
+            )
+            self.assertEqual(payload['max_tokens'], expected_tokens)
+            prompt = payload['messages'][0]['content'][1]['text']
+            self.assertIn('chronological summary', prompt)
+            self.assertIn('[00:00-02:30]', prompt)
+
 
 if __name__ == '__main__':
     unittest.main()

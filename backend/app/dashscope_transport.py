@@ -18,10 +18,10 @@ ID_PATTERN = r"[A-Za-z0-9_.:-]{1,128}"
 def summary_max_tokens(duration_seconds: float) -> int:
     """Three-tier output/thinking token budget by video duration."""
     if duration_seconds < 900:
-        return 16384
-    if duration_seconds < 3600:
         return 32768
-    return 49152
+    if duration_seconds < 3600:
+        return 49152
+    return 65536
 
 
 def valid_identifier(value) -> str:

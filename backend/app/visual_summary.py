@@ -67,7 +67,7 @@ def _compact(batch, response):
     return {
         'first_sample': batch.frames[0].sampled_seconds[0],
         'last_sample': batch.frames[-1].sampled_seconds[-1],
-        **{language: {'summary': item['summary'][:2000],
+        **{language: {'summary': item['summary'][:4000],
                       'chapters': [[c['timestamp_seconds'], c['title'][:128]] for c in item['chapters'][:12]]}
            for language, item in response.localized_candidates.items()},
     }
