@@ -176,9 +176,7 @@ def test_result_export_owner_isolation_and_admin_metadata(result_db):
             admin_download=await c.get(f'/tasks/{admin_task}/export?language=en')
             assert admin_download.status_code==200
             assert admin_download.text == (
-                '## Summary\n\nFirst paragraph.\n\n\\<script\\>example\\</script\\>\n1\\. Plain text'
-                '\n\n## Chapters\n\n- 00:00:00 Beginning\n'
-                '- 01:02:03 Q\\&A !\\[example\\](https://example.invalid)\n'
+                '## Summary\n\nFirst paragraph.\n\n\\<script\\>example\\</script\\>\n1\\. Plain text\n'
             )
             metadata=await c.get('/admin/tasks')
             assert metadata.status_code==200
@@ -188,11 +186,13 @@ def test_result_export_owner_isolation_and_admin_metadata(result_db):
             authenticated(db,c,uid)
             response=await c.get(f'/tasks/{tid}/result?language=en')
             assert response.status_code==200,response.text
-            assert response.json()['offline_test'] is True
-            assert response.json()['export']['schema_version']=='1.0'
+            body=response.json()
+            assert body['format']=='legacy_plain'
+            assert body['language']=='en'
+            assert 'chapters' not in body
             for language, expected in (
-                ('zh','## 摘要\n\n离线替身摘要。\n\n## 章节\n\n- 00:00:00 Beginning\n'),
-                ('en','## Summary\n\nOffline synthetic summary.\n\n## Chapters\n\n- 00:00:00 Beginning\n'),
+                ('zh','## 摘要\n\n离线替身摘要。\n'),
+                ('en','## Summary\n\nOffline synthetic summary.\n'),
             ):
                 export=await c.get(f'/tasks/{tid}/export?language={language}')
                 assert export.status_code==200
@@ -386,9 +386,74 @@ def test_subtitles_published_queried_and_excluded_from_markdown(result_db):
             assert 'First cue' not in exported.text
 
             authenticated(db, c, bili_uid)
-            bili_res = await c.get(f'/tasks/{bili_tid}/result?language=zh')
+            bili_res = await c.get(f'/tasks/{bili_tid}/result')
             assert bili_res.status_code == 200
+            assert bili_res.json()['format'] == 'legacy_plain'
+            assert bili_res.json()['language'] == 'zh'
             assert bili_res.json()['subtitles'] == [{'start_seconds': 0.5, 'end_seconds': 2.0, 'text': 'Bili speech'}]
+
+    asyncio.run(scenario())
+
+
+def test_v2_markdown_note_sanitize_publish_and_export(result_db):
+    from app import results
+    from app.model_adapter import TranscriptSegment
+    from app.result_contract import sanitize_note_markdown
+
+    raw = (
+        '```markdown\n'
+        '# Mac OS 计时器漏洞\n\n'
+        '## 1. 核心原因\n\n'
+        '- **类型溢出**：使用 `uint32`。<script>alert(1)</script>\n'
+        '- [安全链接](https://example.invalid/post) 与 [危险链接](javascript:alert(1))\n'
+        '- 保留代码块内 HTML：\n\n'
+        '```html\n<script>console.log(1)</script>\n```\n\n'
+        '## 总结与启示\n\n- 应使用 64 位整数。\n'
+        '```'
+    )
+    sanitized = sanitize_note_markdown(raw)
+    assert not sanitized.startswith('```markdown')
+    assert '&lt;script>alert(1)&lt;/script>' in sanitized
+    assert '[安全链接](https://example.invalid/post)' in sanitized
+    assert 'javascript:' not in sanitized
+    assert '危险链接' in sanitized
+    assert '```html\n<script>console.log(1)</script>\n```' in sanitized
+
+    db = result_db
+    uid, tid, gen = claimed(db)
+    db.execute("UPDATE tasks SET output_language='zh', note_style='detailed' WHERE id=%s", (tid,))
+    cues = (TranscriptSegment(1.0, 3.0, 'Subtitle line should stay out of export'),)
+    results.publish(
+        tid,
+        gen,
+        'result-test-worker',
+        {'zh': {'language': 'zh', 'note_style': 'detailed', 'markdown': sanitized}},
+        synthetic=True,
+        subtitles=cues,
+    )
+
+    async def scenario():
+        async with client() as c:
+            authenticated(db, c, uid)
+            res = await c.get(f'/tasks/{tid}/result')
+            assert res.status_code == 200
+            body = res.json()
+            assert body['format'] == 'markdown'
+            assert body['language'] == 'zh'
+            assert body['note_style'] == 'detailed'
+            assert body['markdown'] == sanitized
+            assert 'chapters' not in body
+            assert body['subtitles'] == [{'start_seconds': 1.0, 'end_seconds': 3.0, 'text': 'Subtitle line should stay out of export'}]
+
+            exp = await c.get(f'/tasks/{tid}/export')
+            assert exp.status_code == 200
+            assert exp.headers['content-disposition'] == 'attachment; filename="video-note-zh.md"'
+            assert '**视频名称**：example.mp4' in exp.text
+            assert '**视频时长**：00:01:00' in exp.text
+            assert '**输出语言**：中文' in exp.text
+            assert '**笔记风格**：详细解析' in exp.text
+            assert sanitized in exp.text
+            assert 'Subtitle line should stay out of export' not in exp.text
 
     asyncio.run(scenario())
 

@@ -2,7 +2,8 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import ResultPanel from './ResultPanel'
 import TaskIdentifier from './TaskIdentifier'
 import { apiFetch } from './api'
-import { TASK_STATUS_LABELS, formatDurationZh } from './format'
+import { NOTE_LANGUAGE_LABELS, NOTE_STYLE_LABELS, TASK_STATUS_LABELS, formatDurationZh } from './format'
+import type { NoteLanguage, NoteStyle } from './format'
 
 type Quota = { credits: number | null; unlimited: boolean; recovery_seconds: number | null }
 type Task = {
@@ -10,6 +11,7 @@ type Task = {
   started_at: string | null; finished_at: string | null; retry_count: number
   cooldown_seconds: number; retry_allowed: boolean; retry_reason: string | null
   failure_category: string | null; failure_code?: string | null; refund_status: string
+  output_language?: NoteLanguage; note_style?: NoteStyle
   duration_seconds?: number; queue_seconds?: number | null; processing_seconds?: number | null; target_seconds?: number | null
 }
 const failures: Record<string, string> = {
@@ -164,6 +166,12 @@ export default function TaskPanel({ csrfToken, refreshVersion, onExpired }: {
           <div className="task-heading"><strong>{task.filename || '未命名视频'}</strong><span className={`task-state state-${task.status.toLowerCase()}`}>{TASK_STATUS_LABELS[task.status]}</span></div>
           <TaskIdentifier taskId={task.id} />
           {task.submitted_at && <p className="task-time">提交于 {new Date(task.submitted_at).toLocaleString()}</p>}
+          {(task.output_language || task.note_style) && (
+            <p className="task-time">
+              笔记设置：{task.output_language ? NOTE_LANGUAGE_LABELS[task.output_language] : '中文'} ·{' '}
+              {task.note_style ? NOTE_STYLE_LABELS[task.note_style] : '详细解析'}
+            </p>
+          )}
           <p>{refunds[task.refund_status] || '额度状态待确认'} · 已接受重试 {task.retry_count} / 20 次</p>
           {(task.status === 'QUEUED' || task.status === 'PROCESSING' || task.status === 'SUCCEEDED') && <div className="task-progress">
             <progress aria-label={TASK_STATUS_LABELS[task.status]} {...(task.status === 'SUCCEEDED' ? { value: 100, max: 100 } : task.status === 'QUEUED' ? { value: 0, max: 100 } : {})} />
@@ -177,7 +185,7 @@ export default function TaskPanel({ csrfToken, refreshVersion, onExpired }: {
           {cooldown > 0 && <p className="task-wait">再次尝试约需等待 {formatDurationZh(cooldown)}。等待结束后仍须由服务器确认。</p>}
           {task.status === 'FAILED' && !task.retry_allowed && cooldown <= 0 && <p className="field-help">{task.retry_count >= 20 ? '已达到累计重试上限。' : task.retry_reason === 'MODEL_DISABLED' ? '此任务的处理模型暂未启用。' : task.retry_reason === 'MODEL_REQUEST_UNCONFIRMED' ? '上次模型调用状态未确认，请联系管理员核对。' : '当前状态暂不可重试，请刷新确认。'}</p>}
           <div className="task-actions"><button className="secondary" type="button" disabled={pending !== null} onClick={() => void removeTask(task)}>删除任务</button>{task.status === 'SUCCEEDED' && <button className="secondary" type="button" onClick={() => setSelectedTask(current => current === task.id ? null : task.id)} aria-expanded={selectedTask === task.id}>{selectedTask === task.id ? '收起结果' : '查看结果'}</button>}{(task.status === 'QUEUED' || task.status === 'PROCESSING') && <button type="button" className="secondary" disabled={pending !== null} onClick={() => void act(task, 'cancel')}>{pending === task.id ? '正在处理…' : '取消任务'}</button>}{task.status === 'FAILED' && <button type="button" className="secondary" disabled={pending !== null || !task.retry_allowed || cooldown > 0} onClick={() => void act(task, 'retry')}>{pending === task.id ? '正在处理…' : '重试任务'}</button>}</div>
-          {selectedTask === task.id && task.status === 'SUCCEEDED' && <ResultPanel key={`result-${task.id}`} taskId={task.id} playback={task.input_kind === 'LOCAL'} onExpired={onExpired} />}
+          {selectedTask === task.id && task.status === 'SUCCEEDED' && <ResultPanel key={`result-${task.id}`} taskId={task.id} onExpired={onExpired} />}
         </li>
       })}</ul>}
       <div className="task-pagination"><button type="button" className="secondary" onClick={() => setOffset(Math.max(0, offset - 20))} disabled={offset === 0 || pending !== null}>上一页</button><span>第 {offset / 20 + 1} 页</span><button type="button" className="secondary" onClick={() => setOffset(offset + 20)} disabled={tasks.length < 20 || pending !== null}>下一页</button></div>

@@ -16,6 +16,7 @@ from app import bilibili_import, cleanup, media, object_store
 from app.bilibili_evidence import AUDIO, SUBTITLES, FULL, fit_visual_subtitles, parse_subtitles
 from app.media_exec import PreprocessError, run_media_command
 from app.model_selection import QWEN_MODEL, validate_choice
+from app.note_prompts import validate_note_preferences
 router=APIRouter()
 
 def staging_dir():
@@ -109,8 +110,9 @@ def safe_filename(value):
     name=''.join(c for c in name if c.isprintable()).strip().strip('.')[:255]
     return name or 'video'
 
-def finish_import(user,identifier,key,path,info,name,cancelled,*,requested_model=QWEN_MODEL,deadline=None):
+def finish_import(user,identifier,key,path,info,name,cancelled,*,requested_model=QWEN_MODEL,output_language='zh',note_style='detailed',extra_prompt='',deadline=None):
     maintenance.ensure_open()
+    output_language,note_style,extra_prompt=validate_note_preferences(output_language,note_style,extra_prompt)
     if cancelled.is_set(): raise media.InputError('IMPORT_CANCELLED','导入已中断。',499)
     with database.connect() as connection:
         if deadline is not None:
@@ -141,9 +143,9 @@ def finish_import(user,identifier,key,path,info,name,cancelled,*,requested_model
             if ledger is None: raise media.InputError('IMPORT_CANCELLED','导入已中断。',499)
             active_session(connection,user)
             if cancelled.is_set(): raise media.InputError('IMPORT_CANCELLED','导入已中断。',499)
-            row=connection.execute('''INSERT INTO tasks(user_id,input_kind,display_filename,duration_seconds,requested_model,bilibili_evidence,submitted_at)
-                VALUES (%s,%s,%s,%s,%s,%s,clock_timestamp()) RETURNING id,status,requested_model''',
-                (user.id,info['input_kind'],name,info['media'].duration_seconds,requested_model,info.get('evidence', FULL))).fetchone()
+            row=connection.execute('''INSERT INTO tasks(user_id,input_kind,display_filename,duration_seconds,requested_model,bilibili_evidence,output_language,note_style,extra_prompt,submitted_at)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,clock_timestamp()) RETURNING id,status,requested_model,output_language,note_style''',
+                (user.id,info['input_kind'],name,info['media'].duration_seconds,requested_model,info.get('evidence', FULL),output_language,note_style,extra_prompt)).fetchone()
             connection.execute('''INSERT INTO media_assets(task_id,user_id,asset_kind,storage_key,byte_size,has_audio,storage_backend,storage_bucket,storage_version)
                 VALUES (%s,%s,'ORIGINAL',%s,%s,%s,%s,%s,%s)''',(row['id'],user.id,key,path.stat().st_size,info['media'].has_audio,ledger['storage_backend'],ledger['storage_bucket'],ledger['storage_version']))
             if info.get('subtitle'):
@@ -162,13 +164,14 @@ def finish_import(user,identifier,key,path,info,name,cancelled,*,requested_model
         try: path.unlink(missing_ok=True)
         except OSError: pass
         return {'id':str(row['id']),'status':row['status'],'filename':name,'duration_seconds':info['media'].duration_seconds,'has_audio':info['media'].has_audio,'requested_model':row['requested_model'],
+                'output_language':row['output_language'],'note_style':row['note_style'],
                 **({'evidence':info['evidence'], 'has_subtitles':bool(info.get('subtitle'))} if 'evidence' in info else {})}
     except BaseException:
         if deadline is None:
             cleanup_import(identifier,key,path,True)
         raise
 
-async def validate_and_finish(request,user,identifier,key,path,input_kind,filename,requested_model):
+async def validate_and_finish(request,user,identifier,key,path,input_kind,filename,requested_model,output_language='zh',note_style='detailed',extra_prompt=''):
     maintenance.ensure_open()
     cancelled=threading.Event()
     async def watch():
@@ -183,7 +186,7 @@ async def validate_and_finish(request,user,identifier,key,path,input_kind,filena
     try:
         info=await run_in_threadpool(media.validate_media,path)
         if await request.is_disconnected(): cancelled.set()
-        finishing=asyncio.create_task(run_in_threadpool(finish_import,user,identifier,key,path,{'input_kind':input_kind,'media':info},filename or f'imported-video.{info.container}',cancelled,requested_model=requested_model))
+        finishing=asyncio.create_task(run_in_threadpool(finish_import,user,identifier,key,path,{'input_kind':input_kind,'media':info},filename or f'imported-video.{info.container}',cancelled,requested_model=requested_model,output_language=output_language,note_style=note_style,extra_prompt=extra_prompt))
         try:
             return await asyncio.shield(finishing)
         except BaseException:
@@ -204,6 +207,16 @@ async def upload(request:Request,user:Principal=Depends(mutation_user)):
     maintenance.ensure_open()
     if request.headers.get('x-upload-authorized')!='true': raise media.InputError('RIGHTS_REQUIRED','请先确认拥有上传和处理授权。',400)
     requested_model=validate_choice(request.headers.get('x-video-model'))
+    raw_extra=request.headers.get('x-note-extra-prompt','')
+    try:
+        decoded_extra=unquote(raw_extra,errors='strict') if raw_extra else ''
+    except UnicodeError:
+        raise media.InputError('INVALID_EXTRA_PROMPT','自定义补充要求编码无效。',400) from None
+    output_language,note_style,extra_prompt=validate_note_preferences(
+        request.headers.get('x-note-language','zh'),
+        request.headers.get('x-note-style','detailed'),
+        decoded_extra,
+    )
     filename=safe_filename(request.headers.get('x-video-filename','video'))
     length=request.headers.get('content-length')
     if length:
@@ -226,7 +239,7 @@ async def upload(request:Request,user:Principal=Depends(mutation_user)):
                         target.write(chunk)
                         maintenance.ensure_open()
             if length is not None and total!=int(length): raise media.InputError('INVALID_MEDIA','视频上传不完整。')
-            return await validate_and_finish(request,user,identifier,key,path,'LOCAL',filename,requested_model)
+            return await validate_and_finish(request,user,identifier,key,path,'LOCAL',filename,requested_model,output_language,note_style,extra_prompt)
         except BaseException as error:
             cleanup_import(identifier,key,path,False)
             if isinstance(error, media.InputError): raise
@@ -240,6 +253,9 @@ class URLInput(BaseModel):
     rights_confirmed:StrictBool
     model:str=QWEN_MODEL
     combine_visual:StrictBool=False
+    output_language:str='zh'
+    note_style:str='detailed'
+    extra_prompt:str=''
 
 @router.post('/inputs/bilibili',status_code=201)
 async def import_bilibili(data:URLInput,request:Request,user:Principal=Depends(mutation_user)):
@@ -251,6 +267,11 @@ async def import_bilibili(data:URLInput,request:Request,user:Principal=Depends(m
     if data.rights_confirmed is not True:
         raise media.InputError('RIGHTS_REQUIRED','请先确认拥有导入和处理授权。',400)
     requested_model=validate_choice(data.model)
+    output_language,note_style,extra_prompt=validate_note_preferences(
+        data.output_language,
+        data.note_style,
+        data.extra_prompt,
+    )
     bvid,part=bilibili_import.source_url(data.url)
     budget = bilibili_import.VISUAL_IMPORT_SECONDS if data.combine_visual else bilibili_import.IMPORT_SECONDS
     identifier,key,path=await run_in_threadpool(lambda:begin_import(user,expires_in=budget+60))
@@ -321,7 +342,8 @@ async def import_bilibili(data:URLInput,request:Request,user:Principal=Depends(m
                     raise
                 return await wait_thread(lambda:finish_import(
                     user,identifier,key,path,{'input_kind':'BILIBILI','media':info,'evidence':evidence,'subtitle':subtitle},
-                    f'{bvid}-p{part}.{info.container}',cancelled,requested_model=requested_model,deadline=deadline))
+                    f'{bvid}-p{part}.{info.container}',cancelled,requested_model=requested_model,
+                    output_language=output_language,note_style=note_style,extra_prompt=extra_prompt,deadline=deadline))
     except BaseException as error:
         cancelled.set()
         if watcher.done() and not watcher.cancelled():

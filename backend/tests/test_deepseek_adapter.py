@@ -38,26 +38,23 @@ def upload_policy(limit=1024**2, *, expires_in=300, host=UPLOAD_HOST):
 
 
 
-def candidates():
-    result = {}
-    for language, words in (('zh', '蓝色画面和合成音'), ('en', 'Blue picture and a tone')):
-        result[language] = {
-            'language': language, 'summary': words, 'overview': words, 'points': [words] * 3,
-            'chapters': [{'timestamp_seconds': 0, 'title': words}],
-            'key_events': [{'timestamp_seconds': 0, 'title': words, 'description': words}],
-            'limitations': ['Synthetic evidence'],
+def candidates(language='zh', note_style='detailed'):
+    markdown = (
+        '# 蓝色画面分析笔记\n\n## 1. 核心观察\n\n- **内容**：蓝色画面和合成音\n\n## 总结与启示\n\n- 合成验证完成。'
+        if language == 'zh' else
+        '# Blue Frame Analysis Note\n\n## 1. Key Observations\n\n- **Content**: Blue picture and a tone\n\n## Summary and Takeaways\n\n- Synthetic check complete.'
+    )
+    return {
+        language: {
+            'language': language,
+            'note_style': note_style,
+            'markdown': markdown,
         }
-    return result
+    }
 
 
-def visual_candidates(frame_id=1):
-    result = candidates()
-    for candidate in result.values():
-        for field in ('chapters', 'key_events'):
-            for item in candidate[field]:
-                del item['timestamp_seconds']
-                item['frame_id'] = frame_id
-    return result
+def visual_candidates():
+    return candidates()
 
 
 class Reply(io.BytesIO):
@@ -149,7 +146,7 @@ class MockDeepSeekTransport:
             assert method == 'POST' and path == adapter.CHAT_PATH
             data = json.loads(body)
             assert data['model'] == 'deepseek-v4.1-flash' and 'effort' not in json.dumps(data)
-            assert data['response_format'] == {'type': 'json_object'}
+            assert 'response_format' not in data
             assert data['stream'] is True and data['stream_options'] == {'include_usage': True}
             assert headers['Accept'] == 'text/event-stream'
             parts = data['messages'][1]['content']
@@ -174,7 +171,12 @@ def summary_stream(document=None, *, done=True, finish='stop'):
     def event(data):
         return b'data: ' + json.dumps(data, ensure_ascii=False).encode() + b'\r\n\r\n'
 
-    text = json.dumps(candidates() if document is None else document, ensure_ascii=False)
+    if document is None:
+        text = candidates()['zh']['markdown']
+    elif isinstance(document, str):
+        text = document
+    else:
+        text = json.dumps(document, ensure_ascii=False)
     return (
         b': keep-alive\r\n\r\n' + event({
             'id': 'stream-fixture', 'model': 'deepseek-v4.1-flash',
@@ -239,7 +241,7 @@ class DelayedChatGateway:
             if self.stream_parts is None:
                 if self.stop.wait(self.delay):
                     return
-                self.send_stream(summary_stream(visual_candidates()), delay=0)
+                self.send_stream(summary_stream(), delay=0)
             else:
                 self.send_stream(self.stream_parts, delay=self.delay)
 
@@ -269,14 +271,14 @@ class DeepSeekTests(unittest.TestCase):
         self.audio = SimpleNamespace(start_seconds=1.25, end_seconds=3)
         self.phase = Mock()
 
-    def test_transcript_pts_and_bilingual_payload(self):
+    def test_transcript_pts_and_markdown_payload(self):
         with patch.object(adapter.http.client, 'HTTPSConnection', MockDeepSeekTransport):
             url = self.adapter.upload_audio(self.path, lambda: True)
             segments = self.adapter.transcribe(url, self.audio, 3, lambda: True, self.phase)
             result = self.adapter.analyze(ModelRequest(3, (VisualEvidence(0, b'JPEG'),),
                                                        transcript=segments), lambda: True, self.phase)
         self.assertEqual(segments, (TranscriptSegment(1.35, 1.75, 'Synthetic transcript'),))
-        self.assertEqual(set(result.localized_candidates), {'zh', 'en'})
+        self.assertEqual(set(result.localized_candidates), {'zh'})
         self.assertEqual([entry.args for entry in self.phase.call_args_list], [
             ('ASR_SUBMITTING',), ('ASR_WAITING', JOB), ('ASR_COMPLETE',), ('SUMMARY_SUBMITTING',), ('FINISHED',)])
         self.assertEqual(result.usage.output_tokens, 9000)
@@ -368,7 +370,7 @@ class DeepSeekTests(unittest.TestCase):
         with DelayedChatGateway(8.25) as gateway, \
                 patch.object(adapter.http.client, 'HTTPSConnection', gateway.connection):
             result = self.adapter.analyze(request, lambda: None, self.phase)
-        self.assertEqual(set(result.localized_candidates), {'zh', 'en'})
+        self.assertEqual(set(result.localized_candidates), {'zh'})
         self.assertEqual(gateway.requests, 1)
         self.assertEqual(self.phase.call_args_list[-1].args, ('FINISHED',))
 
@@ -382,7 +384,7 @@ class DeepSeekTests(unittest.TestCase):
         self.assertEqual(gateway.requests, 1)
         self.phase.assert_called_once_with('SUMMARY_SUBMITTING')
 
-    def test_long_summary_reads_bilingual_sse_and_final_usage(self):
+    def test_long_summary_reads_markdown_sse_and_final_usage(self):
         request = ModelRequest(6953, (VisualEvidence(0, b'JPEG'),), transcript=(
             TranscriptSegment(0, 1, 'Fixture'),))
         with DelayedChatGateway(.01, stream_parts=summary_stream()) as gateway, patch.object(
@@ -394,7 +396,7 @@ class DeepSeekTests(unittest.TestCase):
         self.assertEqual(gateway.requests, 1)
         self.assertIs(gateway.payload['stream'], True)
         self.assertEqual(gateway.payload['stream_options'], {'include_usage': True})
-        self.assertEqual(gateway.payload['response_format'], {'type': 'json_object'})
+        self.assertNotIn('response_format', gateway.payload)
         self.assertIs(gateway.payload['enable_thinking'], True)
         self.assertEqual([call.args for call in self.phase.call_args_list],
                          [('SUMMARY_SUBMITTING',), ('FINISHED',)])
@@ -447,22 +449,14 @@ class DeepSeekTests(unittest.TestCase):
 
     def test_summary_failures_keep_metadata_and_length_is_explicit(self):
         valid = candidates()
-        wrong_field = candidates()
-        wrong_field['en']['points'] = []
-        wrong_time = candidates()
-        wrong_time['en']['chapters'][0]['timestamp_seconds'] = 1200
-        wrong_language = candidates()
-        wrong_language['en']['language'] = 'zh'
+        valid_md = valid['zh']['markdown']
         request = ModelRequest(1003.762, (VisualEvidence(0, b'JPEG'),),
                                transcript=(TranscriptSegment(.1, .5, 'Fixture'),))
         for reason, content, used, expected, diagnostic in (
-                ('length', '{"zh":', 32768, 'output_truncated', None),
-                ('stop', '{"zh":', 32768, 'invalid_response', 'json'),
-                ('stop', json.dumps({'zh': valid['zh']}), 20, 'invalid_response', 'language'),
-                ('stop', json.dumps(wrong_field), 30, 'invalid_response', 'fields'),
-                ('stop', json.dumps(wrong_language), 30, 'invalid_response', 'language'),
-                ('stop', json.dumps(wrong_time), 30, 'invalid_response', 'timestamp'),
-                ('stop', json.dumps(valid), 32768, None, None)):
+                ('length', '# Partial note', 32768, 'output_truncated', None),
+                ('stop', '   ', 32768, 'invalid_response', 'markdown'),
+                ('stop', '```markdown\n   \n```', 20, 'invalid_response', 'markdown'),
+                ('stop', valid_md, 32768, None, None)):
             with self.subTest(reason=reason, diagnostic=diagnostic):
                 raw = {'id': 'observed-call', 'model': 'deepseek-v4.1-flash',
                        'choices': [{'finish_reason': reason, 'message': {'content': content,
@@ -490,40 +484,28 @@ class DeepSeekTests(unittest.TestCase):
                 self.assertEqual(submitted['max_tokens'], 49152)
                 self.assertIs(submitted['enable_thinking'], True)
                 self.assertIs(submitted['stream'], True)
+                self.assertNotIn('response_format', submitted)
                 self.assertNotIn('reasoning_effort', submitted)
 
-    def test_visual_only_maps_frame_ids_and_rejects_invented_evidence(self):
+    def test_visual_only_appends_no_speech_notice_without_hallucinating_speech(self):
         request = ModelRequest(30.526667, (VisualEvidence(0, b'JPEG'), VisualEvidence(12.34567, b'JPEG')))
-        for frame_id in (2, 3, True, '2', None):
-            raw = visual_candidates(frame_id)
-            if frame_id is None:
-                del raw['zh']['chapters'][0]['frame_id']
-                raw['zh']['chapters'][0]['timestamp_seconds'] = 12.35
-            reply = {'id': 'frame-only', 'model': 'deepseek-v4.1-flash',
-                     'choices': [{'finish_reason': 'stop', 'message': {'content': json.dumps(raw)}}],
-                     'usage': {'prompt_tokens': 10, 'completion_tokens': 20}}
-            with self.subTest(frame_id=frame_id), patch.object(adapter, '_json_request', return_value=reply) as http:
-                if type(frame_id) is not int or frame_id != 2:
-                    with self.assertLogs(adapter.logger.name, level='WARNING') as logs, self.assertRaises(AdapterError):
-                        self.adapter.analyze(request, lambda: None, self.phase)
-                    self.assertIn('"reason": "visual_evidence"', logs.output[0])
-                else:
-                    response = self.adapter.analyze(request, lambda: None, self.phase)
-                    for lang, item in response.localized_candidates.items():
-                        self.assertIn(adapter.NO_SPEECH_NOTE[lang], item['summary'])
-                        for field in ('chapters', 'key_events'):
-                            self.assertEqual(item[field][0]['timestamp_seconds'], 12.34567)
-                            self.assertNotIn('frame_id', item[field][0])
-                submitted = json.loads(http.call_args.args[4])
-                self.assertEqual(submitted['max_tokens'], 32768)
-                self.assertIn('Frame 2 at', submitted['messages'][1]['content'][3]['text'])
-                evidence = json.loads(submitted['messages'][1]['content'][0]['text'])
-                self.assertEqual(evidence['transcript'], [])
-                self.assertIn('Do not infer speech', ' '.join(evidence['limitations']))
+        reply = {'id': 'frame-only', 'model': 'deepseek-v4.1-flash',
+                 'choices': [{'finish_reason': 'stop', 'message': {'content': candidates()['zh']['markdown']}}],
+                 'usage': {'prompt_tokens': 10, 'completion_tokens': 20}}
+        with patch.object(adapter, '_json_request', return_value=reply) as http:
+            response = self.adapter.analyze(request, lambda: None, self.phase)
+        self.assertIn(adapter.NO_SPEECH_NOTE['zh'], response.candidate['markdown'])
+        self.assertEqual(response.localized_candidates['zh']['markdown'], response.candidate['markdown'])
+        submitted = json.loads(http.call_args.args[4])
+        self.assertEqual(submitted['max_tokens'], 32768)
+        self.assertIn('Frame 2 at', submitted['messages'][1]['content'][3]['text'])
+        evidence = json.loads(submitted['messages'][1]['content'][0]['text'])
+        self.assertEqual(evidence['transcript'], [])
+        self.assertIn('Do not infer speech', ' '.join(evidence['limitations']))
 
     def test_output_budget_boundaries(self):
         raw = {'id': 'budget', 'model': 'deepseek-v4.1-flash',
-               'choices': [{'finish_reason': 'stop', 'message': {'content': json.dumps(visual_candidates())}}],
+               'choices': [{'finish_reason': 'stop', 'message': {'content': candidates()['zh']['markdown']}}],
                'usage': {'prompt_tokens': 10, 'completion_tokens': 20}}
         for seconds, budget in ((899.999, 32768), (900, 49152), (3599.999, 49152),
                                 (3600, 65536), (7200, 65536)):
@@ -566,16 +548,21 @@ class DeepSeekTests(unittest.TestCase):
                 {'timestamp_seconds': 12.0, 'source': 'speech', 'text': 'invented speech'},
             ]}, no_speech)
 
-    def test_chronological_knowledge_prompt_and_compact_budget(self):
-        from app.visual_summary import _compact
+    def test_markdown_note_prompt_styles_and_compact_budget(self):
+        from app.visual_summary import _compact, _fit_synthesis_request
 
-        self.assertEqual(self.adapter.prompt_version, 'deepseek-bilingual-v4')
+        self.assertEqual(self.adapter.prompt_version, 'deepseek-note-v5')
         payload = json.loads(
-            self.adapter.summary_payload(ModelRequest(60.0, (VisualEvidence(0, b'JPEG'),)))
+            self.adapter.summary_payload(
+                ModelRequest(60.0, (VisualEvidence(0, b'JPEG'),), language='en', note_style='meeting_minutes', extra_prompt='List owners')
+            )
         )
         system_prompt = payload['messages'][0]['content']
-        self.assertIn('chronological summary', system_prompt)
-        self.assertIn('[00:00-02:30]', system_prompt)
+        self.assertIn('Meeting Minutes', system_prompt)
+        self.assertIn('Key Decisions Summary', system_prompt)
+        self.assertIn('Additional Notes', system_prompt)
+        self.assertIn('<user_preferences>', system_prompt)
+        self.assertIn('List owners', system_prompt)
 
         facts_payload = json.loads(
             self.adapter.summary_payload(
@@ -583,20 +570,30 @@ class DeepSeekTests(unittest.TestCase):
             )
         )
         self.assertEqual(facts_payload['max_tokens'], 4096)
+        self.assertEqual(facts_payload['response_format'], {'type': 'json_object'})
         self.assertIn('formulas', facts_payload['messages'][0]['content'])
 
         batch = ModelRequest(120.0, (VisualEvidence(0, b'JPEG', sampled_seconds=(0, 6)),))
-        long_summary = 'x' * 3500
+        long_note = 'x' * 7500
         compacted = _compact(
             batch,
-            SimpleNamespace(
-                localized_candidates={
-                    'zh': {'summary': long_summary, 'chapters': [{'timestamp_seconds': 0, 'title': 'A'}]},
-                    'en': {'summary': long_summary, 'chapters': [{'timestamp_seconds': 0, 'title': 'A'}]},
-                }
-            ),
+            SimpleNamespace(candidate={'language': 'zh', 'markdown': long_note}, localized_candidates=None),
         )
-        self.assertEqual(len(compacted['zh']['summary']), 3500)
+        self.assertEqual(len(compacted['markdown']), 6000)
+
+        tight_adapter = SimpleNamespace(
+            max_summary_bytes=1200,
+            summary_payload=lambda req: json.dumps(
+                [{'markdown': item['markdown']} for item in req.batch_summaries]
+            ).encode(),
+        )
+        fitted = _fit_synthesis_request(
+            ModelRequest(120.0, ()),
+            [{'first_sample': 0, 'last_sample': 6, 'markdown': 'a' * 900},
+             {'first_sample': 6, 'last_sample': 12, 'markdown': 'b' * 900}],
+            tight_adapter,
+        )
+        self.assertLessEqual(len(tight_adapter.summary_payload(fitted)), 1200)
 
     def test_asr_poll_retries_transient_disconnect_and_5xx_without_retrying_definitive_errors(self):
         from app.preprocess import PreparedAudio

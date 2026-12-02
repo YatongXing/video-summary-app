@@ -400,7 +400,7 @@ def test_deepseek_stream_publishes_only_after_complete_response(bridge, monkeypa
         assert gateway.payload['stream'] is True
 
     if complete:
-        assert db.execute("SELECT language FROM task_results ORDER BY language").fetchall() == [('en',), ('zh',)]
+        assert db.execute("SELECT language FROM task_results ORDER BY language").fetchall() == [('zh',)]
         assert db.execute("SELECT status FROM tasks").fetchone() == ('SUCCEEDED',)
         assert db.execute("SELECT subtitles FROM tasks").fetchone()[0] == [[0.1, 0.5, 'Fixture']]
         assert db.execute("SELECT status,deepseek_phase,input_tokens,output_tokens FROM model_calls").fetchone() == (
@@ -436,16 +436,17 @@ def test_deepseek_asr_and_summary_outcomes_at_publication(bridge, monkeypatch, o
         assert json.loads(json.loads(body)['messages'][1]['content'][0]['text'])['transcript'] == []
         return {'id': 'fixture-summary', 'model': 'deepseek-v4.1-flash',
                 'choices': [{'finish_reason': 'length' if outcome == 'truncated' else 'stop',
-                             'message': {'content': json.dumps(visual_candidates())}}],
+                             'message': {'content': visual_candidates()['zh']['markdown']}}],
                 'usage': {'prompt_tokens': 10, 'completion_tokens': 8192}}
 
     monkeypatch.setattr(deepseek_adapter, '_json_request', reply)
     if outcome == 'no_words':
         pipeline.run_pipeline(context, processor)
         results = db.execute('SELECT language,export_document FROM task_results ORDER BY language').fetchall()
-        assert len(results) == 2
-        for language, doc in results:
-            assert deepseek_adapter.NO_SPEECH_NOTE[language] in doc['summary']
+        assert len(results) == 1
+        language, doc = results[0]
+        assert language == 'zh' and doc['schema_version'] == '2.0'
+        assert deepseek_adapter.NO_SPEECH_NOTE[language] in doc['markdown']
         assert db.execute('SELECT status FROM tasks WHERE id=%s', (context.id,)).fetchone() == ('SUCCEEDED',)
         assert db.execute('SELECT credits_available FROM users').fetchone() == (0,)
     else:
@@ -490,4 +491,73 @@ def test_qwen_temp_oss_attaches_embedded_subtitles_without_polluting_model_reque
     assert seen['transcript'] == ()
     assert seen['video_url'].startswith('oss://')
     assert response.subtitles == extracted
+    assert not list(root.iterdir())
+
+
+@pytest.mark.parametrize('evidence', ('PLATFORM_SUBTITLES', 'AUDIO_ONLY', 'FULL_MEDIA'))
+def test_bilibili_paths_propagate_note_preferences(bridge, monkeypatch, evidence):
+    from app import bilibili_visual, deepseek_adapter, pipeline, qwen_adapter
+    from app.model_adapter import ModelResponse, TokenUsage, TranscriptSegment, VisualEvidence
+
+    db, context, _, root, _ = bridge
+    db.execute(
+        "UPDATE tasks SET input_kind='BILIBILI', bilibili_evidence=%s, duration_seconds=10.0, output_language='en', "
+        "note_style='tutorial', extra_prompt='Keep exact formulas' WHERE id=%s",
+        (evidence, context.id),
+    )
+    processor = qwen_adapter.QwenModelAdapter('sk-ws-synthetic-fixture')
+    seen = {}
+
+    if evidence == 'PLATFORM_SUBTITLES':
+        monkeypatch.setattr(
+            processing,
+            'download_original',
+            lambda key, path, checkpoint, inline_limit=None: path.write_text(
+                json.dumps({'language': 'zh', 'segments': [[0.0, 9.0, 'Subtitle cue']]}), encoding='utf-8'
+            ),
+        )
+    elif evidence == 'AUDIO_ONLY':
+        monkeypatch.setattr(
+            processing,
+            'download_original',
+            lambda key, path, checkpoint, inline_limit=None: path.write_bytes(b'audio'),
+        )
+        monkeypatch.setattr(deepseek_adapter.DeepSeekModelAdapter, 'upload_audio', lambda *_: 'oss://fixture/a.m4a')
+        monkeypatch.setattr(
+            deepseek_adapter.DeepSeekModelAdapter,
+            'transcribe',
+            lambda *_: (TranscriptSegment(0.5, 2.0, 'ASR cue'),),
+        )
+        monkeypatch.setenv('MODEL_CALLS_ENABLED', 'true')
+        monkeypatch.setenv('DASHSCOPE_API_KEY', 'sk-ws-synthetic-fixture')
+    else:
+        monkeypatch.setattr(
+            processing,
+            'download_original',
+            lambda key, path, checkpoint, inline_limit=None: path.write_bytes(b'video'),
+        )
+        monkeypatch.setattr(bilibili_visual, 'ensure_space', lambda *_: None)
+        monkeypatch.setattr(
+            bilibili_visual,
+            'prepare_visual',
+            lambda *args, **kwargs: (
+                (VisualEvidence(0.0, b'JPEG', sampled_seconds=(0.0,)),),
+                None,
+            ),
+        )
+
+    def fake_analyze(request, checkpoint=None, *, cancelled=None, deadline=None):
+        seen['language'] = request.language
+        seen['note_style'] = request.note_style
+        seen['extra_prompt'] = request.extra_prompt
+        candidate = {'language': request.language, 'note_style': request.note_style, 'markdown': '# Note\n\n- Step 1'}
+        return ModelResponse(candidate, (), 'req-bili-pref', TokenUsage(10, 10),
+                             processor.model_version, processor.adapter_version, {request.language: candidate})
+
+    monkeypatch.setattr(processor, 'analyze', fake_analyze)
+    pipeline.run_pipeline(context, processor)
+    assert seen == {'language': 'en', 'note_style': 'tutorial', 'extra_prompt': 'Keep exact formulas'}
+    assert db.execute('SELECT language, presentation FROM task_results WHERE task_id=%s', (context.id,)).fetchone() == (
+        'en', {'format': 'markdown', 'note_style': 'tutorial'}
+    )
     assert not list(root.iterdir())

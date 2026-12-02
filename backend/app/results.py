@@ -19,8 +19,11 @@ from app.result_contract import (
     OutputError,
     markdown_escape as _markdown_text,
     parse_json_candidate as _parse,
+    render_legacy_markdown,
     render_markdown,
+    render_note_markdown,
     validate_export,
+    validate_note_export,
     validate_output,
 )
 
@@ -52,19 +55,51 @@ def _serialize_subtitles(raw_subtitles, duration):
     ]
 
 
+def _validate_publish_candidates(candidates, filename, duration):
+    if not isinstance(candidates, dict) or not candidates or not set(candidates) <= {"zh", "en"}:
+        raise OutputError()
+    is_v2 = any(isinstance(item, dict) and "markdown" in item for item in candidates.values())
+    if is_v2:
+        if len(candidates) != 1:
+            raise OutputError()
+        validated = {}
+        for language, candidate in candidates.items():
+            if not isinstance(candidate, dict) or set(candidate) != {"language", "note_style", "markdown"}:
+                raise OutputError()
+            if candidate["language"] != language:
+                raise OutputError("language")
+            doc = validate_note_export(
+                {
+                    "schema_version": "2.0",
+                    "video": {"filename": filename, "duration_seconds": float(duration)},
+                    "language": language,
+                    "note_style": candidate["note_style"],
+                    "markdown": candidate["markdown"],
+                }
+            )
+            validated[language] = {
+                "export": doc,
+                "presentation": {"format": "markdown", "note_style": doc["note_style"]},
+            }
+        return validated
+    if set(candidates) != {"zh", "en"}:
+        raise OutputError()
+    return {
+        language: validate_output(candidate, filename, duration, language)
+        for language, candidate in candidates.items()
+    }
+
+
 def publish(task_id, generation, owner, candidates, synthetic=False, subtitles=()):
     """The validated bodies, asset ledger and successful state commit together."""
     maintenance.ensure_open()
-    if not isinstance(candidates, dict) or set(candidates) != {"zh", "en"}:
+    if not isinstance(candidates, dict) or not candidates or not set(candidates) <= {"zh", "en"}:
         raise OutputError()
     with tasks.connect() as connection:
         user, task = tasks.lock_user_and_task(connection, task_id)
         assert_fence(task, user, generation, owner, tasks.utcnow())
         normalized_subtitles = _normalize_subtitles(subtitles, task["duration_seconds"])
-        results = {
-            language: validate_output(candidate, task["display_filename"], task["duration_seconds"], language)
-            for language, candidate in candidates.items()
-        }
+        results = _validate_publish_candidates(candidates, task["display_filename"], task["duration_seconds"])
         connection.execute(
             "UPDATE tasks SET subtitles=%s WHERE id=%s AND user_id=%s",
             (Jsonb(normalized_subtitles) if normalized_subtitles else None, task_id, user["id"]),
@@ -112,28 +147,79 @@ def _active_content(connection, task_id, user, purpose=None, scope="summary", re
     return authorize_owner(connection, user, task_id)
 
 
-def get_result(task_id, user, language, purpose=None, *, request_id=None, display_only=False):
+def get_result(task_id, user, language=None, purpose=None, *, request_id=None, display_only=False):
     with tasks.connect() as connection:
         task = _active_content(connection, task_id, user, purpose, "summary", request_id=request_id)
         if task["status"] != "SUCCEEDED":
             raise HTTPException(409, "Result is not ready")
-        row = connection.execute(
-            "SELECT * FROM task_results WHERE task_id=%s AND user_id=%s AND language=%s",
-            (task_id, task["user_id"], language),
-        ).fetchone()
+        rows = connection.execute(
+            "SELECT * FROM task_results WHERE task_id=%s AND user_id=%s "
+            "ORDER BY CASE WHEN language='zh' THEN 0 ELSE 1 END, created_at ASC",
+            (task_id, task["user_id"]),
+        ).fetchall()
+        if not rows:
+            raise HTTPException(409, "Result is not ready")
+
+        v2_rows = [
+            r for r in rows
+            if isinstance(r.get("export_document"), dict) and r["export_document"].get("schema_version") == "2.0"
+        ]
+        if v2_rows:
+            row = v2_rows[0]
+            if language is not None and row["language"] != language:
+                raise HTTPException(409, "Result is not ready")
+            try:
+                doc = validate_note_export(row["export_document"])
+                if doc["language"] != row["language"]:
+                    raise OutputError()
+                pres = row.get("presentation")
+                if not isinstance(pres, dict) or pres.get("format") != "markdown" or pres.get("note_style") != doc["note_style"]:
+                    raise OutputError()
+            except (OutputError, TypeError, KeyError, ValueError):
+                raise HTTPException(409, "Stored result failed validation") from None
+            _active_content(connection, task_id, user, purpose, "summary", request_id=request_id)
+            subtitle_items = _serialize_subtitles(
+                task.get("subtitles") or task.get("bilibili_transcript"),
+                task["duration_seconds"],
+            )
+            row_lang = doc["language"]
+            evidence = LABELS[task.get("bilibili_evidence", FULL)][row_lang] if task["input_kind"] == "BILIBILI" else None
+            payload = {
+                "format": "markdown",
+                "language": row_lang,
+                "note_style": doc["note_style"],
+                "markdown": doc["markdown"],
+                "subtitles": subtitle_items,
+            }
+            if evidence is not None:
+                payload["evidence"] = evidence
+            if not display_only:
+                payload.update(
+                    {
+                        "schema_version": "2.0",
+                        "filename": doc["video"]["filename"],
+                        "duration_seconds": doc["video"]["duration_seconds"],
+                        "offline_test": row["synthetic"],
+                    }
+                )
+            return payload
+
+        # Legacy 1.0 fallback: read-only plain text summary (zh preferred), no chapters or bilingual toggle.
+        row = next((r for r in rows if language is not None and r["language"] == language), None) if language is not None else rows[0]
         if row is None:
             raise HTTPException(409, "Result is not ready")
+        row_lang = row["language"]
         try:
             validate_export(row["export_document"])
-            if row["export_document"]["language"] != language:
+            if row["export_document"]["language"] != row_lang:
                 raise OutputError()
             candidate = dict(
                 row["presentation"],
-                language=language,
+                language=row_lang,
                 summary=row["export_document"]["summary"],
                 key_events=row["export_document"]["key_events"],
             )
-            validated = validate_output(candidate, task["display_filename"], task["duration_seconds"], language)
+            validated = validate_output(candidate, task["display_filename"], task["duration_seconds"], row_lang)
             if validated["export"] != row["export_document"]:
                 raise OutputError()
         except (OutputError, TypeError, KeyError, ValueError):
@@ -143,44 +229,45 @@ def get_result(task_id, user, language, purpose=None, *, request_id=None, displa
             task.get("subtitles") or task.get("bilibili_transcript"),
             task["duration_seconds"],
         )
-        if task["input_kind"] == "BILIBILI":
-            evidence = LABELS[task.get("bilibili_evidence", FULL)][language]
-            if display_only:
-                return {
-                    "language": language,
-                    "export": {"summary": validated["export"]["summary"]},
-                    "presentation": {"chapters": validated["presentation"]["chapters"]},
-                    "evidence": evidence,
-                    "subtitles": subtitle_items,
+        evidence = LABELS[task.get("bilibili_evidence", FULL)][row_lang] if task["input_kind"] == "BILIBILI" else None
+        payload = {
+            "format": "legacy_plain",
+            "language": row_lang,
+            "summary": validated["export"]["summary"],
+            "subtitles": subtitle_items,
+        }
+        if evidence is not None:
+            payload["evidence"] = evidence
+        if not display_only:
+            payload.update(
+                {
+                    "schema_version": "1.0",
+                    "offline_test": row["synthetic"],
                 }
-            return dict(
-                validated,
-                language=language,
-                offline_test=row["synthetic"],
-                evidence=evidence,
-                subtitles=subtitle_items,
             )
-        return dict(
-            validated,
-            language=language,
-            offline_test=row["synthetic"],
-            subtitles=subtitle_items,
-        )
+        return payload
 
 
 @router.get("/tasks/{task_id}/result")
-def result_route(task_id: UUID, language: str = Query("zh", pattern="^(zh|en)$"), user: Principal = Depends(current_user)):
+def result_route(task_id: UUID, language: str | None = Query(None, pattern="^(zh|en)$"), user: Principal = Depends(current_user)):
     return get_result(task_id, user, language, display_only=True)
 
 
 @router.get("/tasks/{task_id}/export")
-def export_route(task_id: UUID, language: str = Query("zh", pattern="^(zh|en)$"), user: Principal = Depends(current_user)):
-    result = get_result(task_id, user, language)
+def export_route(task_id: UUID, language: str | None = Query(None, pattern="^(zh|en)$"), user: Principal = Depends(current_user)):
+    result = get_result(task_id, user, language, display_only=False)
+    out_lang = result["language"]
+    if result.get("format") == "markdown":
+        content = render_note_markdown(result)
+        filename = f"video-note-{out_lang}.md"
+    else:
+        content = render_legacy_markdown(result, out_lang)
+        filename = f"video-summary-{out_lang}.md"
     return Response(
-        render_markdown(result, language),
+        content,
         media_type="text/markdown",
         headers={
-            "Content-Disposition": f'attachment; filename="video-summary-{language}.md"',
+            "Content-Disposition": f'attachment; filename="{filename}"',
             "X-Content-Type-Options": "nosniff",
             "Cache-Control": "no-store",
         },

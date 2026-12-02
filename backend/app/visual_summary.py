@@ -63,14 +63,34 @@ def _token_counts(usage):
     return {name: getattr(usage, name) for name in ('input_tokens', 'output_tokens', 'cached_tokens')}
 
 
-def _compact(batch, response):
+def _compact(batch, response, *, max_chars=6000):
+    candidate = response.candidate if isinstance(response.candidate, dict) else {}
+    markdown = candidate.get('markdown', '')
+    if not markdown and response.localized_candidates:
+        first = next(iter(response.localized_candidates.values()), {})
+        markdown = first.get('markdown', '')
     return {
         'first_sample': batch.frames[0].sampled_seconds[0],
         'last_sample': batch.frames[-1].sampled_seconds[-1],
-        **{language: {'summary': item['summary'][:4000],
-                      'chapters': [[c['timestamp_seconds'], c['title'][:128]] for c in item['chapters'][:12]]}
-           for language, item in response.localized_candidates.items()},
+        'language': candidate.get('language', batch.language),
+        'markdown': markdown[:max_chars],
     }
+
+
+def _fit_synthesis_request(base_request, summaries, adapter):
+    final = replace(base_request, batch_summaries=tuple(summaries))
+    limit = adapter.max_summary_bytes
+    if len(adapter.summary_payload(final)) <= limit:
+        return final
+    for cap in (4000, 2500, 1500, 800, 400):
+        shrunk = tuple(
+            {**entry, 'markdown': entry['markdown'][:cap]} if 'markdown' in entry else entry
+            for entry in summaries
+        )
+        final = replace(base_request, batch_summaries=shrunk)
+        if len(adapter.summary_payload(final)) <= limit:
+            return final
+    raise AdapterError('evidence_budget')
 
 
 def summarize_visual(request, adapter, invoke, checkpoint, *, deadline):
@@ -124,7 +144,8 @@ def summarize_visual(request, adapter, invoke, checkpoint, *, deadline):
         if summaries:
             last_picture = request.frames[-1].sampled_seconds[-1]
             speech_tail = tuple(cue for cue in request.transcript if cue.end_seconds > last_picture) if facts_mode else ()
-            final = replace(request, frames=(), transcript=speech_tail, batch_summaries=tuple(summaries))
+            base_final = replace(request, frames=(), transcript=speech_tail)
+            final = _fit_synthesis_request(base_final, summaries, adapter)
             response = run(final, len(batches) + 1)
     except AdapterError as error:
         known = _usage([*usages, error.usage], known_only=True)
@@ -137,6 +158,12 @@ def summarize_visual(request, adapter, invoke, checkpoint, *, deadline):
         }))
         raise AdapterError(error.kind, request_id=error.request_id, usage=known) from None
     if not request.transcript:
-        for language, output in response.localized_candidates.items():
-            output['summary'] += '\n\n' + NO_SPEECH[language]
+        if isinstance(response.candidate, dict) and 'markdown' in response.candidate:
+            response.candidate['markdown'] += '\n\n' + NO_SPEECH[request.language]
+        if response.localized_candidates:
+            for language, output in response.localized_candidates.items():
+                if output is not response.candidate and 'markdown' in output:
+                    output['markdown'] += '\n\n' + NO_SPEECH[language]
+                elif 'summary' in output and 'markdown' not in output:
+                    output['summary'] += '\n\n' + NO_SPEECH[language]
     return replace(response, usage=_usage(usages))

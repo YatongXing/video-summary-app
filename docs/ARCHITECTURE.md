@@ -12,7 +12,7 @@
 | 本地 API、数据库、队列、媒体、结果与日志 | 已采用 | 应用保留无内容的软件重建资料，外部副本按 [ADR-005](adr/ADR-005-cr-001-deletion-troubleshooting.md) 核实处置；外部服务用于千问/DeepSeek 推理与千问平台临时 OSS 媒体传输。 |
 | TypeScript + React + Vite、Qwen3.8-Omni-Flash | 已部署 | 默认模型；本地视频经千问平台临时 OSS（`oss://`）传输，无需自建阿里云私有 OSS 桶。 |
 | DeepSeek-V4.1-Flash 与迁移 012 | 已部署并启用 | 常驻可选模型，支持语音转写与关键帧图文摘要（全时长 SSE）。 |
-| Python API/Worker、PostgreSQL 17、私有 RustFS 1.0.4 | 已部署 | [ADR-004](adr/ADR-004-approved-mvp-architecture-baseline.md)；`vsa-local` 已升级至 `001`～`015` 账本（`subtitles-015-20261201`），`001`～`014` 冻结指纹见 `014` 基线清单。 |
+| Python API/Worker、PostgreSQL 17、私有 RustFS 1.0.4 | 已部署 | [ADR-004](adr/ADR-004-approved-mvp-architecture-baseline.md)；账本升级至 `001`～`016`（`016_note_preferences.sql`），`001`～`015` 保持原字节不变，详见 `014` 基线清单。 |
 | PostgreSQL 持久队列、同源静态前端、Docker Compose | 已批准首轮实施默认 | [ADR-004](adr/ADR-004-approved-mvp-architecture-baseline.md)；保留配置和实测后调整空间。 |
 | 输入容器为 MP4/MOV；视频 H.264/AVC，音轨若存在为 AAC/MP3 | 现行白名单 | 保持 2 小时 / 2 GB 接收上限，详见 [PRD §3](PRD.md#3-媒体输入与校验)、AC-03。 |
 | URL 仅限 HTTPS Bilibili BV 播放页 | Stage C 014 已开放 | 隔离网络下载器与受限出站，实际验证范围见[实测验证记录](E2E_TEST_PLAN.md#实测验证记录)。 |
@@ -44,11 +44,11 @@ API 和 Worker 是两个独立运行单元，共享单一后端代码库；不�
 | 层级 | 模块与职责 |
 | --- | --- |
 | 1. 基础设施与控制原语层 | `database`（统一连接与 `connect_maintenance` 有界超时）、`object_store` 与 `storage`（私有 S3/RustFS 客户端、版本化拦截与流式上传校验）、`control_plane`（无符号链接 JSON 读取与原子写入控制面）、`rate_limit`（PostgreSQL 事务级 `pg_advisory_xact_lock` 滑动窗口阻断与固定窗口限流）、`task_locks`（稳定 inode `flock` 共享生产锁与独占清理锁、子进程 FD 继承）、`deletion_control`（独立删除意图 journal 与身份核验）、`deployment` 与 `maintenance`（数据库角色核验与维护门禁）。 |
-| 2. 纯契约、媒体执行与外部传输层 | `result_contract`（零 I/O 内部 1.0 JSON 解析、双语校验与 Markdown 渲染）、`media_exec` 与 `media` / `preprocess` / `bilibili_visual` / `subtitles`（受控 FFmpeg/FFprobe 执行、安全 demuxer 白名单、数字静音判据、音轨压缩、视觉拼图采样与本地内嵌文本字幕提取）、`bilibili_evidence`（纯字幕解析与文稿结构转换）、`qianwen_temp_upload`（千问平台临时 OSS 上传策略获取与 multipart 直传）、`dashscope_transport`（DashScope HTTPS/SSE 有界读取、用量解析、取消/截止时间中断与双语候选校验）、`qwen_adapter` / `deepseek_adapter` / `visual_summary` / `model_adapter`（模型推理与异步 ASR 适配）。 |
-| 3. 领域编排层 | `ingest`（本地与 Bilibili 流式暂存及校验入库）、`tasks` 与 `queue`（状态机、额度扣退、重试冷却、FIFO 有限越过领取与租约心跳）、`processing`（Worker 尝试编排：源加载、分段证据准备、适配器调用、双语校验发布与计量）、`cleanup` 与 `cleanup_ops`（四态物理清理循环、逐资产核验、90 天脱敏审计与受控维护 CLI）。 |
-| 4. 路由与进程入口层 | `main`（ASGI 生命周期与路由装配）、`auth`（注册、会话与 CSRF）、`task_routes`（个人任务列表、详情、取消与重试）、`results`（所有者双语摘要、Markdown 导出及单连接 `autocommit` 有界复核的视频 Range 续流）、`admin_routes`（管理员任务元数据分页、字面搜索及 `ANY(%s)` 批量聚合查询）、`cleanup_routes`（`DELETE /tasks/{task_id}`）、`retired_routes`（非现行关闭路径统一鉴权后返回 `410`）、`worker`（独立后台消费与清理轮询进程）。 |
+| 2. 纯契约、媒体执行与外部传输层 | `note_prompts`（4 种笔记风格、单语 Markdown 提示词构建与偏好校验）、`result_contract`（零 I/O `2.0` 笔记净化与导出渲染、`1.0` 旧数据只读降级校验）、`media_exec` 与 `media` / `preprocess` / `bilibili_visual` / `subtitles`（受控 FFmpeg/FFprobe 执行、安全 demuxer 白名单、数字静音判据、音轨压缩、视觉拼图采样与本地内嵌文本字幕提取）、`bilibili_evidence`（纯字幕解析与文稿结构转换）、`qianwen_temp_upload`（千问平台临时 OSS 上传策略获取与 multipart 直传）、`dashscope_transport`（DashScope HTTPS/SSE 有界读取、用量解析、取消/截止时间中断与单语笔记校验）、`qwen_adapter` / `deepseek_adapter` / `visual_summary` / `model_adapter`（模型推理与异步 ASR 适配）。 |
+| 3. 领域编排层 | `ingest`（本地与 Bilibili 流式暂存、笔记偏好校验及入库）、`tasks` 与 `queue`（状态机、额度扣退、重试冷却、FIFO 有限越过领取与租约心跳）、`processing`（Worker 尝试编排：源加载、分段证据准备、适配器调用、单语校验发布与计量）、`cleanup` 与 `cleanup_ops`（四态物理清理循环、逐资产核验、90 天脱敏审计与受控维护 CLI）。 |
+| 4. 路由与进程入口层 | `main`（ASGI 生命周期与路由装配）、`auth`（注册、会话与 CSRF）、`task_routes`（个人任务列表、详情、取消与重试）、`results`（所有者 `2.0` Markdown 笔记 / `1.0` 只读降级读取、`.md` 导出及有界复核路由）、`admin_routes`（管理员任务元数据分页、字面搜索及 `ANY(%s)` 批量聚合查询）、`cleanup_routes`（`DELETE /tasks/{task_id}`）、`retired_routes`（非现行关闭路径统一鉴权后返回 `410`）、`worker`（独立后台消费与清理轮询进程）。 |
 
-前端 `frontend/src/` 提取公共模块 `api.ts`（统一同源 `/api` 请求与 CSRF 头注入）与 `format.ts`（模型标识、五态标签与时长/章节时间戳格式化），由 `App.tsx`、`ImportForm.tsx`、`TaskPanel.tsx`、`ResultPanel.tsx`、`AdminPanel.tsx`、`TaskIdentifier.tsx` 和 `FeedbackFooter.tsx` 复用。Web 容器提供前端静态资源并同源转发 API 请求；数据库是任务、额度、租约、删除和审计元数据的唯一权威，媒体内容存放于私有对象存储。
+前端 `frontend/src/` 提取公共模块 `api.ts`（统一同源 `/api` 请求与 CSRF 头注入）、`format.ts`（模型标识、笔记语言/风格标签、五态标签与时长格式化）与零依赖纯 React 安全 Markdown 组件 `MarkdownNote.tsx`，由 `App.tsx`、`ImportForm.tsx`、`TaskPanel.tsx`、`ResultPanel.tsx`、`AdminPanel.tsx`、`TaskIdentifier.tsx` 和 `FeedbackFooter.tsx` 复用。Web 容器提供前端静态资源并同源转发 API 请求；数据库是任务、额度、租约、删除和审计元数据的唯一权威，媒体内容存放于私有对象存储。
 
 | 业务能力 | 对外职责与边界 |
 | --- | --- |
@@ -56,13 +56,13 @@ API 和 Worker 是两个独立运行单元，共享单一后端代码库；不�
 | 输入 | 接收本地上传或合法 BV URL；流式暂存、大小/时长/容器/codec/可解码性校验和授权确认；校验通过才创建可排队任务。 |
 | 任务与额度 | 状态转换、普通用户最多一次机会及六小时恢复、实际开始扣一次、按最终分类退款、重试窗口/冷却/累计上限。 |
 | 调度与 Worker | 按已批准排序和有限越过条件领取；租约、心跳、失联恢复、媒体预处理、模型调用、融合和输出校验。 |
-| 结果与评测 | 内部 1.0 结果校验、中英文时间顺序详情摘要、章节、可折叠原语种字幕及 Markdown 下载（不含字幕）；登记评测资料与源任务的可反向查找关联。 |
+| 结果与评测 | `2.0` 单语纯 Markdown 笔记净化与发布、`1.0` 历史任务只读纯文本降级、可折叠原语种字幕及 `.md` 导出（不含字幕）；登记评测资料与源任务的可反向查找关联。 |
 | 删除与审计 | 栅栏、资产登记、逐项清理验证、受控退避/限频、部署者可发现信号及审计式诊断/再推进、最小 90 天审计。 |
 | 管理员元数据 | 独立工作台返回白名单字段，按 Task ID 字面搜索或精确匹配及分页，不提供任何内容入口。 |
 
 ## 3. 核心数据与状态（设计默认）
 
-PostgreSQL 是账户、会话、任务、额度、尝试、资产、审计及删除作业的权威状态。数据带有任务归属、UTC 时间和保留期限。`001`～`014` 保持冻结，`015_task_subtitles.sql` 扩展任务级可空 `tasks.subtitles` 列（已于正式实例 `vsa-local` 应用）；`011` 定义四态清理结构。媒体日志只记录必要元数据及受控定位。
+PostgreSQL 是账户、会话、任务、额度、尝试、资产、审计及删除作业的权威状态。数据带有任务归属、UTC 时间和保留期限。`001`～`015` 保持原字节不变，`016_note_preferences.sql` 为 `tasks` 新增带默认值的 `output_language`、`note_style` 与 `extra_prompt`（≤500 字）列；`011` 定义四态清理结构。媒体日志只记录必要元数据及受控定位。
 
 用户界面只展示 `Queued`、`Processing`、`Completed`、`Failed`、`Cancelled`。内部可有校验、待重试、清理中等状态，但它们不得扩展用户可见状态。已完成或已取消任务不得被迟到 Worker、取消或模型响应改写；失败任务仅能通过已接受的重试重新排队；删除栅栏优先于所有产生新内容的动作。`SUCCEEDED` 映射为 `Completed`。任务、资产及普通日志自任务创建起保留 30 天，删除审计自各事件时间起保留 90 天；未完成作业留必要控制，不冒充成功。
 
@@ -84,18 +84,18 @@ PostgreSQL 是账户、会话、任务、额度、尝试、资产、审计及删
 2. 通过校验并存入私有 RustFS 后才创建任务。Web 等待 API 确认创建，随后显示「导入成功」。上传进度和任务处理进度分别展示。
 3. Worker 按租约领取任务。本地视频选择 `qwen3.8-omni-flash` 时，统一通过千问平台临时上传接口（`GET /api/v1/uploads?action=getPolicy`）将 MP4/MOV 直传千问平台临时 OSS 获取 `oss://dashscope-instant/...` URI，在请求头附带 `X-DashScope-OssResourceResolve: enable` 调用 OpenAI 兼容流式接口，交付完整视频画面与音轨（单文件上限由平台策略限定，当前为 1,024 MiB；超限返回 `MODEL_TEMP_UPLOAD_TOO_LARGE`）。
 4. 平台临时 OSS 副本由供应商在 48 小时后自然到期清理，删除任务不会即时物理删除平台临时副本。
-5. Worker 读取文本流和返回的用量，由 `result_contract` 校验中英文结果、字段和时间戳后发布（Qwen 与 DeepSeek 共用按时长分档的输出 token 预算，输出按时间顺序展开的知识详解摘要，兼容内部 1.0 契约）。字幕随结果提交写入 `tasks.subtitles`：Bilibili 复用平台字幕或语音转写；本地 DeepSeek 复用 ASR 转写（无声时兜底提取内嵌文本字幕轨）；本地 Qwen 仅在本地工作区通过 `subtitles.extract_embedded_subtitles` 提取内嵌文本字幕轨，无内嵌字幕时存空。下载复用读取时对内部 1.0 文档与展示字段的校验，在本人下载路由把已保存的摘要和章节转成 UTF-8 Markdown（不含字幕）；结果接口同时返回原视频语种字幕（优先 `tasks.subtitles`，兼容回退历史 `tasks.bilibili_transcript`）。适配器单次调用的等待预算为 600 秒，调用失败后由用户按重试规则决定是否再次处理。原始用户 URL、账号、任务归属和本地路径排除在模型请求之外。
+5. Worker 读取文本流和返回的用量，由 `result_contract` 对单语 Markdown 笔记执行安全净化（剥离多余外层代码块围栏、转义原始 HTML 标签、拦截非 `http/https` 危险链接）并校验后发布 `2.0` 结果（Qwen 与 DeepSeek 共用按时长分档的输出 token 预算，直接流式生成单语纯 Markdown，不启用 `json_object`，Qwen 同样识别 `finish_reason=length` 为 `output_truncated`）。多批视觉合成通过 `_compact` 截断（单批 ≤6000 字）并在提交前检查总字节预算以防止撑爆上下文。字幕随结果提交写入 `tasks.subtitles`：Bilibili 复用平台字幕或语音转写；本地 DeepSeek 复用 ASR 转写（无声时兜底提取内嵌文本字幕轨）；本地 Qwen 仅在本地工作区通过 `subtitles.extract_embedded_subtitles` 提取内嵌文本字幕轨，无内嵌字幕时存空。下载接口在本人导出路由将 `2.0` 文档渲染为「轻量元信息头 + `---` + 净化原生 Markdown 正文」（不含字幕），并对 `1.0` 历史数据提供只读纯文本降级。适配器单次调用的等待预算为 600 秒，调用失败后由用户按重试规则决定是否再次处理。原始用户 URL、账号、任务归属和本地路径排除在模型请求之外。
 
 模型凭据从实例私密配置或环境传给 Worker。可运行配置及计费边界见[千问临时传输与模型配置指南](guides/QWEN_OSS.md)。
 
 ### DeepSeek 处理路径
 
-导入 API 在接收媒体前校验模型。本地上传使用 `X-Video-Model`，Bilibili 导入使用 `model`。任务创建事务持久化 `tasks.requested_model`（默认为 `qwen3.8-omni-flash`），`model_calls` 记录 `deepseek_phase` 与 `asr_provider_task_id`。Worker 按固定值选择处理分支。
+导入 API 在接收媒体前校验模型与笔记偏好。本地上传使用 `X-Video-Model`、`X-Note-Language`、`X-Note-Style` 与 URL 编码的 `X-Note-Extra-Prompt`；Bilibili 导入使用 `model`、`output_language`、`note_style` 与 `extra_prompt`。任务创建事务持久化上述参数，`model_calls` 记录 `deepseek_phase` 与 `asr_provider_task_id`。Worker 按固定值选择处理分支。
 
 1. **准备证据。** 在任务工作区用 FFmpeg 提取首视频轨最多 12 张 JPEG（每张最多 192 KiB），保留原始 PTS。首音轨压缩为 AAC-LC/M4A（16 kHz 单声道、目标 48 kb/s）。重采样后按 AAC 帧长分组，仅修正导致编码封包时间不递增的时间戳，保留音频样本及源轨偏移。抽样可能漏掉长视频中未覆盖的视觉细节。
 2. **转写或纯画面。** 有可用音轨时通过千问临时上传，以 `oss://` 及 `X-DashScope-Async`、`X-DashScope-OssResourceResolve` 提交一次 `qwen-audio-3.1-asr-flash-filetrans`。轮询原任务并从受信 HTTPS 端点读取结果，将句级时间映射回源时间轴。无音轨、全轨峰值和 RMS 同时达到近数字静音判据（≤ −85 和 ≤ −95 dBFS），或 ASR 明确无词（含成功空转写）时，使用纯画面。ASR 传输、鉴权、限流、超时和协议等故障按相应失败分类处理。
-3. **图文摘要。** `deepseek-v4.1-flash` 接收转写与关键帧，使用开启思考的 Chat Completions 和 JSON Object，沿用网关默认思考力度。所有视频时长的摘要响应均使用 SSE。Worker 丢弃思考片段，仅拼接正文，并在收到结束标记后校验并发布。两种语言各自产出详细摘要和有证据的章节。纯画面要求模型以有效 `frame_id` 引用章节及关键事件，由应用确定性映射回帧 PTS，在双语摘要附无可用语音说明。
-4. **预算与发布。** 思考和最终回答共享 `max_tokens`。不足 15 分钟为 32,768，15 至不足 60 分钟为 49,152，60–120 分钟为 65,536（分批视觉事实单批上限为 4,096）。转写 512 KiB、摘要请求和流式正文各 4 MiB、SSE 总数据 32 MiB，以及 ASR 的 600 秒和摘要的 `DEEPSEEK_SUMMARY_TIMEOUT_SECONDS`（默认及上限 3600 秒）为独立应用预算。摘要连接和发送保持 8 秒套接字超时，Worker 与 HTTP 读取共用摘要截止时间，每秒核对取消、门禁和租约。调用结果未知时禁止自动重发。只有供应商明确返回 `finish_reason=length` 才识别为 `MODEL_OUTPUT_TRUNCATED`，保留合法用量及请求 ID。其他无效结果按脱敏结构诊断并拒绝发布。思考正文不存储。发布复核租约和双语契约，保持内部 1.0 兼容字段，页面和 Markdown 只展示摘要与章节。
+3. **图文笔记。** 多批视觉中间步骤保持轻量 JSON 事实提取（`visual_facts_only=True`，`FACT_MAX_TOKENS=4096`）；最终 `deepseek-v4.1-flash` 笔记生成接收转写/事实与关键帧，使用开启思考的 Chat Completions 流式直接输出所选单语 Markdown（不再强制 `json_object`），沿用网关默认思考力度。Worker 丢弃思考片段，仅拼接正文，并在收到结束标记后净化校验发布。纯画面无语音时在笔记末尾附加对应语言的无可用语音说明。
+4. **预算与发布。** 思考和最终回答共享 `max_tokens`。不足 15 分钟为 32,768，15 至不足 60 分钟为 49,152，60–120 分钟为 65,536（分批视觉事实单批上限为 4,096）。转写 512 KiB、摘要请求和流式正文各 4 MiB、SSE 总数据 32 MiB，以及 ASR 的 600 秒和摘要的 `DEEPSEEK_SUMMARY_TIMEOUT_SECONDS`（默认及上限 3600 秒）为独立应用预算。连接和发送保持 8 秒套接字超时，Worker 与 HTTP 读取共用摘要截止时间，每秒核对取消、门禁和租约。调用结果未知时禁止自动重发。只有供应商明确返回 `finish_reason=length` 才识别为 `MODEL_OUTPUT_TRUNCATED`，保留合法用量及请求 ID。其他无效结果按脱敏结构诊断并拒绝发布。思考正文不存储。发布复核租约和 `2.0` 契约，前端纯阅读视图仅展示 Markdown 笔记与可折叠字幕（历史 `1.0` 任务作只读纯文本降级展示）。
 
 应用工作区与派生文件按删除规则清理；平台临时音轨按千问声明 48 小时自然到期，应用不登记为已确认远端物理删除，供应商处理副本的保留独立于链接有效期。正式运维与兼容回退见[部署指南](../deploy/README.md#stage-c-014-正式运维)，实测样本与边界见[实测验证记录](E2E_TEST_PLAN.md#实测验证记录)。
 

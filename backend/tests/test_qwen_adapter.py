@@ -27,22 +27,20 @@ TASK_ID = '10000000-0000-4000-8000-000000000001'
 REQUEST_ID = '20000000-0000-4000-8000-000000000002'
 
 
-def stream_fixture(summary_extra=''):
-    bilingual = {}
-    for language in ('zh', 'en'):
-        words = ('蓝色画面和合成音' if language == 'zh' else 'Blue picture and a tone') + summary_extra
-        bilingual[language] = dict(
-            language=language, summary=words, overview=words,
-            points=[words, words, words], chapters=[dict(timestamp_seconds=0, title=words)],
-            key_events=[dict(timestamp_seconds=1, title=words, description=words)], limitations=[words],
-        )
-    output = json.dumps(bilingual)
+def stream_fixture(summary_extra='', *, finish_reason='stop', chunk_id='chatcmpl-fixture'):
+    output = (
+        '# 测试视频解析笔记\n\n'
+        '## 1. 核心观察\n\n'
+        '- **画面与声音**：蓝色画面和合成音。'
+        + summary_extra
+        + '\n\n## 总结与启示\n\n- 完成核心要点验证。'
+    )
     chunks = [
-        dict(id='chatcmpl-fixture', choices=[dict(delta=dict(content=output[:100]))]),
-        dict(id='chatcmpl-fixture', choices=[dict(delta=dict(content=output[100:]), finish_reason='stop')]),
-        dict(id='chatcmpl-fixture', choices=[], usage=dict(prompt_tokens=270, completion_tokens=21)),
+        dict(id=chunk_id, choices=[dict(delta=dict(content=output[:24]))]),
+        dict(id=chunk_id, choices=[dict(delta=dict(content=output[24:]), finish_reason=finish_reason)]),
+        dict(id=chunk_id, choices=[], usage=dict(prompt_tokens=270, completion_tokens=21)),
     ]
-    return b''.join(b'data: ' + json.dumps(chunk).encode() + b'\n\n' for chunk in chunks) + b'data: [DONE]\n\n'
+    return b''.join(b'data: ' + json.dumps(chunk, ensure_ascii=False).encode() + b'\n\n' for chunk in chunks) + b'data: [DONE]\n\n'
 
 
 def upload_policy(limit=1024**3, *, max_mb=1024, expires_in=300, host=UPLOAD_HOST, directory=UPLOAD_DIR):
@@ -93,6 +91,7 @@ class MockTransport:
         assert payload['messages'][0]['content'][0]['video_url']['url'] == TEMP_URL
         assert payload['model'] == MODEL
         assert payload['reasoning_effort'] == 'none' and payload['enable_search'] is False
+        assert 'response_format' not in payload
         assert payload['stream'] and payload['stream_options']['include_usage']
 
     def getresponse(self):
@@ -164,13 +163,27 @@ class QwenTests(unittest.TestCase):
         MockUploadTransport.last_part_content_type = None
         MockUploadTransport.posts = 0
 
-    def test_bilingual_video_and_usage(self):
+    def test_single_language_markdown_video_and_usage(self):
         with patch('app.qwen_adapter.http.client.HTTPSConnection', MockTransport):
             result = self.adapter.analyze(self.request, lambda: True)
-        self.assertEqual(set(result.localized_candidates), {'zh', 'en'})
+        self.assertEqual(set(result.localized_candidates), {'zh'})
+        self.assertEqual(result.candidate['note_style'], 'detailed')
+        self.assertIn('# 测试视频解析笔记', result.candidate['markdown'])
         self.assertEqual(result.request_id, 'chatcmpl-fixture')
         self.assertEqual(result.usage.input_tokens, 270)
         self.assertEqual(result.usage.output_tokens, 21)
+
+    def test_finish_length_is_classified_as_output_truncated(self):
+        class LengthTruncated(MockTransport):
+            def getresponse(self):
+                return Response(stream_fixture(finish_reason='length', chunk_id=REQUEST_ID))
+
+        with patch('app.qwen_adapter.http.client.HTTPSConnection', LengthTruncated):
+            with self.assertLogs('app.qwen_adapter', level='WARNING'), self.assertRaises(AdapterError) as raised:
+                self.adapter.analyze(self.request)
+        self.assertEqual(raised.exception.kind, 'output_truncated')
+        self.assertEqual(raised.exception.request_id, REQUEST_ID)
+        self.assertEqual(raised.exception.usage.output_tokens, 21)
 
     def test_upload_video_mp4_and_mov_temp_oss(self):
         for filename, expected_name, expected_mime, expected_ext in (
@@ -372,17 +385,24 @@ class QwenTests(unittest.TestCase):
                 _configured_processor()(SimpleNamespace(task={}))
                 self.assertIsNone(pipeline.call_args.kwargs['adapter'])
 
-    def test_chronological_knowledge_prompt_and_tiered_max_tokens(self):
+    def test_markdown_note_prompts_preferences_and_tiered_max_tokens(self):
         qwen = QwenModelAdapter(KEY)
-        self.assertEqual(qwen.prompt_version, 'qwen-bilingual-v3')
+        self.assertEqual(qwen.prompt_version, 'qwen-note-v4')
         for seconds, expected_tokens in ((300.0, 32768), (1200.0, 49152), (4000.0, 65536)):
             payload = json.loads(
-                qwen.summary_payload(ModelRequest(seconds, (), language='zh'), video_url=TEMP_URL)
+                qwen.summary_payload(
+                    ModelRequest(seconds, (), language='zh', note_style='tutorial', extra_prompt='保留英文术语'),
+                    video_url=TEMP_URL,
+                )
             )
             self.assertEqual(payload['max_tokens'], expected_tokens)
+            self.assertNotIn('response_format', payload)
             prompt = payload['messages'][0]['content'][1]['text']
-            self.assertIn('chronological summary', prompt)
-            self.assertIn('[00:00-02:30]', prompt)
+            self.assertIn('教程步骤', prompt)
+            self.assertIn('步骤速查总结', prompt)
+            self.assertIn('额外信息', prompt)
+            self.assertIn('<user_preferences>', prompt)
+            self.assertIn('保留英文术语', prompt)
 
 
 if __name__ == '__main__':

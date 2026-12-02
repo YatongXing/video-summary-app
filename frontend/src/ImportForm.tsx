@@ -2,14 +2,16 @@ import { useEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import { validTaskId } from './TaskIdentifier'
 import { apiFetch } from './api'
-import { DEEPSEEK_MODEL, QWEN_MODEL } from './format'
+import { DEEPSEEK_MODEL, NOTE_LANGUAGE_LABELS, NOTE_STYLE_LABELS, QWEN_MODEL } from './format'
+import type { NoteLanguage, NoteStyle } from './format'
 
 export { DEEPSEEK_MODEL, QWEN_MODEL }
 
-type Imported = { id: string; status: 'QUEUED'; filename: string; duration_seconds: number; has_audio: boolean; has_subtitles?: boolean; evidence?: 'PLATFORM_SUBTITLES' | 'AUDIO_ONLY' | 'FULL_MEDIA' }
+type Imported = { id: string; status: 'QUEUED'; filename: string; duration_seconds: number; has_audio: boolean; has_subtitles?: boolean; evidence?: 'PLATFORM_SUBTITLES' | 'AUDIO_ONLY' | 'FULL_MEDIA'; output_language?: NoteLanguage; note_style?: NoteStyle }
 type Model = typeof QWEN_MODEL | typeof DEEPSEEK_MODEL
 type Source = 'local' | 'bilibili'
 type TransferResult = { status: number; body: unknown }
+const MAX_EXTRA_PROMPT = 500
 
 function imported(value: unknown): value is Imported {
   if (!value || typeof value !== 'object') return false
@@ -50,6 +52,10 @@ function importError(status: number, body: unknown): string {
     RIGHTS_REQUIRED: '请先确认拥有导入和处理该视频的授权。',
     INVALID_MODEL: '不支持所选处理模型。',
     MODEL_DISABLED: '所选处理模型暂未启用。请刷新后重新选择。',
+    INVALID_NOTE_LANGUAGE: '不支持所选输出语言。',
+    INVALID_NOTE_STYLE: '不支持所选笔记风格。',
+    INVALID_EXTRA_PROMPT: '自定义补充要求格式无效。',
+    EXTRA_PROMPT_TOO_LONG: '自定义补充要求不能超过 500 个字符。',
   }
   if (messages[code]) return messages[code]
   if (status === 401) return '登录已失效，请重新登录后导入。'
@@ -71,6 +77,9 @@ export default function ImportForm({ csrfToken, deepseekAvailable, bilibiliAvail
 }) {
   const [source, setSource] = useState<Source>('local')
   const [model, setModel] = useState<Model>(QWEN_MODEL)
+  const [outputLanguage, setOutputLanguage] = useState<NoteLanguage>('zh')
+  const [noteStyle, setNoteStyle] = useState<NoteStyle>('detailed')
+  const [extraPrompt, setExtraPrompt] = useState('')
   const [file, setFile] = useState<File | null>(null)
   const [url, setUrl] = useState('')
   const [rights, setRights] = useState(false)
@@ -99,7 +108,13 @@ export default function ImportForm({ csrfToken, deepseekAvailable, bilibiliAvail
     setMessage('')
   }
 
-  function upload(selected: File, selectedModel: Model): Promise<TransferResult> {
+  function upload(
+    selected: File,
+    selectedModel: Model,
+    selectedLanguage: NoteLanguage,
+    selectedStyle: NoteStyle,
+    extra: string,
+  ): Promise<TransferResult> {
     return new Promise((resolve, reject) => {
       const request = new XMLHttpRequest()
       active.current = request
@@ -108,6 +123,9 @@ export default function ImportForm({ csrfToken, deepseekAvailable, bilibiliAvail
       request.setRequestHeader('Content-Type', 'application/octet-stream')
       request.setRequestHeader('X-Video-Filename', encodeURIComponent(selected.name))
       request.setRequestHeader('X-Upload-Authorized', 'true')
+      request.setRequestHeader('X-Note-Language', selectedLanguage)
+      request.setRequestHeader('X-Note-Style', selectedStyle)
+      if (extra) request.setRequestHeader('X-Note-Extra-Prompt', encodeURIComponent(extra))
       if (selectedModel !== QWEN_MODEL) request.setRequestHeader('X-Video-Model', selectedModel)
       request.setRequestHeader('X-CSRF-Token', csrfToken)
       request.upload.onprogress = (event) => {
@@ -140,6 +158,11 @@ export default function ImportForm({ csrfToken, deepseekAvailable, bilibiliAvail
         if (parsed.protocol !== 'https:' || !['bilibili.com', 'www.bilibili.com'].includes(parsed.host) || parsed.username || parsed.password) throw new Error('Invalid URL')
       } catch { setError('请输入HTTPS Bilibili BV 播放页链接。'); return }
     }
+    const cleanedExtra = extraPrompt.trim()
+    if (cleanedExtra.length > MAX_EXTRA_PROMPT) {
+      setError(`自定义补充要求不能超过 ${MAX_EXTRA_PROMPT} 个字符。`)
+      return
+    }
     const selectedModel = deepseekAvailable ? model : QWEN_MODEL
     running.current = true
     setBusy(true)
@@ -147,7 +170,7 @@ export default function ImportForm({ csrfToken, deepseekAvailable, bilibiliAvail
     try {
       let response: TransferResult
       if (source === 'local' && file) {
-        response = await upload(file, selectedModel)
+        response = await upload(file, selectedModel, outputLanguage, noteStyle, cleanedExtra)
       } else {
         const controller = new AbortController()
         active.current = controller
@@ -156,7 +179,15 @@ export default function ImportForm({ csrfToken, deepseekAvailable, bilibiliAvail
           csrfToken,
           signal: controller.signal,
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ url: url.trim(), rights_confirmed: true, ...(combineVisual && { combine_visual: true }), ...(selectedModel !== QWEN_MODEL && { model: selectedModel }) }),
+          body: JSON.stringify({
+            url: url.trim(),
+            rights_confirmed: true,
+            output_language: outputLanguage,
+            note_style: noteStyle,
+            ...(cleanedExtra && { extra_prompt: cleanedExtra }),
+            ...(combineVisual && { combine_visual: true }),
+            ...(selectedModel !== QWEN_MODEL && { model: selectedModel }),
+          }),
         })
         response = { status: fetched.status, body: await fetched.json().catch(() => null) }
       }
@@ -168,6 +199,7 @@ export default function ImportForm({ csrfToken, deepseekAvailable, bilibiliAvail
       onImported?.()
       setFile(null)
       setUrl('')
+      setExtraPrompt('')
       setRights(false)
       if (input.current) input.current.value = ''
     } catch (caught) {
@@ -204,6 +236,38 @@ export default function ImportForm({ csrfToken, deepseekAvailable, bilibiliAvail
           </select>
           {model === DEEPSEEK_MODEL && <span className="field-help">音轨用于语音转写，转写文字和关键画面用于生成摘要。</span>}
         </div>}
+        <div className="field-row">
+          <div className="field">
+            <label htmlFor="note-language">输出语言</label>
+            <select id="note-language" value={outputLanguage} disabled={busy} onChange={event => setOutputLanguage(event.target.value === 'en' ? 'en' : 'zh')}>
+              <option value="zh">{NOTE_LANGUAGE_LABELS.zh}（默认）</option>
+              <option value="en">{NOTE_LANGUAGE_LABELS.en}</option>
+            </select>
+          </div>
+          <div className="field">
+            <label htmlFor="note-style">笔记风格</label>
+            <select id="note-style" value={noteStyle} disabled={busy} onChange={event => setNoteStyle(event.target.value as NoteStyle)}>
+              <option value="detailed">{NOTE_STYLE_LABELS.detailed}（默认）</option>
+              <option value="minimal">{NOTE_STYLE_LABELS.minimal}</option>
+              <option value="tutorial">{NOTE_STYLE_LABELS.tutorial}</option>
+              <option value="meeting_minutes">{NOTE_STYLE_LABELS.meeting_minutes}</option>
+            </select>
+          </div>
+        </div>
+        <div className="field">
+          <label htmlFor="extra-prompt">自定义补充要求（可选）</label>
+          <textarea
+            id="extra-prompt"
+            rows={2}
+            maxLength={MAX_EXTRA_PROMPT}
+            value={extraPrompt}
+            disabled={busy}
+            placeholder="例如：重点整理公式推导、保留英文技术术语（不影响事实忠实度）"
+            onChange={(event) => setExtraPrompt(event.target.value)}
+            aria-describedby="extra-prompt-help"
+          />
+          <span className="field-help" id="extra-prompt-help">最多 {MAX_EXTRA_PROMPT} 字（已输入 {extraPrompt.length} / {MAX_EXTRA_PROMPT}）。</span>
+        </div>
         {source === 'local' ? <div className="field"><label htmlFor="video-file">选择视频</label><input ref={input} id="video-file" name="video" type="file" accept=".mp4,.mov" required disabled={busy} onChange={(event) => { setFile(event.target.files?.[0] ?? null); setRights(false) }} aria-describedby="file-help" /><span className="field-help" id="file-help">MP4、MOV；视频 H.264 / AVC，音轨如存在须为 AAC 或 MP3。可用组合以实际校验为准。</span></div> : <div className="field"><label htmlFor="video-url">Bilibili 播放页链接</label><input id="video-url" name="video-url" type="url" placeholder="https://www.bilibili.com/video/BVxxxxxxxxxx/" required maxLength={4096} autoComplete="off" spellCheck={false} value={url} onChange={(event) => { setUrl(event.target.value); setRights(false) }} disabled={busy} aria-describedby="url-help" /><span className="field-help" id="url-help">仅导入链接所指的一 P，未指定时使用 P1。默认优先使用平台字幕，缺少可用字幕时取独立音轨。独立音轨上限 64 MiB。勾选「结合画面」后，媒体上限 256 MiB，导入可能需要几分钟。</span></div>}
         {source === 'bilibili' && <label className="rights-confirmation"><input type="checkbox" id="combine-visual" checked={combineVisual} disabled={busy} onChange={event => setCombineVisual(event.target.checked)} />结合画面</label>}
         <label className="rights-confirmation"><input type="checkbox" checked={rights} onChange={(event) => setRights(event.target.checked)} disabled={busy} required /><span>我确认拥有上传、导入及处理此视频的合法授权。</span></label>

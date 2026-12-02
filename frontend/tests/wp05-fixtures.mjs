@@ -7,10 +7,15 @@ import {spawn} from 'node:child_process'
 export const uuid=n=>'00000000-0000-4000-8000-'+String(n).padStart(12,'0')
 export const tid=uuid(1),uid=uuid(10),aid=uuid(11)
 export const delay=ms=>new Promise(r=>setTimeout(r,ms))
-export function result(language='zh'){return {language,offline_test:true,export:{schema_version:'1.0',video:{filename:'synthetic.mp4',duration_seconds:60},language,summary:language==='zh'?'合成中文摘要':'Synthetic English summary',key_events:[{timestamp_seconds:1,title:'Synthetic event',description:'Fixture only'}]},presentation:{overview:'Synthetic overview',points:['one','two','three'],chapters:[{timestamp_seconds:0,title:'Beginning'}],limitations:['Synthetic only']}}}
+export function result(language='zh', note_style='detailed'){
+ const markdown = language === 'zh'
+  ? '# 合成视频解析笔记\n\n## 1. 核心内容\n\n- **定义**：合成中文笔记。\n  - 详情：包含 `console.log` 行内代码。\n\n## 总结与启示\n\n- 合成验证总结。'
+  : '# Synthetic Video Note\n\n## 1. Core Topic\n\n- **Definition**: Synthetic English note.\n  - Details: includes `console.log` inline code.\n\n## Summary and Takeaways\n\n- Synthetic summary.'
+ return {format:'markdown',language,note_style,markdown,subtitles:[]}
+}
 export async function fixture(root){
  const calls=[],state={logged:false,role:'USER',user:uid,hook:null,contentStatus:200,supportEmail:null,deepseekEnabled:false}
- const task=(id,status)=>({id,input_kind:'LOCAL',filename:id===tid?'synthetic.mp4':'state-'+status+'.mp4',status,submitted_at:new Date().toISOString(),started_at:status==='QUEUED'?null:new Date().toISOString(),finished_at:['QUEUED','PROCESSING'].includes(status)?null:new Date().toISOString(),retry_count:0,retry_allowed:status==='FAILED',cooldown_seconds:0,failure_category:status==='FAILED'?'INTERNAL':null,refund_status:status==='QUEUED'?'NOT_CHARGED':'CHARGED',api_fee_warning:false,processing_seconds:1})
+ const task=(id,status)=>({id,input_kind:'LOCAL',filename:id===tid?'synthetic.mp4':'state-'+status+'.mp4',status,submitted_at:new Date().toISOString(),started_at:status==='QUEUED'?null:new Date().toISOString(),finished_at:['QUEUED','PROCESSING'].includes(status)?null:new Date().toISOString(),retry_count:0,retry_allowed:status==='FAILED',cooldown_seconds:0,failure_category:status==='FAILED'?'INTERNAL':null,refund_status:status==='QUEUED'?'NOT_CHARGED':'CHARGED',api_fee_warning:false,processing_seconds:1,output_language:'zh',note_style:'detailed'})
  state.tasks=[task(tid,'SUCCEEDED'),task(uuid(2),'QUEUED'),task(uuid(3),'PROCESSING'),task(uuid(4),'FAILED'),task(uuid(5),'CANCELLED')]
  const session=()=>({user:{id:state.user,email:state.email||(state.role==='ADMIN'?'admin@example.invalid':'synthetic@example.invalid'),role:state.role},csrf_token:'synthetic-csrf-only'})
  const server=createServer(async(req,res)=>{
@@ -19,7 +24,7 @@ export async function fixture(root){
   if(path.startsWith('/api/')){
    const chunks=[];for await(const c of req)chunks.push(c)
    let body={};try{body=JSON.parse(Buffer.concat(chunks).toString()||'{}')}catch{}
-   const call={path,query:url.search,method:req.method,body,csrf:req.headers['x-csrf-token'],origin:req.headers.origin,model:req.headers['x-video-model']};calls.push(call)
+   const call={path,query:url.search,method:req.method,body,csrf:req.headers['x-csrf-token'],origin:req.headers.origin,model:req.headers['x-video-model'],noteLanguage:req.headers['x-note-language'],noteStyle:req.headers['x-note-style'],extraPrompt:req.headers['x-note-extra-prompt']};calls.push(call)
    if(state.hook&&await state.hook(call,{req,res,json}))return
    if(path==='/api/config/public')return json({support_email:state.supportEmail,bilibili_import_enabled:true,default_model:'qwen3.8-omni-flash',
      available_models:state.deepseekEnabled?['qwen3.8-omni-flash','deepseek-v4.1-flash']:['qwen3.8-omni-flash']})
@@ -36,10 +41,10 @@ export async function fixture(root){
    if(path.endsWith('/result'))return json(result(url.searchParams.get('language')||'zh'),state.contentStatus)
    if(path.endsWith('/export')){
     const language=url.searchParams.get('language')||'zh'
-    const {export:{summary}}=result(language)
+    const {markdown}=result(language)
     if(state.contentStatus!==200)return json({},state.contentStatus)
     res.writeHead(200,{'content-type':'text/markdown; charset=utf-8'})
-    return res.end(language==='zh'?'## 摘要\n\n'+summary+'\n\n## 章节\n\n- 00:00:00 开始\n':'## Summary\n\n'+summary+'\n\n## Chapters\n\n- 00:00:00 Beginning\n')
+    return res.end(`- **视频名称**：synthetic.mp4\n- **输出语言**：中文\n- **笔记风格**：详细解析\n\n---\n\n${markdown}\n`)
    }
    if(path.endsWith('/video'))return json({},404)
    if(path.match(/\/tasks\/[^/]+$/)&&req.method==='DELETE'){state.tasks=state.tasks.filter(t=>t.id!==path.split('/').at(-1));return json({id:uuid(90),task_id:path.split('/').at(-1),accepted:true},202)}
@@ -70,7 +75,7 @@ export async function fixture(root){
   const run=async expression=>{const r=await command('Runtime.evaluate',{expression,awaitPromise:true,returnByValue:true});assert(!r.exceptionDetails,JSON.stringify(r.exceptionDetails));return r.result?.value}
   const wait=async expression=>{const deadline=Date.now()+15000;while(!await run('Boolean('+expression+')')){assert(Date.now()<deadline,'UI wait failed: '+expression);await delay(75)}}
   const click=async(text,scope='document')=>{const q='Array.from('+scope+'.querySelectorAll("button")).find(b=>b.textContent.trim()==='+JSON.stringify(text)+')';await wait(q+'&&!('+q+').disabled');return run('('+q+').click()')}
-  const input=(selector,value)=>run('(()=>{const e=document.querySelector('+JSON.stringify(selector)+');Object.getOwnPropertyDescriptor(e.tagName==="SELECT"?HTMLSelectElement.prototype:HTMLInputElement.prototype,"value").set.call(e,'+JSON.stringify(value)+');e.dispatchEvent(new Event(e.tagName==="SELECT"?"change":"input",{bubbles:true}))})()')
+  const input=(selector,value)=>run('(()=>{const e=document.querySelector('+JSON.stringify(selector)+');const proto=e.tagName==="SELECT"?HTMLSelectElement.prototype:e.tagName==="TEXTAREA"?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;Object.getOwnPropertyDescriptor(proto,"value").set.call(e,'+JSON.stringify(value)+');e.dispatchEvent(new Event(e.tagName==="SELECT"?"change":"input",{bubbles:true}))})()')
   await command('Page.enable');await command('Runtime.enable')
   await command('Page.addScriptToEvaluateOnNewDocument',{source:"window.__downloads=0;window.__alerts=0;window.alert=()=>window.__alerts++;window.confirm=()=>true;HTMLAnchorElement.prototype.click=function(){window.__downloads++};window.__clipboard=[];Object.defineProperty(navigator,'clipboard',{value:{writeText:async v=>window.__clipboard.push(v)},configurable:true})"})
   return {state,calls,run,wait,click,input,command,events,origin,browser,close,get resources(){return {serverClosed:!server.listening,browserExited:child.exitCode!==null||child.signalCode!==null,profileRemoved:!existsSync(profile)}},async navigate(){await command('Page.navigate',{url:origin});await wait("document.querySelector('#email')&&!document.querySelector('.checking')")},async login(email='synthetic@example.invalid'){await input('#email',email);await input('#password','synthetic-only-password');await click('登录',"document.querySelector('form')");await wait("document.querySelector('[aria-labelledby=tasks-title]')")}}

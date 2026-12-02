@@ -475,6 +475,76 @@ def test_stale_cleanup_cannot_delete_a_finalized_registered_object(ingest_db,mon
     assert not deleted
     assert ingest_db.execute('SELECT count(*) FROM media_assets WHERE storage_key=%s',(key,)).fetchone()[0]==1
 
+
+def test_note_preferences_persisted_and_validated_on_upload_and_bilibili(ingest_db, valid_video, private_store, monkeypatch):
+    from urllib.parse import quote
+    import json
+    from app import bilibili_import
+
+    user, token, csrf = identity(ingest_db)
+
+    async def fixture_download(source, path, *, combine_visual):
+        path.write_text(json.dumps({'language': 'zh', 'segments': [[0.0, 9.0, 'Subtitle line']]}), encoding='utf-8')
+        return 10.0, 'PLATFORM_SUBTITLES', None
+
+    monkeypatch.setattr(bilibili_import, 'download', fixture_download)
+
+    async def scenario():
+        async with client(token) as c:
+            headers = {
+                **upload_headers(csrf),
+                'X-Note-Language': 'en',
+                'X-Note-Style': 'tutorial',
+                'X-Note-Extra-Prompt': quote('保留英文术语并列出命令', safe=''),
+            }
+            uploaded = await c.post('/inputs/upload', content=valid_video, headers=headers)
+            assert uploaded.status_code == 201, uploaded.text
+            assert uploaded.json()['output_language'] == 'en'
+            assert uploaded.json()['note_style'] == 'tutorial'
+
+            bili = await c.post(
+                '/inputs/bilibili',
+                json={
+                    'url': 'https://www.bilibili.com/video/BV1iW4113786/',
+                    'rights_confirmed': True,
+                    'output_language': 'zh',
+                    'note_style': 'meeting_minutes',
+                    'extra_prompt': '整理行动项和结论',
+                },
+                headers={'X-CSRF-Token': csrf},
+            )
+            assert bili.status_code == 201, bili.text
+            assert bili.json()['output_language'] == 'zh'
+            assert bili.json()['note_style'] == 'meeting_minutes'
+
+            for bad_headers, expected_code in (
+                ({**upload_headers(csrf), 'X-Note-Language': 'fr'}, 'INVALID_NOTE_LANGUAGE'),
+                ({**upload_headers(csrf), 'X-Note-Style': 'poem'}, 'INVALID_NOTE_STYLE'),
+                ({**upload_headers(csrf), 'X-Note-Extra-Prompt': 'x' * 501}, 'EXTRA_PROMPT_TOO_LONG'),
+            ):
+                bad = await c.post('/inputs/upload', content=b'not read', headers=bad_headers)
+                assert bad.status_code == 400 and bad.json()['code'] == expected_code
+
+            bad_bili = await c.post(
+                '/inputs/bilibili',
+                json={
+                    'url': 'https://www.bilibili.com/video/BV1iW4113786/',
+                    'rights_confirmed': True,
+                    'note_style': 'invalid_style',
+                },
+                headers={'X-CSRF-Token': csrf},
+            )
+            assert bad_bili.status_code == 400 and bad_bili.json()['code'] == 'INVALID_NOTE_STYLE'
+
+    asyncio.run(scenario())
+    rows = ingest_db.execute(
+        'SELECT input_kind, output_language, note_style, extra_prompt FROM tasks ORDER BY created_at'
+    ).fetchall()
+    assert rows == [
+        ('LOCAL', 'en', 'tutorial', '保留英文术语并列出命令'),
+        ('BILIBILI', 'zh', 'meeting_minutes', '整理行动项和结论'),
+    ]
+
 class SyntheticStorage:
     def __init__(self,objects):self.objects=objects;self.fail_delete=False
     def head_bucket(self,**kwargs):pass

@@ -361,7 +361,10 @@ def _resolve_call_timeout(*, visual_bilibili: bool, deepseek: bool) -> float:
     return float(os.getenv("MODEL_ADAPTER_TIMEOUT_SECONDS", "120"))
 
 
-def _stage_bilibili_visual(context, adapter, original, directory, key, has_audio, duration, subtitle_asset, language, timeout):
+def _stage_bilibili_visual(
+    context, adapter, original, directory, key, has_audio, duration, subtitle_asset, language, timeout,
+    *, note_style="detailed", extra_prompt="",
+):
     from app.bilibili_visual import ensure_space, prepare_visual
 
     if duration is None:
@@ -390,6 +393,8 @@ def _stage_bilibili_visual(context, adapter, original, directory, key, has_audio
         float(duration),
         frames,
         language=language,
+        note_style=note_style,
+        extra_prompt=extra_prompt,
         timeout_seconds=timeout,
         limitations=tuple(limitations),
         prompt_version=adapter.prompt_version,
@@ -399,7 +404,10 @@ def _stage_bilibili_visual(context, adapter, original, directory, key, has_audio
     return request, "bilibili-contact-sheets-v1", visual_audio, None
 
 
-def _stage_bilibili_text(context, adapter, original, key, kind, task, duration, language, timeout):
+def _stage_bilibili_text(
+    context, adapter, original, key, kind, task, duration, language, timeout,
+    *, note_style="detailed", extra_prompt="",
+):
     if duration is None:
         raise AdapterError("input")
     transcript = task.get("bilibili_transcript")
@@ -414,6 +422,8 @@ def _stage_bilibili_text(context, adapter, original, key, kind, task, duration, 
         float(duration),
         (),
         language=language,
+        note_style=note_style,
+        extra_prompt=extra_prompt,
         timeout_seconds=timeout,
         prompt_version=adapter.prompt_version,
         task_id=str(context.id),
@@ -422,7 +432,10 @@ def _stage_bilibili_text(context, adapter, original, key, kind, task, duration, 
     return request, "bilibili-text-evidence-v1", None, None
 
 
-def _stage_local_temp_oss(context, adapter, original, key, duration, language, timeout):
+def _stage_local_temp_oss(
+    context, adapter, original, key, duration, language, timeout,
+    *, note_style="detailed", extra_prompt="",
+):
     if duration is None:
         raise AdapterError("input")
     download_original(key, original, lambda: _check(context))
@@ -430,6 +443,8 @@ def _stage_local_temp_oss(context, adapter, original, key, duration, language, t
         float(duration),
         (),
         language=language,
+        note_style=note_style,
+        extra_prompt=extra_prompt,
         timeout_seconds=timeout,
         prompt_version=adapter.prompt_version,
         task_id=str(context.id),
@@ -437,7 +452,10 @@ def _stage_local_temp_oss(context, adapter, original, key, duration, language, t
     return request, "qwen-temp-oss-video-v1", None, None
 
 
-def _stage_local_deepseek(context, adapter, original, directory, key, timeout):
+def _stage_local_deepseek(
+    context, adapter, original, directory, key, timeout,
+    *, language="zh", note_style="detailed", extra_prompt="",
+):
     from app.deepseek_adapter import MAX_FRAMES, MAX_FRAME_BYTES
 
     download_original(key, original, lambda: _check(context))
@@ -450,12 +468,18 @@ def _stage_local_deepseek(context, adapter, original, directory, key, timeout):
         frames,
         limitations=prepared.limitations,
         prompt_version=adapter.prompt_version,
+        language=language,
+        note_style=note_style,
+        extra_prompt=extra_prompt,
         timeout_seconds=timeout,
     )
     return request, "deepseek-first-track-aac-v2", None, prepared
 
 
-def _stage_offline_evidence(context, original, directory, key, language, timeout):
+def _stage_offline_evidence(
+    context, original, directory, key, language, timeout,
+    *, note_style="detailed", extra_prompt="",
+):
     download_original(key, original, lambda: _check(context))
     prepared = prepare_media(original, directory, checkpoint=lambda: _check(context))
     request = ModelRequest(
@@ -472,6 +496,8 @@ def _stage_offline_evidence(context, original, directory, key, language, timeout
         ),
         tuple(prepared.limitations),
         language=language,
+        note_style=note_style,
+        extra_prompt=extra_prompt,
         timeout_seconds=timeout,
     )
     return request, prepared.policy_version, None, prepared
@@ -594,6 +620,9 @@ def _prepare_and_analyze(context, adapter, language="zh") -> ModelResponse:
         original_asset, subtitle_asset, task = _load_attempt_sources(context)
         key, has_audio = original_asset["storage_key"], original_asset["has_audio"]
         duration, filename = task.get("duration_seconds"), task.get("display_filename")
+        output_language = task.get("output_language") or language
+        note_style = task.get("note_style") or "detailed"
+        extra_prompt = task.get("extra_prompt") or ""
         kind = task.get("bilibili_evidence", FULL)
         text_only = kind in (SUBTITLES, AUDIO)
         visual_bilibili = (
@@ -608,15 +637,18 @@ def _prepare_and_analyze(context, adapter, language="zh") -> ModelResponse:
             embedded_subtitles = ()
             if visual_bilibili:
                 request, policy_version, visual_audio, prepared = _stage_bilibili_visual(
-                    context, adapter, original, directory, key, has_audio, duration, subtitle_asset, language, timeout
+                    context, adapter, original, directory, key, has_audio, duration, subtitle_asset, output_language, timeout,
+                    note_style=note_style, extra_prompt=extra_prompt,
                 )
             elif text_only:
                 request, policy_version, visual_audio, prepared = _stage_bilibili_text(
-                    context, adapter, original, key, kind, task, duration, language, timeout
+                    context, adapter, original, key, kind, task, duration, output_language, timeout,
+                    note_style=note_style, extra_prompt=extra_prompt,
                 )
             elif temp_oss_video:
                 request, policy_version, visual_audio, prepared = _stage_local_temp_oss(
-                    context, adapter, original, key, duration, language, timeout
+                    context, adapter, original, key, duration, output_language, timeout,
+                    note_style=note_style, extra_prompt=extra_prompt,
                 )
                 if original.exists():
                     embedded_subtitles = extract_embedded_subtitles(
@@ -624,11 +656,13 @@ def _prepare_and_analyze(context, adapter, language="zh") -> ModelResponse:
                     )
             elif deepseek:
                 request, policy_version, visual_audio, prepared = _stage_local_deepseek(
-                    context, adapter, original, directory, key, timeout
+                    context, adapter, original, directory, key, timeout,
+                    language=output_language, note_style=note_style, extra_prompt=extra_prompt,
                 )
             else:
                 request, policy_version, visual_audio, prepared = _stage_offline_evidence(
-                    context, original, directory, key, language, timeout
+                    context, original, directory, key, output_language, timeout,
+                    note_style=note_style, extra_prompt=extra_prompt,
                 )
             if not 0 < request.timeout_seconds <= 3600:
                 raise AdapterError("internal")

@@ -1,6 +1,21 @@
 export const QWEN_MODEL = 'qwen3.8-omni-flash'
 export const DEEPSEEK_MODEL = 'deepseek-v4.1-flash'
 
+export type NoteLanguage = 'zh' | 'en'
+export type NoteStyle = 'detailed' | 'minimal' | 'tutorial' | 'meeting_minutes'
+
+export const NOTE_LANGUAGE_LABELS: Record<NoteLanguage, string> = {
+  zh: '中文',
+  en: 'English',
+}
+
+export const NOTE_STYLE_LABELS: Record<NoteStyle, string> = {
+  detailed: '详细解析',
+  minimal: '精简速览',
+  tutorial: '教程步骤',
+  meeting_minutes: '会议纪要',
+}
+
 export const TASK_STATUS_LABELS: Record<string, string> = {
   QUEUED: '排队中',
   PROCESSING: '处理中',

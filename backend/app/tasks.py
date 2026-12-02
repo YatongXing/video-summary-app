@@ -185,6 +185,8 @@ def _metadata(c, t, u, now):
         "status": t["status"],
         "filename": t["display_filename"],
         "requested_model": t["requested_model"],
+        "output_language": t.get("output_language", "zh"),
+        "note_style": t.get("note_style", "detailed"),
         "input_kind": t["input_kind"],
         "created_at": t["created_at"],
         "submitted_at": t["submitted_at"],

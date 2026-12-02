@@ -318,3 +318,26 @@ def test_deletion_audit_can_outlive_task_metadata(
         "SELECT task_id FROM audit_events WHERE id = %s", (audit,)
     ).fetchone()[0]
     assert stored_task == task
+
+
+def test_016_note_preferences_defaults_and_constraints(test_connection: psycopg.Connection) -> None:
+    user = test_connection.execute(
+        "INSERT INTO users (email_normalized, password_hash) VALUES (%s, %s) RETURNING id",
+        (f"s016-{uuid4()}@example.invalid", "test-hash-placeholder"),
+    ).fetchone()[0]
+    task = test_connection.execute(
+        "INSERT INTO tasks (user_id, input_kind) VALUES (%s, 'LOCAL') RETURNING id",
+        (user,),
+    ).fetchone()[0]
+    row = test_connection.execute(
+        "SELECT output_language, note_style, extra_prompt FROM tasks WHERE id = %s", (task,)
+    ).fetchone()
+    assert row == ("zh", "detailed", "")
+    for sql_stmt, val in (
+        ("INSERT INTO tasks (user_id, input_kind, output_language) VALUES (%s, 'LOCAL', %s)", "fr"),
+        ("INSERT INTO tasks (user_id, input_kind, note_style) VALUES (%s, 'LOCAL', %s)", "unknown"),
+        ("INSERT INTO tasks (user_id, input_kind, extra_prompt) VALUES (%s, 'LOCAL', %s)", "x" * 501),
+    ):
+        with pytest.raises(psycopg.errors.CheckViolation):
+            with test_connection.transaction():
+                test_connection.execute(sql_stmt, (user, val))

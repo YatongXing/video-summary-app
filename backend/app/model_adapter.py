@@ -38,6 +38,8 @@ class ModelRequest:
     limitations: tuple[str, ...] = ()
     prompt_version: str = 'summary-v1'
     language: str = 'zh'
+    note_style: str = 'detailed'
+    extra_prompt: str = ''
     timeout_seconds: float = 120
     open_video: Callable[[], BinaryIO] | None = field(default=None, repr=False)
     video_url: str | None = field(default=None, repr=False)
@@ -122,12 +124,15 @@ def validate_response(response: ModelResponse, duration: float):
         if not isinstance(observation,Observation) or observation.modality not in ('audio','visual') or not _time(observation.timestamp_seconds,duration):raise AdapterError('invalid_response')
         if not isinstance(observation.description,str) or not 0<len(observation.description)<=4096:raise AdapterError('invalid_response')
         if observation.track_index is not None and (type(observation.track_index) is not int or observation.track_index<0):raise AdapterError('invalid_response')
-    events=response.candidate.get('key_events',[])
-    if not isinstance(events,list):raise AdapterError('invalid_response')
-    previous=-1
-    for event in events:
-        if not isinstance(event,dict) or not _time(event.get('timestamp_seconds'),duration) or event['timestamp_seconds']<previous:raise AdapterError('invalid_response')
-        previous=event['timestamp_seconds']
+    if 'key_events' in response.candidate:
+        events = response.candidate.get('key_events', [])
+        if not isinstance(events, list):
+            raise AdapterError('invalid_response')
+        previous = -1
+        for event in events:
+            if not isinstance(event, dict) or not _time(event.get('timestamp_seconds'), duration) or event['timestamp_seconds'] < previous:
+                raise AdapterError('invalid_response')
+            previous = event['timestamp_seconds']
     return response
 
 class FakeModelAdapter:
@@ -165,28 +170,28 @@ class FakeModelAdapter:
             observations.append(Observation('audio',track.start_seconds,'OFFLINE TEST: audio evidence supplied',track.track_index))
         request_id='fake-'+hasher.hexdigest()[:32]
         if self.error_kind:raise AdapterError(self.error_kind,request_id=request_id)
-        stamp=request.frames[0].timestamp_seconds
-        # A single offline call supplies both languages. These are plumbing
-        # fixtures, never a translation or semantic quality claim.
-        localized={}
-        for language in ('zh','en'):
-            chinese=language=='zh'
-            title='OFFLINE TEST · 离线合成事件' if chinese else 'OFFLINE TEST · synthetic event'
-            description='仅验证证据传递，不代表视频内容理解结果。' if chinese else 'Evidence plumbing only; this is not an interpretation of the video.'
-            overview='OFFLINE TEST · 离线替身测试结果。' if chinese else 'OFFLINE TEST · synthetic adapter output.'
-            limitations=[
-                '离线替身未分析真实语义；关键事件少于三个是测试样例限制。' if chinese else 'The offline double does not analyze semantics; this fixture has fewer than three events.',
-                '画面按间隔抽样，可能遗漏事件。' if chinese else 'Interval frame sampling may miss events.',
-                ('音频已提供，但未执行真实语音理解。' if request.audio_tracks else '没有可用音轨，仅提供画面证据。') if chinese else
-                ('Audio was supplied without real speech understanding.' if request.audio_tracks else 'No audio track is available; evidence is visual only.')]
-            localized[language]={'language':language,'summary':overview+' '+description,
-                'overview':overview,'points':[
-                    '已传递抽样画面。' if chinese else 'Sampled visual evidence was supplied.',
-                    ('已传递完整音轨。' if request.audio_tracks else '输入没有音轨。') if chinese else
-                    ('Complete audio tracks were supplied.' if request.audio_tracks else 'The input has no audio track.'),
-                    '未调用外部模型；需后续评测语义质量。' if chinese else 'No external model was called; semantic quality still needs evaluation.'],
-                'chapters':[{'timestamp_seconds':stamp,'title':title}],
-                'key_events':[{'timestamp_seconds':stamp,'title':title,'description':description}],
-                'limitations':limitations}
-        candidate=localized[request.language]
-        return validate_response(ModelResponse(candidate,tuple(observations),request_id,TokenUsage(),self.model_version,self.adapter_version,localized),request.duration_seconds)
+        language=request.language
+        note_style=getattr(request,'note_style','detailed') or 'detailed'
+        chinese=language=='zh'
+        if chinese:
+            markdown=(
+                '# OFFLINE TEST · 离线测试笔记\n\n'
+                '## 1. 证据传递验证\n\n'
+                '- **状态**：仅验证证据传递，不代表视频内容理解结果。\n'
+                '- **抽样画面**：已传递抽样画面。\n'
+                + ('- **音轨信息**：已传递完整音轨。\n\n' if request.audio_tracks else '- **音轨信息**：输入没有可用音轨。\n\n')
+                + '## 总结与启示\n\n'
+                '- 未调用外部模型；当前结果仅用于离线流程验证。'
+            )
+        else:
+            markdown=(
+                '# OFFLINE TEST · Synthetic Video Note\n\n'
+                '## 1. Evidence Plumbing Check\n\n'
+                '- **Status**: Evidence plumbing only; this is not an interpretation of the video.\n'
+                '- **Frames**: Sampled visual evidence was supplied.\n'
+                + ('- **Audio**: Complete audio tracks were supplied.\n\n' if request.audio_tracks else '- **Audio**: The input has no usable audio track.\n\n')
+                + '## Summary and Takeaways\n\n'
+                '- No external model was called; this output verifies offline pipeline flow only.'
+            )
+        candidate={'language':language,'note_style':note_style,'markdown':markdown}
+        return validate_response(ModelResponse(candidate,tuple(observations),request_id,TokenUsage(),self.model_version,self.adapter_version,{language:candidate}),request.duration_seconds)

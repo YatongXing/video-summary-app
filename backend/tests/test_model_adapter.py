@@ -16,7 +16,11 @@ def test_fake_consumes_both_modalities_without_network(monkeypatch):
     assert {item.modality for item in response.observations}=={'audio','visual'}
     assert next(item.timestamp_seconds for item in response.observations if item.modality=='audio')==.5
     assert response==FakeModelAdapter().analyze(request())
-    assert 'OFFLINE TEST' in response.candidate['summary']
+    assert 'OFFLINE TEST' in response.candidate['markdown']
+    assert response.candidate['language']=='zh' and response.candidate['note_style']=='detailed'
+    en_response=FakeModelAdapter().analyze(replace(request(),language='en',note_style='tutorial'))
+    assert set(en_response.localized_candidates)=={'en'}
+    assert en_response.candidate['note_style']=='tutorial' and 'Summary and Takeaways' in en_response.candidate['markdown']
     assert response.model_version and response.adapter_version and response.request_id
     assert response.usage==TokenUsage() and response.usage.estimated_cost is None
 

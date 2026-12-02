@@ -8,7 +8,12 @@ from threading import Event, Thread
 import time
 
 from app.model_adapter import AdapterError, TokenUsage, validate_usage
-from app.result_contract import parse_json_candidate, validate_output
+from app.result_contract import (
+    OutputError,
+    parse_json_candidate,
+    sanitize_note_markdown,
+    validate_output,
+)
 
 DASHSCOPE_HOST = "maas.qianwenaiapi.com"
 CHAT_COMPLETIONS_PATH = "/compatible-mode/v1/chat/completions"
@@ -140,3 +145,20 @@ def validate_bilingual_candidates(raw_content: str, duration: float, *, map_cand
         if post_validate is not None:
             post_validate(language, candidate)
     return localized
+
+
+def validate_markdown_note(raw_content: str, language: str, note_style: str = "detailed") -> dict:
+    """Validate and sanitize a single-language native Markdown note response."""
+    from app.note_prompts import VALID_LANGUAGES, VALID_NOTE_STYLES
+
+    if language not in VALID_LANGUAGES or note_style not in VALID_NOTE_STYLES:
+        raise AdapterError("input")
+    try:
+        markdown = sanitize_note_markdown(raw_content)
+    except OutputError:
+        raise AdapterError("invalid_response") from None
+    return {
+        "language": language,
+        "note_style": note_style,
+        "markdown": markdown,
+    }
