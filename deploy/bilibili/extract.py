@@ -177,6 +177,78 @@ def _filter_permitted_formats(info):
         ]
 
 
+def _permitted_track_urls(track):
+    if not isinstance(track, dict):
+        return []
+    candidates = []
+    for key in ('baseUrl', 'base_url', 'url'):
+        value = track.get(key)
+        if isinstance(value, str) and value:
+            candidates.append(value)
+    for key in ('backupUrl', 'backup_url'):
+        value = track.get(key)
+        if isinstance(value, list):
+            candidates.extend(item for item in value if isinstance(item, str) and item)
+        elif isinstance(value, str) and value:
+            candidates.append(value)
+    seen = set()
+    permitted_urls = []
+    for url in candidates:
+        if url not in seen and _permitted_https_url(url):
+            seen.add(url)
+            permitted_urls.append(url)
+    return permitted_urls
+
+
+def _promote_permitted_dash_urls(play_info):
+    if not isinstance(play_info, dict):
+        return play_info
+    dash = play_info.get('dash')
+    if isinstance(dash, dict):
+        def expand(tracks):
+            if not isinstance(tracks, list):
+                return tracks
+            expanded = []
+            for track in tracks:
+                urls = _permitted_track_urls(track)
+                if not urls:
+                    expanded.append(track)
+                    continue
+                for url in urls:
+                    cloned = dict(track)
+                    cloned['baseUrl'] = url
+                    cloned['base_url'] = url
+                    if 'url' in cloned:
+                        cloned['url'] = url
+                    expanded.append(cloned)
+            return expanded
+
+        for key in ('audio', 'video'):
+            if key in dash:
+                dash[key] = expand(dash[key])
+        for container_key in ('dolby', 'flac'):
+            container = dash.get(container_key)
+            if isinstance(container, dict) and 'audio' in container:
+                audio_entry = container['audio']
+                if isinstance(audio_entry, list):
+                    container['audio'] = expand(audio_entry)
+                elif isinstance(audio_entry, dict):
+                    urls = _permitted_track_urls(audio_entry)
+                    if urls:
+                        audio_entry['baseUrl'] = urls[0]
+                        audio_entry['base_url'] = urls[0]
+                        if 'url' in audio_entry:
+                            audio_entry['url'] = urls[0]
+    durl = play_info.get('durl')
+    if isinstance(durl, list):
+        for item in durl:
+            if isinstance(item, dict) and not _permitted_https_url(item.get('url')):
+                urls = _permitted_track_urls(item)
+                if urls:
+                    item['url'] = urls[0]
+    return play_info
+
+
 def download_track(ydl, track, target, budget, *, retry_delay=1):
     """Read one selected track, in ranges small enough for the restricted tunnel."""
     if track.get('protocol') not in (None, 'https') or not _permitted_https_url(track.get('url')):
@@ -498,6 +570,7 @@ def extract(bvid, part, directory, logger, *, combine_visual=False):
                 if (not result or result.get('is_preview')
                         or any('试看' in name for name in result.get('accept_description', []))):
                     raise Rejected('RESTRICTED')
+                _promote_permitted_dash_urls(result)
                 if combine_visual:
                     logger.stage('playinfo_done')
                 self.verified = True

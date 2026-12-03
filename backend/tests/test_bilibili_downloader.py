@@ -310,6 +310,57 @@ class TestBilibiliDownloader(unittest.TestCase):
             self.assertEqual(size, len(body))
             self.assertEqual(target.read_bytes(), body)
 
+    def test_promote_permitted_dash_urls_recovers_443_backups_from_mcdn(self):
+        extract = _load_extract()
+        play_info = {
+            'dash': {
+                'audio': [
+                    {
+                        'id': 30280,
+                        'baseUrl': 'https://xy111.mcdn.bilivideo.cn:8082/audio-high.m4s',
+                        'backupUrl': [
+                            'https://upos-sz-estgoss.bilivideo.com/audio-high-1.m4s',
+                            'https://upos-sz-mirrorhw.bilivideo.com/audio-high-2.m4s',
+                            'https://untrusted.example.invalid/audio.m4s',
+                        ],
+                    },
+                    {
+                        'id': 30216,
+                        'baseUrl': 'https://xy222.mcdn.bilivideo.cn:8082/audio-low.m4s',
+                        'backupUrl': ['http://upos-sz-estgoss.bilivideo.com/insecure.m4s'],
+                    },
+                ],
+                'video': [
+                    {
+                        'id': 32,
+                        'baseUrl': 'https://xy333.mcdn.bilivideo.cn:8082/video.m4s',
+                        'backupUrl': ['https://upos-sz-mirrorcos.bilivideo.com/video-1.m4s'],
+                    }
+                ],
+                'flac': {
+                    'audio': {
+                        'id': 30251,
+                        'baseUrl': 'https://xy444.mcdn.bilivideo.cn:8082/flac.m4s',
+                        'backupUrl': ['https://upos-sz-mirrorbd.bilivideo.com/flac.m4s'],
+                    }
+                },
+            }
+        }
+        promoted = extract._promote_permitted_dash_urls(play_info)
+        audio_urls = [item['baseUrl'] for item in promoted['dash']['audio']]
+        self.assertEqual(audio_urls, [
+            'https://upos-sz-estgoss.bilivideo.com/audio-high-1.m4s',
+            'https://upos-sz-mirrorhw.bilivideo.com/audio-high-2.m4s',
+            'https://xy222.mcdn.bilivideo.cn:8082/audio-low.m4s',
+        ])
+        self.assertEqual([item['baseUrl'] for item in promoted['dash']['video']], [
+            'https://upos-sz-mirrorcos.bilivideo.com/video-1.m4s',
+        ])
+        self.assertEqual(
+            promoted['dash']['flac']['audio']['baseUrl'],
+            'https://upos-sz-mirrorbd.bilivideo.com/flac.m4s',
+        )
+
 
 if __name__ == '__main__':
     unittest.main()

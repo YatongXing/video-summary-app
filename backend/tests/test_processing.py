@@ -217,67 +217,92 @@ def test_unconfirmed_request_cleans_workspace_and_preserves_only_asr_uncertainty
     assert db.execute("SELECT count(*) FROM media_assets WHERE asset_kind='ASR_AUDIO_TRANSFER'").fetchone() == (0,)
 
 
-def test_qwen_local_video_uses_temp_oss_without_qwen_transfer(bridge, monkeypatch):
+def test_qwen_local_video_uses_prepared_frames_and_asr(bridge, monkeypatch):
     from app import qwen_adapter
-    from app.model_adapter import ModelResponse, TokenUsage
+    from app.model_adapter import ModelResponse, TokenUsage, TranscriptSegment
 
     db, context, uid, root, calls = bridge
     db.execute('UPDATE tasks SET duration_seconds=1.0 WHERE id=%s', (context.id,))
     adapter = qwen_adapter.QwenModelAdapter('sk-ws-synthetic-test')
     seen = {}
 
-    def upload_video(path, filename, checkpoint):
+    def upload_audio(path, checkpoint):
         checkpoint()
-        assert filename == 'private-name.mp4'
-        assert path.read_bytes()[:8][4:] == b'ftyp'
-        seen['uploaded'] = True
-        return 'oss://dashscope-instant/fixture/0123456789abcdef0123456789abcdef.mp4'
+        assert path.read_bytes()[4:8] == b'ftyp'
+        seen['uploaded_audio'] = True
+        return 'oss://dashscope-instant/fixture/0123456789abcdef0123456789abcdef.m4a'
 
-    def analyze(request, checkpoint=None, cancelled=None):
+    def transcribe(url, audio, duration, checkpoint, phase):
         checkpoint()
-        seen['video_url'] = request.video_url
+        seen['transcribed_url'] = url
+        phase('ASR_SUBMITTING')
+        phase('ASR_COMPLETE')
+        return (TranscriptSegment(0.1, 0.9, 'Qwen ASR cue'),)
+
+    def analyze(request, checkpoint=None, phase=None, *, deadline=None):
+        checkpoint()
+        seen['frames'] = len(request.frames)
+        seen['transcript'] = request.transcript
         seen['open_video'] = request.open_video
-        candidate = {'language': 'zh', 'summary': 'ok', 'overview': 'ok', 'points': ['a', 'b', 'c'],
-                     'chapters': [{'timestamp_seconds': 0, 'title': 't'}],
-                     'key_events': [{'timestamp_seconds': 0, 'title': 't', 'description': 'd'}],
-                     'limitations': ['l']}
-        localized = {'zh': candidate, 'en': {**candidate, 'language': 'en'}}
-        return ModelResponse(candidate, (), 'req-qwen-temp', TokenUsage(10, 5),
-                             adapter.model_version, adapter.adapter_version, localized)
+        phase('SUMMARY_SUBMITTING')
+        phase('FINISHED')
+        candidate = {'language': 'zh', 'note_style': 'detailed', 'markdown': '# Qwen 笔记\n\n- 要点'}
+        return ModelResponse(candidate, (), 'req-qwen-evidence', TokenUsage(10, 5),
+                             adapter.model_version, adapter.adapter_version, {'zh': candidate})
 
-    monkeypatch.setattr(adapter, 'upload_video', upload_video)
+    monkeypatch.setattr(adapter, 'upload_audio', upload_audio)
+    monkeypatch.setattr(adapter, 'transcribe', transcribe)
     monkeypatch.setattr(adapter, 'analyze', analyze)
     response = processing.prepare_and_analyze(context, adapter)
     assert seen == {
-        'uploaded': True,
-        'video_url': 'oss://dashscope-instant/fixture/0123456789abcdef0123456789abcdef.mp4',
+        'uploaded_audio': True,
+        'transcribed_url': 'oss://dashscope-instant/fixture/0123456789abcdef0123456789abcdef.m4a',
+        'frames': 1,
+        'transcript': (TranscriptSegment(0.1, 0.9, 'Qwen ASR cue'),),
         'open_video': None,
     }
-    assert response.request_id == 'req-qwen-temp'
-    assert db.execute('SELECT status,policy_version FROM model_calls').fetchone() == ('SUCCEEDED', 'qwen-temp-oss-video-v1')
-    assert db.execute("SELECT count(*) FROM media_assets WHERE asset_kind='QWEN_TRANSFER'").fetchone() == (0,)
+    assert response.request_id == 'req-qwen-evidence'
+    assert db.execute('SELECT status,policy_version,deepseek_phase FROM model_calls').fetchone() == (
+        'SUCCEEDED', 'qwen-first-track-aac-v1', 'FINISHED')
+    assert db.execute("SELECT count(*) FROM media_assets WHERE asset_kind IN ('QWEN_TRANSFER','ASR_AUDIO_TRANSFER')").fetchone() == (0,)
     assert not list(root.iterdir())
 
 
-def test_qwen_temp_upload_oversize_records_user_input_failure(bridge, monkeypatch):
-    from app import qwen_adapter
+def test_qwen_bilibili_visual_uses_two_stage_visual_facts(bridge, monkeypatch):
+    from app import bilibili_visual, pipeline, qwen_adapter
+    from app.model_adapter import ModelResponse, TokenUsage, VisualEvidence
 
-    db, context, uid, root, calls = bridge
-    db.execute('UPDATE tasks SET duration_seconds=1.0 WHERE id=%s', (context.id,))
-    adapter = qwen_adapter.QwenModelAdapter('sk-ws-synthetic-test')
+    db, context, _, root, _ = bridge
+    db.execute(
+        "UPDATE tasks SET input_kind='BILIBILI', bilibili_evidence='FULL_MEDIA', duration_seconds=60.0 WHERE id=%s",
+        (context.id,),
+    )
+    processor = qwen_adapter.QwenModelAdapter('sk-ws-synthetic-test')
+    sheets = tuple(
+        VisualEvidence(i * 6.0, b'JPEG' * 500, sampled_seconds=(i * 6,))
+        for i in range(13)
+    )
+    monkeypatch.setattr(processing, 'download_original', lambda key, path, checkpoint, inline_limit=None: path.write_bytes(b'video'))
+    monkeypatch.setattr(bilibili_visual, 'ensure_space', lambda *_: None)
+    monkeypatch.setattr(bilibili_visual, 'prepare_visual', lambda *args, **kwargs: (sheets, None))
+    calls = []
 
-    def fail_oversize(path, filename, checkpoint):
-        raise AdapterError('temp_upload_too_large')
+    def fake_analyze(request, checkpoint=None, phase=None, *, deadline=None):
+        calls.append((request.visual_facts_only, bool(request.batch_summaries), len(request.frames)))
+        if request.visual_facts_only:
+            facts = tuple({'timestamp_seconds': f.sampled_seconds[0], 'source': 'visual', 'text': 'fact'} for f in request.frames)
+            return ModelResponse({}, (), f'req-facts-{len(calls)}', TokenUsage(10, 5),
+                                 processor.model_version, processor.adapter_version, visual_facts=facts)
+        candidate = {'language': 'zh', 'note_style': 'detailed', 'markdown': '# 笔记\n\n- 合成内容'}
+        return ModelResponse(candidate, (), 'req-synth', TokenUsage(20, 10),
+                             processor.model_version, processor.adapter_version, {'zh': candidate})
 
-    monkeypatch.setattr(adapter, 'upload_video', fail_oversize)
-    with pytest.raises(AdapterError) as failure:
-        processing.prepare_and_analyze(context, adapter)
-    assert failure.value.kind == 'temp_upload_too_large'
-    assert db.execute('SELECT status,error_category,policy_version FROM model_calls').fetchone() == (
-        'FAILED', 'USER_INPUT', 'qwen-temp-oss-video-v1')
-    assert db.execute('SELECT status,failure_category,failure_code FROM tasks').fetchone() == (
-        'FAILED', 'USER_INPUT', 'MODEL_TEMP_UPLOAD_TOO_LARGE')
-    assert db.execute("SELECT count(*) FROM media_assets WHERE asset_kind='QWEN_TRANSFER'").fetchone() == (0,)
+    monkeypatch.setattr(processor, 'analyze', fake_analyze)
+    pipeline.run_pipeline(context, processor)
+    assert len(calls) == 3
+    assert calls[0][0] is True and calls[1][0] is True
+    assert calls[2] == (False, True, 0)
+    assert db.execute('SELECT status FROM tasks WHERE id=%s', (context.id,)).fetchone() == ('SUCCEEDED',)
     assert not list(root.iterdir())
 
 
@@ -466,30 +491,30 @@ def test_deepseek_asr_and_summary_outcomes_at_publication(bridge, monkeypatch, o
     assert not list(root.iterdir())
 
 
-def test_qwen_temp_oss_attaches_embedded_subtitles_without_polluting_model_request(bridge, monkeypatch):
+def test_qwen_local_video_without_speech_attaches_embedded_subtitles_without_polluting_model_request(bridge, monkeypatch):
     from app import qwen_adapter
     from app.model_adapter import TranscriptSegment
 
     db, context, _, root, _ = bridge
     db.execute("UPDATE tasks SET duration_seconds=10 WHERE id=%s", (context.id,))
     processor = qwen_adapter.QwenModelAdapter('sk-ws-synthetic-fixture')
-    monkeypatch.setattr(processor, 'upload_video', lambda *_: 'oss://dashscope-instant/fixture/2026-11-30/probe/0123456789abcdef0123456789abcdef.mp4')
+    monkeypatch.setattr(processor, 'upload_audio', lambda *_: 'oss://dashscope-instant/fixture/audio.m4a')
+    monkeypatch.setattr(processor, 'transcribe', lambda *_: ())
     extracted = (TranscriptSegment(1.0, 3.0, 'Embedded subtitle cue'),)
     monkeypatch.setattr(processing, 'extract_embedded_subtitles', lambda *args, **kwargs: extracted)
     seen = {}
 
-    def fake_analyze(request, checkpoint=None, *, cancelled=None, deadline=None):
+    def fake_analyze(request, checkpoint=None, phase=None, *, deadline=None):
         seen['transcript'] = request.transcript
-        seen['video_url'] = request.video_url
-        from test_results import candidate
+        seen['frames'] = len(request.frames)
         from app.model_adapter import ModelResponse, TokenUsage
-        localized = {'zh': candidate('zh'), 'en': candidate('en')}
-        return ModelResponse(localized['zh'], (), 'req-qwen-sub', TokenUsage(10, 20), processor.model_version, processor.adapter_version, localized)
+        candidate = {'language': 'zh', 'note_style': 'detailed', 'markdown': '# 笔记\n\n- 画面要点'}
+        return ModelResponse(candidate, (), 'req-qwen-sub', TokenUsage(10, 20), processor.model_version, processor.adapter_version, {'zh': candidate})
 
     monkeypatch.setattr(processor, 'analyze', fake_analyze)
     response = processing.prepare_and_analyze(context, processor)
     assert seen['transcript'] == ()
-    assert seen['video_url'].startswith('oss://')
+    assert seen['frames'] == 1
     assert response.subtitles == extracted
     assert not list(root.iterdir())
 
@@ -546,7 +571,7 @@ def test_bilibili_paths_propagate_note_preferences(bridge, monkeypatch, evidence
             ),
         )
 
-    def fake_analyze(request, checkpoint=None, *, cancelled=None, deadline=None):
+    def fake_analyze(request, checkpoint=None, phase=None, *, deadline=None):
         seen['language'] = request.language
         seen['note_style'] = request.note_style
         seen['extra_prompt'] = request.extra_prompt

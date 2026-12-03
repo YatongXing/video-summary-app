@@ -42,7 +42,6 @@ class ModelRequest:
     extra_prompt: str = ''
     timeout_seconds: float = 120
     open_video: Callable[[], BinaryIO] | None = field(default=None, repr=False)
-    video_url: str | None = field(default=None, repr=False)
     task_id: str | None = None
     transcript: tuple[TranscriptSegment, ...] = field(default=(), repr=False)
 

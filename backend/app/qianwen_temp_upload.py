@@ -1,4 +1,4 @@
-"""Provider-expiring DashScope temporary OSS uploads for audio and video."""
+"""Provider-expiring DashScope temporary OSS uploads for audio."""
 import base64
 from datetime import datetime, timezone
 import http.client
@@ -10,13 +10,12 @@ from urllib.parse import urlencode, urlsplit
 from uuid import uuid4
 from xml.etree import ElementTree
 
-from app.dashscope_transport import classify_http_status, read_bounded_json
+from app.dashscope_transport import read_bounded_json
 from app.model_adapter import AdapterError
 
 
 logger = logging.getLogger(__name__)
 UPLOAD_SECONDS = 300
-VIDEO_UPLOAD_SECONDS = 1800
 CHUNK_BYTES = 64 * 1024
 MAX_POLICY_BYTES = 1024 * 1024
 POLICY_FIELDS = {
@@ -26,27 +25,6 @@ POLICY_FIELDS = {
     'x-oss-object-acl': 'x_oss_object_acl',
     'x-oss-forbid-overwrite': 'x_oss_forbid_overwrite',
 }
-
-
-def fetch_policy(host, api_key, model, checkpoint):
-    """Fetch a DashScope temporary upload policy for the pinned model."""
-    checkpoint()
-    path = '/api/v1/uploads?' + urlencode({'action': 'getPolicy', 'model': model})
-    connection = http.client.HTTPSConnection(host, timeout=8)
-    try:
-        connection.request('GET', path, None, {'Authorization': 'Bearer ' + api_key})
-        response = connection.getresponse()
-        if not 200 <= response.status < 300:
-            raise AdapterError(classify_http_status(response.status, timeout_on_504=True))
-        return read_bounded_json(response, checkpoint, max_bytes=MAX_POLICY_BYTES)
-    except AdapterError:
-        raise
-    except TimeoutError:
-        raise AdapterError('timeout') from None
-    except (OSError, http.client.HTTPException):
-        raise AdapterError('unavailable') from None
-    finally:
-        connection.close()
 
 
 def _upload_policy(reply):
@@ -187,15 +165,4 @@ def upload_audio(path, get_policy, checkpoint):
         path, get_policy, checkpoint,
         filename='audio.m4a', content_type='audio/mp4', extension='m4a',
         upload_seconds=UPLOAD_SECONDS, oversize_error='evidence_budget',
-    )
-
-
-def upload_video(path, filename, get_policy, checkpoint):
-    is_mov = (filename or '').lower().endswith('.mov')
-    extension = 'mov' if is_mov else 'mp4'
-    content_type = 'video/quicktime' if is_mov else 'video/mp4'
-    return upload_media(
-        path, get_policy, checkpoint,
-        filename=f'video.{extension}', content_type=content_type, extension=extension,
-        upload_seconds=VIDEO_UPLOAD_SECONDS, oversize_error='temp_upload_too_large',
     )

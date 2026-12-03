@@ -655,3 +655,26 @@ class DeepSeekTests(unittest.TestCase):
                 self.adapter.transcribe(AUDIO_URL, audio, 2.0, lambda: True, self.phase)
             self.assertEqual(raised.exception.kind, expected_kind)
             self.assertEqual(calls.count(('POST', adapter.ASR_PATH)), 1)
+
+    def test_large_summary_request_expands_write_timeout_past_eight_seconds(self):
+        observed_timeouts = []
+
+        class RecordingConnection(adapter.http.client.HTTPConnection):
+            def __init__(self, host, timeout):
+                super().__init__(host, timeout=timeout)
+                self._connect_timeout = timeout
+                self.sock = Mock()
+                self.sock.settimeout.side_effect = observed_timeouts.append
+
+            def request(self, method, path, body=None, headers=None):
+                self.sent_len = len(body)
+
+        body = b'x' * (2 * 1024 * 1024)
+        deadline = time.monotonic() + 300
+        with patch.object(adapter.http.client, 'HTTPSConnection', RecordingConnection), \
+                patch.object(adapter, '_summary_reply', return_value={'ok': True}):
+            result = adapter._json_request(adapter.HOST, 'POST', adapter.CHAT_PATH, {}, body, lambda: True,
+                                           summary_deadline=deadline)
+        self.assertEqual(result, {'ok': True})
+        self.assertTrue(observed_timeouts)
+        self.assertGreater(observed_timeouts[0], 30.0)

@@ -353,10 +353,8 @@ def _load_attempt_sources(context):
     return context.fenced_write(source)
 
 
-def _resolve_call_timeout(*, visual_bilibili: bool, deepseek: bool) -> float:
-    if visual_bilibili and not deepseek:
-        return float(os.getenv("QWEN_VISUAL_CALL_TIMEOUT_SECONDS", "300"))
-    if deepseek:
+def _resolve_call_timeout(*, evidence_adapter: bool) -> float:
+    if evidence_adapter:
         return int(os.getenv("DEEPSEEK_SUMMARY_TIMEOUT_SECONDS", "3600"))
     return float(os.getenv("MODEL_ADAPTER_TIMEOUT_SECONDS", "120"))
 
@@ -432,29 +430,9 @@ def _stage_bilibili_text(
     return request, "bilibili-text-evidence-v1", None, None
 
 
-def _stage_local_temp_oss(
-    context, adapter, original, key, duration, language, timeout,
-    *, note_style="detailed", extra_prompt="",
-):
-    if duration is None:
-        raise AdapterError("input")
-    download_original(key, original, lambda: _check(context))
-    request = ModelRequest(
-        float(duration),
-        (),
-        language=language,
-        note_style=note_style,
-        extra_prompt=extra_prompt,
-        timeout_seconds=timeout,
-        prompt_version=adapter.prompt_version,
-        task_id=str(context.id),
-    )
-    return request, "qwen-temp-oss-video-v1", None, None
-
-
-def _stage_local_deepseek(
+def _stage_local_evidence(
     context, adapter, original, directory, key, timeout,
-    *, language="zh", note_style="detailed", extra_prompt="",
+    *, language="zh", note_style="detailed", extra_prompt="", policy_version="deepseek-first-track-aac-v2",
 ):
     from app.deepseek_adapter import MAX_FRAMES, MAX_FRAME_BYTES
 
@@ -473,7 +451,7 @@ def _stage_local_deepseek(
         extra_prompt=extra_prompt,
         timeout_seconds=timeout,
     )
-    return request, "deepseek-first-track-aac-v2", None, prepared
+    return request, policy_version, None, prepared
 
 
 def _stage_offline_evidence(
@@ -508,13 +486,11 @@ def _enrich_evidence(
     adapter,
     request,
     original,
-    filename,
     phase,
     *,
     kind,
     visual_bilibili,
-    deepseek,
-    temp_oss_video,
+    evidence_adapter,
     text_only,
     visual_audio,
     prepared,
@@ -525,7 +501,7 @@ def _enrich_evidence(
         if os.getenv("MODEL_CALLS_ENABLED", "false") != "true":
             raise AdapterError("unavailable")
         # Both summary models share the existing file-transcription service.
-        asr = adapter if deepseek else DeepSeekModelAdapter(os.environ["DASHSCOPE_API_KEY"].strip())
+        asr = adapter if evidence_adapter else DeepSeekModelAdapter(os.environ["DASHSCOPE_API_KEY"].strip())
         audio = visual_audio if visual_bilibili else PreparedAudio(original, 0, request.duration_seconds, 0)
         url = asr.upload_audio(audio.path, lambda: _check(context))
         check = _deadline_checkpoint(context, time.monotonic() + ASR_SECONDS)
@@ -545,10 +521,7 @@ def _enrich_evidence(
                     )
                 )
             return replace(request, transcript=tuple(TranscriptSegment(*cue) for cue in cues))
-    elif temp_oss_video and not text_only and not visual_bilibili:
-        url = adapter.upload_video(original, filename, lambda: _check(context))
-        return replace(request, video_url=url)
-    elif deepseek and not text_only and not visual_bilibili and prepared.audio is not None:
+    elif evidence_adapter and not text_only and not visual_bilibili and prepared.audio is not None:
         url = adapter.upload_audio(prepared.audio.path, lambda: _check(context))
         asr_check = _deadline_checkpoint(context, time.monotonic() + ASR_SECONDS)
         transcript = adapter.transcribe(url, prepared.audio, prepared.duration_seconds, asr_check, phase)
@@ -556,9 +529,7 @@ def _enrich_evidence(
     return request
 
 
-def _invoke_adapter(context, adapter, request, phase, *, visual_bilibili, deepseek):
-    from app.qwen_adapter import QwenModelAdapter
-
+def _invoke_adapter(context, adapter, request, phase, *, visual_bilibili, evidence_adapter):
     deadline = time.monotonic() + request.timeout_seconds
     checkpoint = _deadline_checkpoint(context, deadline)
     if visual_bilibili:
@@ -569,15 +540,11 @@ def _invoke_adapter(context, adapter, request, phase, *, visual_bilibili, deepse
 
         def invoke(batch, batch_deadline):
             check = _deadline_checkpoint(context, batch_deadline)
-            if deepseek:
-                return adapter.analyze(batch, check, phase, deadline=batch_deadline)
-            return adapter.analyze(batch, checkpoint=check, cancelled=context.cancelled, deadline=batch_deadline)
+            return adapter.analyze(batch, check, phase, deadline=batch_deadline)
 
         response = summarize_visual(request, adapter, invoke, lambda: _check(context), deadline=deadline)
-    elif deepseek:
+    elif evidence_adapter:
         response = adapter.analyze(request, checkpoint, phase, deadline=deadline)
-    elif isinstance(adapter, QwenModelAdapter):
-        response = adapter.analyze(request, checkpoint=checkpoint, cancelled=context.cancelled)
     else:
         response = adapter.analyze(request, checkpoint=checkpoint)
     _check(context)
@@ -614,12 +581,13 @@ def _prepare_and_analyze(context, adapter, language="zh") -> ModelResponse:
     from app.deepseek_adapter import DeepSeekModelAdapter
     from app.qwen_adapter import QwenModelAdapter
 
-    deepseek = isinstance(adapter, DeepSeekModelAdapter)
+    qwen = isinstance(adapter, QwenModelAdapter)
+    evidence_adapter = isinstance(adapter, (QwenModelAdapter, DeepSeekModelAdapter))
     try:
         _check(context)
         original_asset, subtitle_asset, task = _load_attempt_sources(context)
         key, has_audio = original_asset["storage_key"], original_asset["has_audio"]
-        duration, filename = task.get("duration_seconds"), task.get("display_filename")
+        duration = task.get("duration_seconds")
         output_language = task.get("output_language") or language
         note_style = task.get("note_style") or "detailed"
         extra_prompt = task.get("extra_prompt") or ""
@@ -628,12 +596,11 @@ def _prepare_and_analyze(context, adapter, language="zh") -> ModelResponse:
         visual_bilibili = (
             kind == FULL
             and task["input_kind"] == "BILIBILI"
-            and isinstance(adapter, (QwenModelAdapter, DeepSeekModelAdapter))
+            and evidence_adapter
         )
-        temp_oss_video = getattr(adapter, "local_video_mode", None) == "temp_oss"
         with _workspace(context) as directory:
             original = directory / ("audio.m4a" if kind == AUDIO else "original")
-            timeout = _resolve_call_timeout(visual_bilibili=visual_bilibili, deepseek=deepseek)
+            timeout = _resolve_call_timeout(evidence_adapter=evidence_adapter)
             embedded_subtitles = ()
             if visual_bilibili:
                 request, policy_version, visual_audio, prepared = _stage_bilibili_visual(
@@ -645,19 +612,11 @@ def _prepare_and_analyze(context, adapter, language="zh") -> ModelResponse:
                     context, adapter, original, key, kind, task, duration, output_language, timeout,
                     note_style=note_style, extra_prompt=extra_prompt,
                 )
-            elif temp_oss_video:
-                request, policy_version, visual_audio, prepared = _stage_local_temp_oss(
-                    context, adapter, original, key, duration, output_language, timeout,
-                    note_style=note_style, extra_prompt=extra_prompt,
-                )
-                if original.exists():
-                    embedded_subtitles = extract_embedded_subtitles(
-                        original, float(duration), checkpoint=lambda: _check(context)
-                    )
-            elif deepseek:
-                request, policy_version, visual_audio, prepared = _stage_local_deepseek(
+            elif evidence_adapter:
+                request, policy_version, visual_audio, prepared = _stage_local_evidence(
                     context, adapter, original, directory, key, timeout,
                     language=output_language, note_style=note_style, extra_prompt=extra_prompt,
+                    policy_version="qwen-first-track-aac-v1" if qwen else "deepseek-first-track-aac-v2",
                 )
             else:
                 request, policy_version, visual_audio, prepared = _stage_offline_evidence(
@@ -700,17 +659,15 @@ def _prepare_and_analyze(context, adapter, language="zh") -> ModelResponse:
                     adapter,
                     request,
                     original,
-                    filename,
                     phase,
                     kind=kind,
                     visual_bilibili=visual_bilibili,
-                    deepseek=deepseek,
-                    temp_oss_video=temp_oss_video,
+                    evidence_adapter=evidence_adapter,
                     text_only=text_only,
                     visual_audio=visual_audio,
                     prepared=prepared,
                 )
-                if deepseek and not text_only and not visual_bilibili and not request.transcript and original.exists():
+                if evidence_adapter and not text_only and not visual_bilibili and not request.transcript and original.exists():
                     embedded_subtitles = extract_embedded_subtitles(
                         original, request.duration_seconds, checkpoint=lambda: _check(context)
                     )
@@ -720,7 +677,7 @@ def _prepare_and_analyze(context, adapter, language="zh") -> ModelResponse:
                     request,
                     phase,
                     visual_bilibili=visual_bilibili,
-                    deepseek=deepseek,
+                    evidence_adapter=evidence_adapter,
                 )
                 validated = _validate_and_record(context, request, response)
                 resolved_subtitles = request.transcript or embedded_subtitles

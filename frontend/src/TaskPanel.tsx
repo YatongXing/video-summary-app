@@ -22,7 +22,7 @@ const modelFailures: Record<string, string> = {
   MODEL_VISUAL_TOO_FEW: '去除连续重复帧后不足四帧，无法生成画面拼图。',
   MODEL_VISUAL_MEDIA: '无法按时间点抽取所选视频的画面。',
   MODEL_WORKSPACE_SPACE: '处理空间不足，请稍后重试。',
-  MODEL_TEMP_UPLOAD_TOO_LARGE: '视频超过千问平台临时存储单文件上限（约 1 GB）。请压缩视频，或改用 DeepSeek 模型处理。',
+  MODEL_TEMP_UPLOAD_TOO_LARGE: '视频超过平台临时存储单文件上限，无法继续处理此历史任务。',
   MODEL_AUTH: '千问拒绝了 API Key 或模型权限。请检查项目 .env 后重新应用配置。',
   MODEL_NO_SPEECH: '语音转写没有可用文字，请尝试勾选“结合画面”重新导入。',
   MODEL_INPUT: '千问拒绝了视频或请求参数。请核对视频格式，或尝试较短的 H.264 视频。',

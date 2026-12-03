@@ -199,6 +199,7 @@ export default function ImportForm({ csrfToken, deepseekAvailable, bilibiliAvail
       onImported?.()
       setFile(null)
       setUrl('')
+      setCombineVisual(false)
       setExtraPrompt('')
       setRights(false)
       if (input.current) input.current.value = ''
@@ -234,7 +235,7 @@ export default function ImportForm({ csrfToken, deepseekAvailable, bilibiliAvail
             <option value={QWEN_MODEL}>Qwen3.8-Omni-Flash（默认）</option>
             <option value={DEEPSEEK_MODEL}>DeepSeek-V4.1-Flash</option>
           </select>
-          {model === DEEPSEEK_MODEL && <span className="field-help">音轨用于语音转写，转写文字和关键画面用于生成摘要。</span>}
+          <span className="field-help">音轨用于语音转写，转写文字和关键画面用于生成摘要。</span>
         </div>}
         <div className="field-row">
           <div className="field">
@@ -268,7 +269,7 @@ export default function ImportForm({ csrfToken, deepseekAvailable, bilibiliAvail
           />
           <span className="field-help" id="extra-prompt-help">最多 {MAX_EXTRA_PROMPT} 字（已输入 {extraPrompt.length} / {MAX_EXTRA_PROMPT}）。</span>
         </div>
-        {source === 'local' ? <div className="field"><label htmlFor="video-file">选择视频</label><input ref={input} id="video-file" name="video" type="file" accept=".mp4,.mov" required disabled={busy} onChange={(event) => { setFile(event.target.files?.[0] ?? null); setRights(false) }} aria-describedby="file-help" /><span className="field-help" id="file-help">MP4、MOV；视频 H.264 / AVC，音轨如存在须为 AAC 或 MP3。可用组合以实际校验为准。</span></div> : <div className="field"><label htmlFor="video-url">Bilibili 播放页链接</label><input id="video-url" name="video-url" type="url" placeholder="https://www.bilibili.com/video/BVxxxxxxxxxx/" required maxLength={4096} autoComplete="off" spellCheck={false} value={url} onChange={(event) => { setUrl(event.target.value); setRights(false) }} disabled={busy} aria-describedby="url-help" /><span className="field-help" id="url-help">仅导入链接所指的一 P，未指定时使用 P1。默认优先使用平台字幕，缺少可用字幕时取独立音轨。独立音轨上限 64 MiB。勾选「结合画面」后，媒体上限 256 MiB，导入可能需要几分钟。</span></div>}
+        {source === 'local' ? <div className="field"><label htmlFor="video-file">选择视频</label><input ref={input} id="video-file" name="video" type="file" accept=".mp4,.mov" required disabled={busy} onChange={(event) => { setFile(event.target.files?.[0] ?? null); setRights(false) }} aria-describedby="file-help" /><span className="field-help" id="file-help">MP4、MOV；视频 H.264 / AVC，音轨如存在须为 AAC 或 MP3（音轨用于语音转写，关键画面用于生成摘要）。可用组合以实际校验为准。</span></div> : <div className="field"><label htmlFor="video-url">Bilibili 播放页链接</label><input id="video-url" name="video-url" type="url" placeholder="https://www.bilibili.com/video/BVxxxxxxxxxx/" required maxLength={4096} autoComplete="off" spellCheck={false} value={url} onChange={(event) => { setUrl(event.target.value); setRights(false) }} disabled={busy} aria-describedby="url-help" /><span className="field-help" id="url-help">仅导入链接所指的一 P，未指定时使用 P1。默认优先使用平台字幕，缺少可用字幕时取独立音轨。独立音轨上限 64 MiB。勾选「结合画面」后，媒体上限 256 MiB，导入可能需要几分钟。</span></div>}
         {source === 'bilibili' && <label className="rights-confirmation"><input type="checkbox" id="combine-visual" checked={combineVisual} disabled={busy} onChange={event => setCombineVisual(event.target.checked)} />结合画面</label>}
         <label className="rights-confirmation"><input type="checkbox" checked={rights} onChange={(event) => setRights(event.target.checked)} disabled={busy} required /><span>我确认拥有上传、导入及处理此视频的合法授权。</span></label>
         {busy && <div className="transfer-status" role="status"><span>{source === 'local' ? progress === 100 ? '上传完成，正在校验并保存视频…' : '正在上传视频…' : '正在导入并校验视频…'}</span>{source === 'local' && progress !== null && progress < 100 ? <><progress value={progress} max={100} aria-label="文件上传进度" /><span>{progress}%</span></> : <progress aria-label="等待导入和校验完成" />}<span className="field-help">任务创建后可在“我的视频任务”中查看处理进度。</span></div>}

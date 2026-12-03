@@ -49,6 +49,6 @@ py -3.11 --version
 | PostgreSQL 17、RustFS 1.0.4 | Compose 使用配方指定的镜像并管理数据卷。宿主机无需另装数据库或对象存储。 |
 | Python 运行库、FFmpeg 和 FFprobe | 由应用镜像安装，Worker 从容器内读取视频信息。安装在宿主机上的 FFmpeg 不会替代容器中的工具。 |
 | 模型账户 | 离线流程无需密钥。要获取真实摘要，需要能调用项目所用模型的千问服务账户、Worker 专用的 API Key 和出站连接；服务可能计费。 |
-| 临时媒体传输 | Qwen 本地视频与 DeepSeek 音轨统一通过千问平台临时 OSS 上传（复用 `DASHSCOPE_API_KEY`，单视频上限 1,024 MiB），无需自建阿里云 OSS 桶。本地 RustFS 负责应用自己的文件存储。详见[千问临时传输指南](guides/QWEN_OSS.md)。 |
+| 临时媒体传输 | Qwen 与 DeepSeek 的音轨均通过千问平台临时 OSS 上传（复用 `DASHSCOPE_API_KEY`）以执行异步 ASR 语音转写，无需自建阿里云 OSS 桶。本地 RustFS 负责应用自己的文件存储。详见[千问临时传输指南](guides/QWEN_OSS.md)。 |
 
 准备好后，打开[从这里开始](GETTING_STARTED.md)。在新窗口继续操作时，先回到源码根目录；部署过程中设置的 PowerShell 变量只在当前窗口生效。

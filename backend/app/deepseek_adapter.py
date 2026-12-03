@@ -5,6 +5,7 @@ from hashlib import sha256
 import http.client
 import json
 import logging
+import math
 import re
 import socket
 from threading import Thread
@@ -22,6 +23,7 @@ from app.dashscope_transport import (
     valid_identifier as _identifier,
     validate_markdown_note,
 )
+from app.media import MAX_DURATION
 from app.model_adapter import AdapterError, ModelResponse, TokenUsage, TranscriptSegment
 from app.note_prompts import build_note_prompt
 from app.qianwen_temp_upload import upload_audio
@@ -138,6 +140,8 @@ def _read_summary_stream(connection, reply):
                 if finish is not None or choice.get('index', 0) != 0:
                     raise ValueError()
                 delta = choice.get('delta') or {}
+                if delta.get('tool_calls'):
+                    raise ValueError()
                 fragment = delta.get('content')
                 if fragment is not None:
                     if not isinstance(fragment, str):
@@ -203,6 +207,14 @@ def _json_request(host, method, path, headers, body, checkpoint, *, summary_dead
     checkpoint()
     connection = http.client.HTTPSConnection(host, timeout=8)
     try:
+        if summary_deadline is not None and isinstance(connection, http.client.HTTPConnection):
+            remaining = summary_deadline - time.monotonic()
+            if remaining <= 0:
+                raise AdapterError('timeout')
+            if connection.sock is None:
+                connection.connect()
+            write_timeout = min(remaining, max(8.0, 5.0 + (len(body) if body else 0) / (64 * 1024)))
+            connection.sock.settimeout(write_timeout)
         connection.request(method, path, body=body, headers=headers)
         if summary_deadline is not None:
             return _summary_reply(connection, summary_deadline, checkpoint)
@@ -415,6 +427,9 @@ class DeepSeekModelAdapter:
                     pass  # The provider expires the audio independently of ASR cancellation.
             raise
 
+    def _chat_payload_options(self, request):
+        return {'enable_thinking': not request.visual_facts_only}
+
     def summary_payload(self, request):
         limitations = list(request.limitations)
         sheets = bool(request.frames and request.frames[0].sampled_seconds)
@@ -489,7 +504,8 @@ class DeepSeekModelAdapter:
         max_tokens = summary_max_tokens(request.duration_seconds)
         payload = {
             'model': self.model_version, 'messages': messages, 'stream': True,
-            'stream_options': {'include_usage': True}, 'enable_thinking': not request.visual_facts_only,
+            'stream_options': {'include_usage': True},
+            **self._chat_payload_options(request),
             'max_tokens': FACT_MAX_TOKENS if request.visual_facts_only else max_tokens,
         }
         if request.visual_facts_only:
@@ -498,6 +514,9 @@ class DeepSeekModelAdapter:
 
     def analyze(self, request, checkpoint, phase, *, deadline=None):
         duration = request.duration_seconds
+        if (request.open_video is not None or not math.isfinite(duration) or not 0 < duration <= MAX_DURATION
+                or not math.isfinite(request.timeout_seconds) or request.timeout_seconds <= 0):
+            raise AdapterError('input')
         if deadline is None:
             deadline = time.monotonic() + request.timeout_seconds
         visual_only = not (request.transcript or request.batch_summaries

@@ -58,7 +58,7 @@ Invoke-VsaDocker run --rm @VsaFrontendMounts node:22-bookworm-slim sh -ec $VsaBu
 
 ### 构建应用镜像
 
-从源码根目录执行。API 与 Worker 复用同一运行镜像（包含 001～014 迁移、FFmpeg 与千问平台临时 OSS 上传组件），Web 镜像封装静态文件及同源 API 代理。两条公开路线使用相同的镜像配方。
+从源码根目录执行。API 与 Worker 复用同一运行镜像（包含 001～016 迁移、FFmpeg 与千问平台临时 OSS 音轨上传组件），Web 镜像封装静态文件及同源 API 代理。两条公开路线使用相同的镜像配方。
 
 ```powershell
 if (-not (Test-Path -LiteralPath .\frontend\dist\index.html)) { throw 'Frontend build output missing' }
@@ -217,16 +217,16 @@ Invoke-VsaDocker run --rm --network none --user 0:0 --entrypoint ffmpeg @VsaSamp
 
 本指南的本地上传配置未启用 Bilibili。该功能另有 compose.stage-c.yaml、受限出站服务和下载器镜像。维护者交付包包含下载器，也可从公开配方单独构建。先按部署指南设置 VSA_BILIBILI_IMAGE、核对套接字卷与出口，再通过 BILIBILI_IMPORT_ENABLED 启用新导入。视觉路径还要求 Worker 可读取 DejaVu Sans 字体。获准且可匿名获取的 BV 页面可以导入，结果提供纯文本章节时间戳和双语 Markdown。[下载器构建和隔离验证](../deploy/README.md#发布与升级演练)
 
-需要真实摘要时，先等当前任务结束。使用 `notepad.exe $VsaEnvFile` 打开仓库外的 `compose.env`，替换原有模式和调用开关，补充 Worker 使用的千问密钥。建议把普通 Qwen 的等待上限设为 600 秒。密钥值使用自己的授权凭据。真实模型可能计费。
+需要真实摘要时，先等当前任务结束。使用 `notepad.exe $VsaEnvFile` 打开仓库外的 `compose.env`，替换原有模式和调用开关，补充 Worker 使用的千问密钥。建议把默认摘要超时（`DEEPSEEK_SUMMARY_TIMEOUT_SECONDS`）保留为 3600 秒（本地与 Bilibili 路径均共用）。密钥值使用自己的授权凭据。真实模型可能计费。
 
 ```dotenv
 VSA_S312_MODE=qwen
 VSA_S312_MODEL_CALLS=true
 VSA_S312_KEY=replace_with_your_authorized_key
-VSA_S312_TIMEOUT=600
+VSA_S312_DEEPSEEK_SUMMARY_TIMEOUT=3600
 ```
 
-要在下一次导入时选择 DeepSeek，将 `VSA_S312_DEEPSEEK_ENABLED` 设为 `true`。Qwen 本地视频与 DeepSeek 音轨均复用千问平台临时 OSS 并共用 `DASHSCOPE_API_KEY`。`WP07_OBJECT_*` 为本地 RustFS 凭据。[千问临时传输指南](guides/QWEN_OSS.md)
+要在下一次导入时选择 DeepSeek，将 `VSA_S312_DEEPSEEK_ENABLED` 设为 `true`。Qwen 与 DeepSeek 的音轨均复用千问平台临时 OSS 执行异步 ASR，并共用 `DASHSCOPE_API_KEY`。`WP07_OBJECT_*` 为本地 RustFS 凭据。[千问临时传输指南](guides/QWEN_OSS.md)
 
 保存后重新加载 API 和 Worker，确认就绪，再新建任务验证真实模式。恢复离线时将模式设为 `offline`，两项模型开关设为 `false`，移除模型密钥后执行同一组命令。
 

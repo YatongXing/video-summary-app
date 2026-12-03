@@ -9,9 +9,9 @@
 | 模块化应用、持久队列、独立 Worker | 已批准 | [ADR-001](adr/ADR-001-modular-app-queue-worker.md) |
 | 因普通用户活动任务或额度受阻时有限越过队首 | 已批准 | [ADR-002](adr/ADR-002-conditional-bypass.md)；原排序键仍有效 |
 | 评测资料反向关联并随源任务删除 | 已批准 | [ADR-003](adr/ADR-003-linked-evaluation-cleanup.md) |
-| 本地 API、数据库、队列、媒体、结果与日志 | 已采用 | 应用保留无内容的软件重建资料，外部副本按 [ADR-005](adr/ADR-005-cr-001-deletion-troubleshooting.md) 核实处置；外部服务用于千问/DeepSeek 推理与千问平台临时 OSS 媒体传输。 |
-| TypeScript + React + Vite、Qwen3.8-Omni-Flash | 已部署 | 默认模型；本地视频经千问平台临时 OSS（`oss://`）传输，无需自建阿里云私有 OSS 桶。 |
-| DeepSeek-V4.1-Flash 与迁移 012 | 已部署并启用 | 常驻可选模型，支持语音转写与关键帧图文摘要（全时长 SSE）。 |
+| 本地 API、数据库、队列、媒体、结果与日志 | 已采用 | 应用保留无内容的软件重建资料，外部副本按 [ADR-005](adr/ADR-005-cr-001-deletion-troubleshooting.md) 核实处置；外部服务用于千问/DeepSeek 推理与千问平台临时 OSS 音轨上传。 |
+| TypeScript + React + Vite、Qwen3.8-Omni-Flash | 已部署 | 默认模型；与 DeepSeek 共用本地抽帧与异步 ASR 证据管线，音轨经千问平台临时 OSS（`oss://`）上传，无需自建阿里云私有 OSS 桶。 |
+| DeepSeek-V4.1-Flash 与迁移 012 | 已部署并启用 | 常驻可选模型，与 Qwen 共用语音转写、关键帧抽样及视觉分批事实合成管线（全时长 SSE）。 |
 | Python API/Worker、PostgreSQL 17、私有 RustFS 1.0.4 | 已部署 | [ADR-004](adr/ADR-004-approved-mvp-architecture-baseline.md)；账本升级至 `001`～`016`（`016_note_preferences.sql`），`001`～`015` 保持原字节不变，详见 `014` 基线清单。 |
 | PostgreSQL 持久队列、同源静态前端、Docker Compose | 已批准首轮实施默认 | [ADR-004](adr/ADR-004-approved-mvp-architecture-baseline.md)；保留配置和实测后调整空间。 |
 | 输入容器为 MP4/MOV；视频 H.264/AVC，音轨若存在为 AAC/MP3 | 现行白名单 | 保持 2 小时 / 2 GB 接收上限，详见 [PRD §3](PRD.md#3-媒体输入与校验)、AC-03。 |
@@ -30,11 +30,10 @@ flowchart LR
   W[独立 Python Worker] --> P
   W --> O
   W --> M[模型适配器]
-  M --> T[千问平台临时 OSS · 统一上传]
-  T --> Q[外部 Qwen 推理 API]
+  M --> T[千问平台临时 OSS · 音轨上传]
   T --> R[千问异步 ASR]
   R --> M
-  M --> D[DeepSeek 图文摘要]
+  M --> D[Qwen / DeepSeek 图文摘要]
   A --> J[(独立无内容删除控制)]
   W --> J
 ```
@@ -82,20 +81,20 @@ PostgreSQL 是账户、会话、任务、额度、尝试、资产、审计及删
 
 1. API 校验会话与导入授权，将本地上传或独立下载器返回的单 P 完整音视频暂存。两种方式均验证容器、编码、时长及可解码性。
 2. 通过校验并存入私有 RustFS 后才创建任务。Web 等待 API 确认创建，随后显示「导入成功」。上传进度和任务处理进度分别展示。
-3. Worker 按租约领取任务。本地视频选择 `qwen3.8-omni-flash` 时，统一通过千问平台临时上传接口（`GET /api/v1/uploads?action=getPolicy`）将 MP4/MOV 直传千问平台临时 OSS 获取 `oss://dashscope-instant/...` URI，在请求头附带 `X-DashScope-OssResourceResolve: enable` 调用 OpenAI 兼容流式接口，交付完整视频画面与音轨（单文件上限由平台策略限定，当前为 1,024 MiB；超限返回 `MODEL_TEMP_UPLOAD_TOO_LARGE`）。
-4. 平台临时 OSS 副本由供应商在 48 小时后自然到期清理，删除任务不会即时物理删除平台临时副本。
-5. Worker 读取文本流和返回的用量，由 `result_contract` 对单语 Markdown 笔记执行安全净化（剥离多余外层代码块围栏、转义原始 HTML 标签、拦截非 `http/https` 危险链接）并校验后发布 `2.0` 结果（Qwen 与 DeepSeek 共用按时长分档的输出 token 预算，直接流式生成单语纯 Markdown，不启用 `json_object`，Qwen 同样识别 `finish_reason=length` 为 `output_truncated`）。多批视觉合成通过 `_compact` 截断（单批 ≤6000 字）并在提交前检查总字节预算以防止撑爆上下文。字幕随结果提交写入 `tasks.subtitles`：Bilibili 复用平台字幕或语音转写；本地 DeepSeek 复用 ASR 转写（无声时兜底提取内嵌文本字幕轨）；本地 Qwen 仅在本地工作区通过 `subtitles.extract_embedded_subtitles` 提取内嵌文本字幕轨，无内嵌字幕时存空。下载接口在本人导出路由将 `2.0` 文档渲染为「轻量元信息头 + `---` + 净化原生 Markdown 正文」（不含字幕），并对 `1.0` 历史数据提供只读纯文本降级。适配器单次调用的等待预算为 600 秒，调用失败后由用户按重试规则决定是否再次处理。原始用户 URL、账号、任务归属和本地路径排除在模型请求之外。
+3. Worker 按租约领取任务。`qwen3.8-omni-flash`（`QwenModelAdapter` 继承 `DeepSeekModelAdapter`）与 `deepseek-v4.1-flash` 共用同一本地抽帧/压缩音轨/ASR 与 Bilibili 证据/视觉分批合成管线，均通过千问平台临时上传接口（`GET /api/v1/uploads?action=getPolicy`）仅将压缩后的音频轨上传至千问平台临时 OSS 获取 `oss://dashscope-instant/...` URI，执行一次异步 ASR 语音转写后再携带采样关键帧或拼图调用 Chat Completions SSE 接口。
+4. 平台临时 OSS 音轨副本由供应商在 48 小时后自然到期清理，删除任务不会即时物理删除平台临时副本。
+5. Worker 读取文本流和返回的用量，由 `result_contract` 对单语 Markdown 笔记执行安全净化（剥离多余外层代码块围栏、转义原始 HTML 标签、拦截非 `http/https` 危险链接）并校验后发布 `2.0` 结果（Qwen 与 DeepSeek 共用按时长分档的输出 token 预算，直接流式生成单语纯 Markdown，不启用 `json_object`，且均识别 `finish_reason=length` 为 `output_truncated`）。多批视觉合成均通过 `visual_facts_only` 提取中间事实并做预算收敛后一次合成最终笔记。字幕随结果提交写入 `tasks.subtitles`：Bilibili 复用平台字幕或语音转写；本地输入复用 ASR 转写，无声或近静音时兜底提取本地内嵌文本字幕轨。下载接口在本人导出路由将 `2.0` 文档渲染为「轻量元信息头 + `---` + 净化原生 Markdown 正文」（不含字幕），并对 `1.0` 历史数据提供只读纯文本降级。摘要等待预算默认由 `DEEPSEEK_SUMMARY_TIMEOUT_SECONDS` 控制（默认 3600 秒；Bilibili 视觉摘要总预算 1,200 秒、单批最多 300 秒），调用失败后由用户按重试规则决定是否再次处理。原始用户 URL、账号、任务归属和本地路径排除在模型请求之外。
 
 模型凭据从实例私密配置或环境传给 Worker。可运行配置及计费边界见[千问临时传输与模型配置指南](guides/QWEN_OSS.md)。
 
-### DeepSeek 处理路径
+### 统一证据与推理路径（Qwen 与 DeepSeek）
 
-导入 API 在接收媒体前校验模型与笔记偏好。本地上传使用 `X-Video-Model`、`X-Note-Language`、`X-Note-Style` 与 URL 编码的 `X-Note-Extra-Prompt`；Bilibili 导入使用 `model`、`output_language`、`note_style` 与 `extra_prompt`。任务创建事务持久化上述参数，`model_calls` 记录 `deepseek_phase` 与 `asr_provider_task_id`。Worker 按固定值选择处理分支。
+导入 API 在接收媒体前校验模型与笔记偏好。本地上传使用 `X-Video-Model`、`X-Note-Language`、`X-Note-Style` 与 URL 编码的 `X-Note-Extra-Prompt`；Bilibili 导入使用 `model`、`output_language`、`note_style` 与 `extra_prompt`。任务创建事务持久化上述参数，`model_calls` 记录 `deepseek_phase` 与 `asr_provider_task_id`。Worker 按固定值选择模型适配器（`QwenModelAdapter` 为 `qwen-evidence-v4` / `qwen-note-v5`，本地策略 `qwen-first-track-aac-v1`；`DeepSeekModelAdapter` 为 `deepseek-evidence-v4` / `deepseek-note-v5`，本地策略 `deepseek-first-track-aac-v2`）。
 
 1. **准备证据。** 在任务工作区用 FFmpeg 提取首视频轨最多 12 张 JPEG（每张最多 192 KiB），保留原始 PTS。首音轨压缩为 AAC-LC/M4A（16 kHz 单声道、目标 48 kb/s）。重采样后按 AAC 帧长分组，仅修正导致编码封包时间不递增的时间戳，保留音频样本及源轨偏移。抽样可能漏掉长视频中未覆盖的视觉细节。
-2. **转写或纯画面。** 有可用音轨时通过千问临时上传，以 `oss://` 及 `X-DashScope-Async`、`X-DashScope-OssResourceResolve` 提交一次 `qwen-audio-3.1-asr-flash-filetrans`。轮询原任务并从受信 HTTPS 端点读取结果，将句级时间映射回源时间轴。无音轨、全轨峰值和 RMS 同时达到近数字静音判据（≤ −85 和 ≤ −95 dBFS），或 ASR 明确无词（含成功空转写）时，使用纯画面。ASR 传输、鉴权、限流、超时和协议等故障按相应失败分类处理。
-3. **图文笔记。** 多批视觉中间步骤保持轻量 JSON 事实提取（`visual_facts_only=True`，`FACT_MAX_TOKENS=4096`）；最终 `deepseek-v4.1-flash` 笔记生成接收转写/事实与关键帧，使用开启思考的 Chat Completions 流式直接输出所选单语 Markdown（不再强制 `json_object`），沿用网关默认思考力度。Worker 丢弃思考片段，仅拼接正文，并在收到结束标记后净化校验发布。纯画面无语音时在笔记末尾附加对应语言的无可用语音说明。
-4. **预算与发布。** 思考和最终回答共享 `max_tokens`。不足 15 分钟为 32,768，15 至不足 60 分钟为 49,152，60–120 分钟为 65,536（分批视觉事实单批上限为 4,096）。转写 512 KiB、摘要请求和流式正文各 4 MiB、SSE 总数据 32 MiB，以及 ASR 的 600 秒和摘要的 `DEEPSEEK_SUMMARY_TIMEOUT_SECONDS`（默认及上限 3600 秒）为独立应用预算。连接和发送保持 8 秒套接字超时，Worker 与 HTTP 读取共用摘要截止时间，每秒核对取消、门禁和租约。调用结果未知时禁止自动重发。只有供应商明确返回 `finish_reason=length` 才识别为 `MODEL_OUTPUT_TRUNCATED`，保留合法用量及请求 ID。其他无效结果按脱敏结构诊断并拒绝发布。思考正文不存储。发布复核租约和 `2.0` 契约，前端纯阅读视图仅展示 Markdown 笔记与可折叠字幕（历史 `1.0` 任务作只读纯文本降级展示）。
+2. **转写或纯画面。** 有可用音轨时通过千问临时上传，以 `oss://` 及 `X-DashScope-Async`、`X-DashScope-OssResourceResolve` 提交一次 `qwen-audio-3.1-asr-flash-filetrans`。轮询原任务并从受信 HTTPS 端点读取结果，将句级时间映射回源时间轴。无音轨、全轨峰值和 RMS 同时达到近数字静音判据（≤ −85 和 ≤ −95 dBFS），或 ASR 明确无词（含成功空转写）时，使用纯画面（本地输入同时兜底提取内嵌文本字幕存入 `tasks.subtitles`）。ASR 传输、鉴权、限流、超时和协议等故障按相应失败分类处理。
+3. **图文笔记。** 多批视觉中间步骤保持轻量 JSON 事实提取（`visual_facts_only=True`，`FACT_MAX_TOKENS=4096`，`enable_thinking=False`）；最终笔记生成接收转写/事实与关键帧，开启思考模式（`enable_thinking=True`）使用 Chat Completions SSE 流式直接输出所选单语 Markdown（不再强制 `json_object`）。其中 `qwen3.8-omni-flash` 固定附带 `modalities=['text']`、`enable_search=False`，存在图像输入时附带 `vl_high_resolution_images=True`。Worker 丢弃 `reasoning_content` 思考片段，仅拼接 `content` 正文，并在收到结束标记后净化校验发布。纯画面无语音时在笔记末尾附加对应语言的无可用语音说明。
+4. **预算与发布。** 思考和最终回答共享 `max_tokens`。不足 15 分钟为 32,768，15 至不足 60 分钟为 49,152，60–120 分钟为 65,536（分批视觉事实单批上限为 4,096）。转写 512 KiB、摘要请求和流式正文各 4 MiB、SSE 总数据 32 MiB，以及 ASR 的 600 秒和摘要的 `DEEPSEEK_SUMMARY_TIMEOUT_SECONDS`（默认及上限 3600 秒）为独立应用预算。连接和 TLS 保持 8 秒超时，发送大摘要请求体时按请求大小与剩余截止时间动态放宽写入超时（`max(8, 5 + bytes/64 KiB)`），Worker 与 HTTP 读取共用摘要截止时间，每秒核对取消、门禁和租约。调用结果未知时禁止自动重发。只有供应商明确返回 `finish_reason=length` 才识别为 `MODEL_OUTPUT_TRUNCATED`，保留合法用量及请求 ID。其他无效结果按脱敏结构诊断并拒绝发布。思考正文不存储。发布复核租约和 `2.0` 契约，前端纯阅读视图仅展示 Markdown 笔记与可折叠字幕（历史 `1.0` 任务作只读纯文本降级展示）。
 
 应用工作区与派生文件按删除规则清理；平台临时音轨按千问声明 48 小时自然到期，应用不登记为已确认远端物理删除，供应商处理副本的保留独立于链接有效期。正式运维与兼容回退见[部署指南](../deploy/README.md#stage-c-014-正式运维)，实测样本与边界见[实测验证记录](E2E_TEST_PLAN.md#实测验证记录)。
 

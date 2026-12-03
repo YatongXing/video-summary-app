@@ -25,10 +25,7 @@ import time
 from unittest.mock import patch
 
 from app.worker import main
-from test_qwen_adapter import (
-    HOST as QWEN_HOST, KEY as QWEN_KEY, MODEL as QWEN_MODEL, PATH as QWEN_PATH,
-    JsonResponse, Response, UPLOAD_DIR, UPLOAD_HOST, stream_fixture, upload_policy,
-)
+from test_qwen_adapter import MODEL as QWEN_MODEL, MockQwenTransport
 from test_deepseek_adapter import MockDeepSeekTransport
 
 
@@ -38,56 +35,12 @@ if os.getenv('DEEPSEEK_ENABLED') == 'true':
         raise SystemExit(main())
 
 
-class SyntheticTransport:
-    calls = 0
-    uploaded = None
-
-    def __init__(self, host, timeout):
-        assert host in (QWEN_HOST, UPLOAD_HOST) and timeout > 0
-        self.host = host
-        self.reply = None
-        self.number = 0
-
-    def request(self, method, path, body=None, headers=None):
-        headers = headers or {}
-        if self.host == UPLOAD_HOST:
-            assert method == 'POST' and path == '/' and set(headers) == {'Content-Type', 'Content-Length'}
-            contents = b''.join(body)
-            assert int(headers['Content-Length']) == len(contents)
-            message = BytesParser(policy=policy.default).parsebytes(
-                ('Content-Type: ' + headers['Content-Type'] + '\\r\\n\\r\\n').encode() + contents)
-            parts = list(message.iter_parts())
-            fields = {part.get_param('name', header='Content-Disposition'): part.get_payload(decode=True).decode()
-                      for part in parts[:-1]}
-            payload = parts[-1].get_payload(decode=True)
-            assert hashlib.sha256(payload).hexdigest() == os.environ['S3_11_FIXTURE_SHA256']
-            type(self).uploaded = 'oss://' + fields['key']
-            self.reply = Response(b'')
-            return
-        assert self.host == QWEN_HOST and headers['Authorization'] == 'Bearer ' + QWEN_KEY
-        if method == 'GET' and path.startswith('/api/v1/uploads?'):
-            assert path == f'/api/v1/uploads?action=getPolicy&model={QWEN_MODEL}'
-            self.reply = JsonResponse(upload_policy())
-            return
-        assert method == 'POST' and path == QWEN_PATH
-        assert headers.get('X-DashScope-OssResourceResolve') == 'enable'
-        data = json.loads(body)
-        assert data['messages'][0]['content'][0]['video_url']['url'] == type(self).uploaded
-        SyntheticTransport.calls += 1
-        self.number = SyntheticTransport.calls
-        print(f'S312_MOCK_VALIDATED {self.number}', flush=True)
-        self.reply = Response(stream_fixture())
-
-    def getresponse(self):
-        if self.number == 2:
-            time.sleep(10)
-        return self.reply
-
-    def close(self):
-        pass
+class SyntheticTransport(MockQwenTransport):
+    integration = True
+    expected_model = QWEN_MODEL
 
 
-with patch('http.client.HTTPSConnection', SyntheticTransport):
+with patch('app.deepseek_adapter.http.client.HTTPSConnection', SyntheticTransport):
     raise SystemExit(main())
 """
 
