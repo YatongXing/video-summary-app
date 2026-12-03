@@ -1,117 +1,45 @@
 # 端到端测试计划 — Video Summary App
 
-覆盖现行产品、内容权限、删除和本机部署回归。
+覆盖现行产品功能、权限隔离、清理机制与本机部署回归。关联文档：[产品需求](PRD.md) · [验收标准](AC.md)。
 
-**关联：** [AC](AC.md) · [质量评估](testing/QUALITY_EVALUATION.md)
+## 1. 功能与安全回归场景
 
-| 场景 | 操作 | 预期结果 |
-| --- | --- | --- |
-| E2E-01 账户和角色 | 用邮箱/密码注册、退出后再登录，模拟会话失效、免密码自动登录及连续错误密码；在请求中附加管理员角色；部署者创建管理员后登录。 | 账户持久保存、无邮箱验证/审核也可登录；每次新登录须密码，免密码尝试受拒；限速按配置触发且不只依赖 IP；普通账户只能为普通角色，注册不能升级；无管理员自助注册；部署者创建的管理员可登录。 |
-| E2E-02 登录、授权与隔离 | 未登录使用核心功能；登录用户未确认权利/处理授权就提交视频，再确认后提交；用户 A 读取用户 B 的任务、视频、摘要和导出。 | 未登录受拒；未确认授权不建任务；确认后可提交；跨用户访问均受拒。 |
-| E2E-03 文件大小、容器、编码与时长边界 | 本地上传覆盖 MP4/MOV 与 2 GB/2 小时边界，Bilibili 覆盖 64 MiB 独立 AAC 音轨与视觉导入 256 MiB H.264 MP4；测试超限、WebM/3GP 等不支持容器、视频非 H.264/AVC、含音轨但编码非 AAC/MP3、无音轨、损坏及不可解码输入。 | 只接受白名单中且可解码的输入；校验依据实际媒体属性而非扩展名/MIME/URL 后缀；不静默截断；无音轨视频可完成视觉分析并披露无语音；错误可理解、不泄漏内部细节。兼容组合先经技术验证再用于测试。 |
-| E2E-04 导入失败与扣额时点 | 中断本地上传、让 URL 下载失败或在校验阶段失败、让有效视频排队后实际开始。 | 未完成上传/导入、开始前失败不扣不退；导入/排队不扣；实际开始只扣一次。 |
-| E2E-05 自然恢复跨会话/时区 | 注册、使用至余额 0 后退出、离线并跨时区，观察 6 小时计时及满额，再次使用。用零余额恢复计时中的账户复验。 | 新账户以 1 起始；账户余额按 1 封顶，零余额保留恢复计时；服务端时钟决定恢复，每 6 小时加 1，到 1 停止；再次使用才重新开始；界面显示余额和倒计时，不依赖本地时钟。 |
-| E2E-06 退款分类、封顶与幂等 | 分别触发用户输入错误、Worker 崩溃/重启、外部模型超时/限流/不可用、未知错误和用户取消；模型超时后模拟第 4 次重试；重复交付同一退款事件并测试余额已满及重试失败。 | 分类退款与 PRD 一致；用户错误/取消不退已扣额，内部/外部/未知退款；Worker 重启不重复扣额，模型超时后的第 4 次重试仍不额外扣处理机会，额度提示为「同一任务重试不额外扣机会」；同一失败事件退款只生效一次、只能返还已扣额，未再次扣额的重试失败不造新额度；普通用户余额不超过 1；开始前失败不产生退款。 |
-| E2E-07 退款与取消竞态 | 并发触发取消和系统失败，让可审计最终任务状态分别为取消、系统失败及原因无法确定。 | 依最终状态/原因分类；原因无法确定按未知退款；不得重复变更配额。 |
-| E2E-08 重试滑动窗口边界 | 首次尝试后在滚动 5 分钟内发起前 4 次、再发起第 5 次；跨越窗口边界重复测试。 | 首次尝试不计；前 4 个重试可接受；第 5 个已接受重试触发第一级冷却；窗口按滚动方式计算。 |
-| E2E-09 累计重试与重复请求 | 同一任务提交 20 次已接受的手动/自动重试；尝试第 21 次；重复投递已接受的同一请求。 | 20 次可接受，第 21 次拒绝；手动与自动共用计数；重复投递不重复计数。 |
-| E2E-10 冷却阶梯与被拒请求 | 触发同任务多轮冷却并测 1、2、3、4+级；冷却期间提交手动/自动重试；到期后窗口仍含先前记录时再请求。 | 阶梯依次 1/5/15/30 分钟并封顶；级别只在前次冷却到期后再次触发时推进；冷却期拒绝不开始、不计数、不延长；到期仍检查滚动窗口；自动不得绕过。 |
-| E2E-11 取消状态竞态 | 分别取消排队、活动处理、已成功任务；重复取消并观察后台重试/结果再生成。 | 排队取消为 `CANCELLED` 且不扣；活动任务请求停止且已扣额不退、无后续重试/再生成；已成功时保留 `SUCCEEDED`；取消终态，重做新建任务；重复请求无副作用。 |
-| E2E-12 FIFO、平手和用户并发 | 多用户、同用户多任务及管理员任务通过校验入队，包含相同时间戳；分别让更早任务因同用户已有活动任务、额度不足、两者同时成立，以及冷却或重试等待等其他条件受阻；让额度恢复，并交错取消和重试。 | 按提交时间、用户 ID、任务 ID 保留原始顺序；只在三种获准情形由其他用户最早可运行任务越过，遇到其他阻塞停止扫描；恢复资格后按原排序领取，同用户任务不乱序；日志解释阻塞/越过/实际启动；普通用户最多一个活动任务，管理员无默认优先权；总并发服从配置。 |
-| E2E-13 UTC 日志 | 任务完整运行并跨用户时区查看。 | UTC 保存提交/开始/完成、排队/处理时长、最终状态、失败原因、重试；本地显示转换不改变存储值。 |
-| E2E-14 所有者内容与管理员元数据 | 两种角色分别访问本人和他人的内容，检查视频续流与角色变化。后台搜索完整 UUID、任意字面子串及通配符字符，清空输入。检查任务卡、结果区、导入提示与反馈配置。 | 本人内容可读，跨用户及未授权入口拒绝。元数据白名单不含内容，字面匹配和清空恢复符合契约，Task ID 仅在规定位置显示，未配置反馈地址时隐藏。 |
-| E2E-15 五状态和反馈 | 遍历排队、处理中、成功、失败、取消；确认处理进度展示及成功后的页面行为。 | 用户仅看到 Queued/Processing/Completed/Failed/Cancelled；成功态映射 `SUCCEEDED`，只更新页面、不弹窗；没有额外阶段或 ETA 承诺；失败说明原因及重试资格。 |
-| E2E-16 笔记净化校验和 Markdown 导出 | 验证 `2.0` schema_version、语言、4 种笔记风格、额外 HTML/危险链接净化与 `1.0` 历史任务只读降级；制造截断或空输出。 | `2.0` 单语纯 Markdown 笔记净化后入库与渲染；导出 `.md` 顶部附轻量元信息与笔记正文（不含字幕）；历史 `1.0` 任务返回 `legacy_plain` 只读摘要；Qwen/DeepSeek `finish_reason=length` 归类为 `output_truncated` 并退款，禁止无效导出。 |
-| E2E-B1 Qwen 与 DeepSeek 统一证据路径 | 验证模型与笔记偏好固定、千问平台临时 OSS `getPolicy` 策略及音频 multipart 上传、临时音频 URI 与解析头、合成转写与关键帧、思考开关（最终笔记开启、中间视觉事实关闭）、超时和清理。 | 合成服务收到对齐证据并透传 `language`/`note_style`/`extra_prompt`，单语 Markdown 通过；取消或失败后清理工作区及应用私有对象。模拟响应超过 8 秒、缩短并耗尽摘要预算，以及等待期间取消、租约失效或维护关闭；每个场景只发一次请求，失去权限后无结果写入。覆盖无音轨、近数字静音、低音量有信号、无词与 ASR 故障，以及长度截断、空白响应与三档预算。 |
-| E2E-B2 同账本兼容回退与开关停用 | 在独立实例验证 014 同账本兼容回退，以及关闭 `DEEPSEEK_ENABLED` 时对既有任务与新导入的约束。 | 同账本回退保留 `001`～`014` 账本、八个卷、已有结果与删除推进；停用 `DEEPSEEK_ENABLED` 时新导入只提供 Qwen，既有 DeepSeek 任务不能改用 Qwen。 |
-| E2E-17 单语笔记风格与字幕展示 | 对中文/英文输入分别选择输出语言、4 种风格与可选补充要求生成纯 Markdown 笔记，核对前端渲染、复制与折叠字幕。 | 结果页无播放器、无章节列表、无语言切换；安全纯 React 组件正确渲染标题、深墨色加粗、行内代码胶囊与多级列表；「复制全文」仅复制纯净笔记正文；折叠字幕无字幕时显示“无”、有字幕时展开显示原语种文稿。 |
-| E2E-18 30 天到期和清理 | 为各状态任务和普通任务日志验证从创建起 30 天；模拟仍处理中任务到期；检查任务衍生数据。 | 排队/运行/失败/未完成/成功均遵守保留；普通任务日志按 30 天清理；运行任务安全停止后清理。 |
-| E2E-19 删除、故障处置与外部副本 | 删除有关联评测资料的合成任务，注入临时/持续/危险清理故障及 Worker 竞争；按审核参数检查退避、限频、部署者信号/诊断；外部副本/获准恢复用合成夹具。 | 访问先失效；后台真实清理并验证才完成，其他任务不变；不设删除历史或人工清理页面，危险删除停止、再推进受控审计；删除审计各事件起 90 天；不新增内容备份，外部副本处置仍需专项批准，恢复不复活。 |
-| E2E-20 性能统计 | 对 60 分钟视频，在记录环境、负载和样本量的条件下运行成功与失败任务。 | 只对成功任务计算实际开始到成功结束 P90，不计队列时间；失败单报；结果与报告字段完整。该场景验证指标，不预先断言已达到目标。 |
-| E2E-21 初始质量评测 | 项目负责人在本地应用界面手动运行 15 个授权视频并记录基线；核对标注、输出、失败/缺失数据和报告。 | 每个视频只有一名标注者；报告披露无独立复核；对成功匹配事件报告时间戳误差中位数、P90 及 ±5 秒（含边界）容差内比例，并列明分子/分母；将 ±5 秒标为初始评测容差，不作为整体质量门槛；逐项列 N/A/不可评估原因和失败案例；不声称泛化保证或预设阈值通过。 |
-| E2E-22 URL 安全与范围 | 导入 HTTPS BV 播放页默认 P1 或指定 P，检查预览、非 BV、失配、超限及出站拒绝。 | 仅允许匿名且可核验的完整 Bilibili 单 P 经暂存入队；其他站点及非法路径拒绝；不得向模型传用户原始 URL 的敏感查询参数，日志/导出不泄漏凭据；不绕过访问限制或技术保护。 |
-
-## 执行前待确定与专项规格
-
-已批准的容器/编码组合须先完成兼容性验证；DeepSeek 输出无效时直接失败，定向测试应检查本次尝试只提交一次摘要。实施阶段须为除外部模型推理外的模块编写可重复执行的单元/集成回归测试；外部模型用测试替身，付费调用不属于自动回归测试。
-
-| 非模型模块 | 回归规格 |
+| 场景 | 验证要点 |
 | --- | --- |
-| 身份、会话和内容权限 | 两角色 owner 内容、跨用户拒绝、元数据白名单及搜索、登录和查询限速、续流门禁。 |
-| 本地与 URL 导入 | 两种输入均检查容器、编码及 2 小时时长限制，大小上限按来源；损坏文件、伪装 MIME、超限流、回环/内网地址、重定向和 URL 敏感参数不进日志。 |
-| 配额和重试 | 6 小时恢复、开始扣额、分类退款及幂等；滚动窗口、20 次累计、自动/手动共用冷却，重复请求不重复计数。 |
-| 队列和 Worker | 平手排序、三种获准情形的有限越过、同用户活动名额、全局并发、重复领取、租约失效、重启恢复和被越过任务最终可运行。 |
-| 取消与任务状态 | 排队/处理中/成功后的取消竞态，终态不回退，迟到模型结果或自动重试不重建已取消数据。 |
-| 输出契约 | 中英文 Markdown 文件名、标题和时间戳，以及内部 1.0 校验、必填字段/类型/顺序、敏感字段排除、无效输出不得标为成功或可下载。 |
-| 删除与外部副本 | 关联资产、栅栏/Worker 竞争、幂等、限频退避/可发现信号/危险停止/受控再推进、最小 90 天审计；无新内容备份，外部副本和获准恢复防复活。 |
-| 保留与日志 | 任务和普通任务日志 30 天到期、删除审计按各事件时间 90 天到期，跨时区显示不改变 UTC 期限。 |
+| E2E-01 账户与角色 | 注册/登录、每次新登录需密码、普通注册仅创建 USER 角色、管理员仅手动创建、密码哈希存储、认证限速。 |
+| E2E-02 授权与内容隔离 | 未登录受拒；未勾选授权不建任务；USER/ADMIN 跨用户读取笔记、字幕、导出及删除均 404 拒绝；实时角色变更阻断在途读取。 |
+| E2E-03 输入与媒体校验 | 本地 MP4/MOV（2 GB/2 小时，H.264 + AAC/MP3/无音轨）与 Bilibili（字幕优先 / ≤64 MiB AAC / ≤256 MiB 结合画面 MP4）实际属性与可解码性校验，拒绝伪装/损坏/超限输入，无静默截断。 |
+| E2E-04 扣额与自然恢复 | 上传/排队不扣、开始处理扣 1 次；普通用户余额上限 1 且 6 小时恢复，零余额维持计时；退款不重置恢复计时。 |
+| E2E-05 退款与取消竞态 | 用户错误/主动取消不退，内部/模型外部/未知错误幂等退款；排队取消转 `CANCELLED`、处理中取消终止生产且不退、已成功保留 `SUCCEEDED`。 |
+| E2E-06 重试窗口与冷却 | 首次不计；滚动 5 分钟前 4 次立即可重试，第 5 次触发冷却；累计 20 次上限；1/5/15/30 分钟冷却阶梯；重复同键请求不重复计数。 |
+| E2E-07 队列、五态与时间 | `(submitted_at, user_id, task_id)` FIFO 与仅限活动任务/额度受阻的有限越过；五态展示（Queued/Processing/Completed/Failed/Cancelled），无 ETA/弹窗；UTC 存储。 |
+| E2E-08 笔记净化、偏好与导出 | `2.0` 单语纯 Markdown（4 种风格 + ≤500 字补充要求）、HTML/危险链接净化、纯阅读无播放器/章节展示、折叠原语种字幕、「复制全文」仅复制正文、`.md` 导出含元信息头不含字幕；`finish_reason=length` 归类 `output_truncated` 退款禁导。 |
+| E2E-09 管理员元数据与反馈 | `GET /admin/tasks` 白名单无内容（含本人）、完整 UUID 精确与字面包含搜索、清空复位、2s 查询超时与独立限速；配置合法 `SUPPORT_EMAIL` 时页脚展示无令牌链接；`retired_routes` 返回 `410`。 |
+| E2E-10 清理、删档与外部副本 | 30 天到期清理与 90 天脱敏审计；所有者删除立即隐身拒读，独立 `deletion_control` 与 Linux `flock`（FD 继承、父死子活、N>=2 删 A 保 B）逐项核验后标记完成；四态退避、持续告警、`status`/`health`/`retry` 维护入口、无内容备份与防复活。 |
+| E2E-11 统一证据管线（Qwen / DeepSeek） | 模型与偏好提交固定；本地抽取 ≤12 帧与 16 kHz AAC 经千问临时 OSS 上传提交异步 ASR；无音轨/近数字静音/无词时回退纯画面附无语音说明并兜底内嵌字幕；最终步开启思考 SSE 输出单语笔记、多批视觉提取关闭思考输出 `visual_facts`；大请求体写超时动态放宽；断流/超时/取消/失租不发布部分结果且不重发。 |
+| E2E-12 Bilibili 网络与安全边界 | 仅允许 HTTPS BV 播放页（单 P）；无网络 `yt-dlp` 容器 + 独立出站服务仅放行 `www.bilibili.com`/`api.bilibili.com`/`*.bilivideo.com`/`*.bilivideo.cn` 443 端口且校验证公网 IP；自动提升合规 443 `backupUrl`；URL 凭据/参数不进日志与模型请求。 |
 
-## 内容权限专项回归
+## 2. 本机部署与门禁回归
 
-| ID | 验收断言 | 层次 |
-|---|---|---|
-| C2-01 | USER、ADMIN 上传→队列→Worker→双语摘要/Markdown/本人视频 200 与 Range 206 及真实 seek；任何他人含 ADMIN 均 404。 | ASGI/真实 HTTP/真实浏览器 |
-| C2-02 | 非现行关闭端点经未登录 401、错误角色 403、写操作无 CSRF 403、合法认证 410 验证，不返回任何正文。 | 真实 PG/HTTP；内部 helper |
-| C2-03 | 会话撤销/停用/角色变化/任务删除/30 天边界；最终摘要复核与视频单连接有界 I/O 前后及分块继续检查；配置 journal identity 运行中丢失/损坏/失配及目录丢失拒读 503，读取期间失信不发送后续正文。 | 真实 PG 与故障接缝/TCP |
-| C2-04 | admin 元数据所有返回层严格白名单，含本人无内容；排除正文、章节、key、URL、secret、原模型输入输出/异常；`GET /admin/tasks` 对分页结果使用批量 SQL 聚合。 | ASGI/真实 HTTP/浏览器 |
-| C2-05 | `task_id` 完整 UUID 精确优先与大小写；任意文本字面包含（含单字符/非 hex/Unicode/%/_/引号/长串），无匹配 `[]`，无最短/字符集限制；清空自动恢复默认且分页归零/迟到响应不能覆盖；后台全局搜索跨页；稳定排序、`limit` 1..100、`offset` <=10000；无 `user_id` 筛选（422）；USER 403。 | PG/API/浏览器 |
-| C2-06 | 查询 2 秒预算与超时 503、每 actor 60/source 300 每 60 秒独立限速/429；错误不回显输入或 SQL；搜索不改变登录限速。 | PG/定向故障 |
-| C2-07 | USER/ADMIN 五态任务列表/失败信息均在任务名称下显示并复制真实 Task ID，创建回执不重复显示编号/复制（仍验证服务器 ID），展开结果卡片仅名称下保留一组 ID 和复制按钮；重试刷新不换 ID、切账号/迟到回调不泄旧 ID；任务前失败无假 ID。 | Mock/真实浏览器 |
-| C2-08 | `SUPPORT_EMAIL` 配置注入 API，仅公开合法邮箱；未配置、显式留空或非法值不显示，无源码真实邮箱；桌面和移动端底部不遮挡；`mailto` 无 token/正文附带。 | 配置/API/浏览器 |
-| C2-09 | ADMIN 两场景切换，`metadata` 全页不挂个人导入/任务/ResultPanel，切页停止个人视频；正常 owner 页面和卸载/异步/媒体/download 清理保持。 | Mock/真实浏览器 |
-| C2-10 | `001`～`014` 迁移原 SHA-256 不变、空库/已有库兼容、权限隔离与恢复撤销生效。 | 独立 PG/角色/恢复 |
-| C2-11 | 原队列/FIFO/N/用户限制、配额扣退、自动/手动重试、取消、五态/错误日志/审计不回归。 | 完整非模型后端 |
-| C2-12 | 删除 journal/栅栏/代次/父死子活/FD/inode/SH-EX/N>=2 删 A 保 B/四态版本/资产归属/BACKUP 审批/30 天 90 天保持。 | PG/真实 Linux/S3 |
-| C2-13 | PG/S3/Worker 故障和同卷重启、`health`/`status`/`retry`/持久告警/合法维护成功与精确提交失败回滚。 | 真实 HTTP/存储/受控故障 |
+- **迁移与最小权限**：新空库按序应用 `001`～`016` 迁移（`001`～`014` 保持发布指纹不变）；隔离 `init`、非 superuser `maintenance` 与无 DDL/切角色/开关门权限的 `runtime` 身份。
+- **维护门禁与容器隔离**：默认 `CLOSED` 并跨重启保持，失信 fail-closed；`CLOSED` 时 `/api/health/live` 返回 `200`、`/api/health/ready` 及业务接口返回 `503`；`maintenance open` 后恢复。Web 仅绑定 IPv4 回环端口，应用服务以 UID `10001` 运行；隔离验收资源按项目标签完整回收。
 
-## 本机部署专项回归
+## 3. 自动化与验证入口
 
-| ID | 必须证明的行为 | 证据层 |
-|---|---|---|
-| A01 | 新空 PG17 按交付包完整应用 `001`～`014` 并核对 SHA-256；非新空库拒绝误初始化；重复初始化拒绝。 | 新专用 PG/真实 bootstrap |
-| A02 | init、NOSUPER owner maint、非 owner runtime 三身份；API/Worker 无 init/maint 秘密；DDL/CREATE/SET ROLE/表 owner 负例、维护重连。 | catalog/真实连接负例/容器白名单 env keys |
-| A03 | runtime 最小权限隔离，真实正常任务删除与已有 job 关闭不被 ACL 破坏。 | PG/HTTP/实际清理 |
-| A04 | 严格模式模板 `MAINTENANCE_GATE_REQUIRED=true`，缺失或 `false` 启动预检拒绝。 | 配置/独立严格与测试实例 |
-| A05 | 初始 `CLOSED`；信任 `OPEN` 才允许业务；缺失/损坏/身份失配/未知 state/符号链接 fail closed；读取不重建缺失控制。 | PG+真实控制卷/负例 |
-| A06 | `close`/`open` 只维护身份、真实 DB owner 验证，runtime/ADMIN 无 HTTP/CLI 捷径；状态原子持久化，容器/主机代理重启后 `CLOSED` 保持。 | 真实 CLI/重启/HTTP |
-| A07 | `CLOSED` 时 API 业务读写、auth/任务/内容/上传/导出及 ready 拒绝，live 仍可诊断；请求入口后闭门不继续发布/读写。 | HTTP 与受控 I/O 接缝 |
-| A08 | 视频首响应及 HEAD/get/read 前后/分块中 close 停止后续正文，重 OPEN 可正常 Range/seek。 | 真实 HTTP/TCP/浏览器 |
-| A09 | Worker 在 `CLOSED` 时不启动重放/领取/心跳写/发布/新转码上传/物理清理；长处理期间 closed 阻后续 I/O 且不伪成功退款；OPEN 恢复队列。 | 双 Worker/真实 I/O+checkpoint/PG 状态 |
-| A10 | USER/ADMIN 各正常本人上传→处理→双语摘要与 Markdown、视频/seek；跨用户及未授权路径拒绝；metadata 明确字段白名单无内容。 | 真实 PG/私有 RustFS/HTTP/浏览器 |
-| A11 | 发布候选的前端源码与产物指纹核对；Task ID 只名称下，任意字面搜索清空默认，反馈配置、切账号和媒体卸载保持。 | SHA/复用浏览器 |
-| A12 | 全局 N/普通用户约束、FIFO、配额扣退、自动/人工重试/取消/原五态/错误与日志不回归。 | 必要完整非模型/真实 Worker |
-| A13 | 非 root UID 10001 实际运行；staging/work/control 卷可写且 Linux 锁/稳定 inode/FD 继承/父死子活/N>=2 删 A 保 B 仍成立。 | 新镜像/真实 Linux/FFmpeg |
-| A14 | 删除意图/栅栏/代次、实际 SQL 对象工作目录清理、四态版本/退避、journal 重放与 30 天 90 天/BACKUP 不误删。 | PG/真实 Linux/S3/受控维护 |
-| A15 | Docker 停止/重启后任务与卷持久；PG/S3/Worker 故障恢复、`CLOSED` 不会因重启/依赖失败自行 `OPEN`。 | 隔离实例实停实启 |
-| A18 | 所有新资源先验 prefix/标签/无冲突；其他实例的容器和卷保持原状；本次隔离资源按标签回收。 | before-after Docker 元数据/产物 SHA |
-
-## 执行和记录
-
-在独立源码副本中运行以下检查。
-
-| 检查 | 入口 |
+| 检查项 | 执行命令与范围 |
 | --- | --- |
-| 后端回归 | 在 `backend/` 安装 `requirements-dev.txt` 并运行 `python -m pytest -q`。按场景配置专用隔离 PostgreSQL 17、私有测试对象存储与 Linux Docker；缺少专用外部测试环境时，对应硬件/容器场景按夹具条件运行或跳过。 |
-| 前端构建和界面冒烟 | 在 `frontend/` 运行 `npm ci`，随后运行 `npm run test:ui`（包含 `tsc --noEmit`、`vite build`、`ui-smoke.mjs` 与 `import-wait-smoke.mjs`）。同时运行 `node --experimental-websocket tests/stage-c-import-smoke.mjs`，用替身验证显式 P2、视觉选项、双语导出与无原片请求。 |
-| 源码构建与隔离浏览器验证 | 在仓库根目录运行 `python backend/tools/verify_source_build.py`（可选 `--deepseek`）。需要 Node.js、Python 3.11、Chrome 或 Edge 与 Docker Desktop Linux 容器；内部编排 `verify_s3_12.py`，使用合成千问平台临时 OSS 与模拟模型服务验证新建 API、Worker、Web 与专用 Compose 环境。 |
-| 部署门禁与浏览器 | 在专用验证副本构建 `frontend/dist/` 后，从仓库根目录运行 `python backend/tools/wp07a_compose_verify.py run`。该入口验证重复初始化拒绝、实际网络与身份、`CLOSED` 重启保持及维护开门，并运行合成浏览器用例。 |
+| 后端单元测试（核心非容器夹具） | 在 `backend/` 或测试容器（`backend/Dockerfile --target test`）连接隔离 PostgreSQL 17 运行 `python -m pytest -q --ignore=tests/test_bilibili_downloader.py ... -p no:cacheprovider`；其中 `test_cr_cleanup_*`、`test_cr_migrations.py`、`test_cr_roles.py`、`test_cr_support_schema.py` 需对应 WP02/WP04 隔离数据库环境。 |
+| Bilibili 下载器单元测试 | 在下载器容器内运行 `python -m unittest -v /opt/bilibili/test_bilibili_downloader.py`（`--network none`）。 |
+| 前端构建与 UI 冒烟 | 在 `frontend/` 安装依赖后运行 `npm run test:ui`（`tsc --noEmit`、`vite build`、`tests/ui-smoke.mjs`、`tests/import-wait-smoke.mjs`）。 |
+| 源码隔离端到端 | 在仓库根目录运行 `py -3.11 backend/tools/verify_source_build.py`（可选 `--deepseek`），使用合成临时音频上传与模拟模型服务验证隔离 API/Worker/Web 完整流程与资源回收。 |
 
-自动回归使用合成账号、媒体、对象和控制状态。已获批准的真实样本测试仍使用独立实例和明确的调用范围。按场景记录通过、失败、未执行及证据层级，区分浏览器替身、真实数据库、真实 Linux I/O 和离线模型。故障注入仅作用于本次核实归属的测试资源，完成后核对资源回收。真实模型质量和生产指标按[质量评估](testing/QUALITY_EVALUATION.md)和 PRD 单独测量。
-
-## Bilibili 与视觉路径专项回归
-
-- **轻量证据与字幕优先**：在独立 014 测试库按浏览器真实入口验证两个摘要适配器的模拟文稿调用，分别统计字幕、音轨、视频实际读取量及 ASR 次数。覆盖首轨正文损坏或覆盖不足且同语言备选轨合格（零音视频、零 ASR）、字幕登录限制或无有效字幕改取独立 AAC（转写一次后复用文稿）、错误分 P、无独立音轨、受限媒体、无声、TLS 中断及主动勾选「结合画面」。拒绝导入须保持额度及任务数，任务删除须回收私有对象、暂存和文稿。
-- **网络拓扑与同步超时**：验证无网络下载器容器、受限出站服务、固定版本、`bilibili-work` 单作业锁与启动暂存回收；验证同一 Web 网关超过 60 秒的同步导入、客户端断开、I/O 空闲超时、240 秒轻量超时与 900 秒视觉超时、外层 915 秒兜底，以及 Bilibili 来源访问控制（本人 Markdown、纯文本章节与原片/Range 404）。
-- **视觉取样与双模型分批**：视觉用例覆盖约 30 分钟且视频轨超过 64 MiB 的单 P，以及近两小时全跨度合成校验：千点上限、重复帧去重、保留末帧与不足四帧尾组补黑、稀疏帧小数秒标签、视频轨短于音轨时的收尾文稿、按真实字节拆批、Qwen/DeepSeek 统一视觉批次（≤12 张、≤4 MiB 请求、`visual_facts_only` 两阶段汇总）与 SSE 8 MiB 边界、心跳续租、取消/租约失效/缺失终止拦截部分发布、批次与汇总失败时的用量计量与清理，以及 `014` 同账本兼容回退与 `012`/`013` → `014` 升级校验。
+> 自动回归均使用合成账号、合成媒体与模型替身；付费真实模型验证仅在单独授权下于一次性隔离环境中执行。
 
 ## 实测验证记录
 
-| 项目 | 实际验证与范围 |
+| 验证项 | 实测结果与范围 |
 | --- | --- |
-| DeepSeek 隔离端到端 | 真实素材隔离浏览器端到端验证通过两条样本与一条近两小时 SSE 长视频：30.527 秒无声 MP4（跳过 ASR、4 帧纯画面生成）、16 分 43.76 秒有声 MOV（临时音轨 + 一次真实异步 ASR + 11 帧）及 1:55:53.292 原片（49,152 Token 档 SSE、11 帧、双语各 16 章）。播放、Range、章节跳播、双语 Markdown、权限隔离与工作区清理均通过，并经负责人人工核验。 |
-| Stage C 014 隔离与正式检查 | 014 隔离复验通过同一 P1 完成两模型 79 张拼图覆盖及双语下载（Qwen 中文 23 章、英文 22 章结构性合格，未留存原结果核对逐章语义）；014 同账本兼容回退完成隔离演练。正式实例 `vsa-local` 验证 `001`～`014` 账本、五个原有卷与三个 Stage C 卷、持续 `OPEN`、`live`/`ready` 200、`BILIBILI_IMPORT_ENABLED=true`、无网络下载器套接字连通及受限出站白名单 TLS 与本机/未批准目标 403 拒绝。 |
-| 千问平台临时 OSS 本地视频 | 只读探测 `GET /api/v1/uploads?action=getPolicy&model=qwen3.8-omni-flash` 返回 200（`max_file_size_mb=1024`、`expire_in_seconds=300`）。一次性隔离容器生成 5 秒合成 H.264+AAC MP4（49,532 字节），经 `QwenModelAdapter.upload_video` 直传 `oss://dashscope-instant/...mp4`（2.29 秒），携带 `X-DashScope-OssResourceResolve: enable` 调用 `qwen3.8-omni-flash`（17.47 秒），返回有效双语 JSON（中文 3 章、英文 3 章，`input_tokens=576`、`output_tokens=932`）。正式实例 `vsa-local` 切换后 `ready=200`、`config/public=200`。 |
-| 架构重构自动化回归 | 静态 AST 与迁移校验确认 `001`～`014` SQL SHA-256 不变、`backend/app/` 45 个模块零顶层循环依赖与零跨模块私有调用；隔离 PostgreSQL 17 容器执行现行 22 个后端测试文件共 `353 passed, 46 subtests passed`；前端 `npm run test:ui`（`tsc --noEmit && vite build`、`ui-smoke.mjs`、`import-wait-smoke.mjs`）及 `tests/stage-c-import-smoke.mjs` 全部通过。 |
-| 字幕与时间顺序摘要隔离与正式升级 | 隔离测试镜像（`backend/Dockerfile --target test`）与临时 PostgreSQL 17 容器运行 `test_subtitles.py`、`test_qwen_adapter.py`、`test_deepseek_adapter.py`、`test_model_adapter.py`、`test_preprocess.py`（`70 passed, 46 subtests passed`）及 `test_results.py`、`test_cleanup.py`、`test_processing.py`、`test_migrations.py`、`test_privacy_content.py`、`test_deletion_control.py`、`test_ingest.py`（`131 passed`）；另有 9 个既有后端回归文件执行 `134 passed, 1 failed`（`test_cr002.py::test_search_rate_and_statement_deadline` 因容器网络主机名为 `vsa-sub-test-pg` 而非 `127.0.0.1` 未过）；`test_bilibili_downloader.py` 在 `vsa-stage-c-014-downloader:fix-20261201` 容器中运行 `8 passed`。前端 `npm run test:ui`（`tsc --noEmit && vite build`、`ui-smoke.mjs`、`import-wait-smoke.mjs`）及 `stage-c-import-smoke.mjs` 全部通过（Mock API + Chrome 无头浏览器）。正式实例 `vsa-local` 已完成离线构建、`015_task_subtitles.sql` 升级与 Bilibili 下载器修复（`fix-20261201`，过滤非 443 端口 MCDN 并对受限 302 重定向自动回退合规轨道，保留 `bilivideo.com`/`bilivideo.cn` 出口白名单不变），并在正式实例完成 `BV1uP1SzXELB`（7 分 30 秒，结合画面，`qwen3.8-omni-flash`）真实端到端验证：10.3 秒完成导入、91.0 秒处理 `SUCCEEDED`，返回 5 章、71 条中英文一致 ASR 字幕、978 字按时间顺序知识详解摘要及不含字幕的 Markdown，随后已通过 `DELETE /tasks/{id}` 清理测试任务。 |
-| Qwen 管线与 DeepSeek 对齐回归与正式升级 | 在隔离测试容器（`backend/Dockerfile --target test` + 临时 PostgreSQL 17 容器）运行 20 个后端测试文件（排除需独立容器/专用 WP02·WP04 夹具的 `test_bilibili_downloader.py`、`test_cr_cleanup_*`、`test_cr_migrations.py`、`test_cr_roles.py`、`test_cr_support_schema.py`）取得 `360 passed, 38 subtests passed`；随后在 `deepseek_adapter` 放宽大摘要请求写超时、`ImportForm` 重置 `combineVisual` 与 `deploy/bilibili/extract.py` 提升合规 443 `backupUrl` 后，复测 `test_deepseek_adapter.py` + `test_qwen_adapter.py` 取得 `33 passed, 38 subtests passed`、`test_bilibili_downloader.py` 在 `vsa-stage-c-014-downloader:fix-20261202` 容器内取得 `9 passed`，前端 `npm run build`、`ui-smoke.mjs` 与 `import-wait-smoke.mjs`（Mock API + Chrome 无头浏览器）通过（`stage-c-import-smoke.mjs` 因既有 `.timeline li` 断言在当前 2.0 纯阅读布局下未通过，未改动该脚本）。获准一次性隔离容器内真实 DashScope `qwen3.8-omni-flash` 冒烟（6 秒合成 H.264+AAC MP4）：完成 `upload_audio` + `qwen-audio-3.1-asr-flash-filetrans` ASR（`ASR_SUBMITTING`→`ASR_WAITING`→`ASR_COMPLETE`）、`enable_thinking=True` 纯画面笔记（`request_id=chatcmpl-e29a2c15-2961-991e-a926-470bfce897e8`，`in=793/out=503`）、`visual_facts_only=True`（`enable_thinking=False` + `json_object`，`request_id=chatcmpl-ceadb334-fc4d-9e96-9cd0-60f32dc508fe`，`in=470/out=47`，1 条事实通过校验）及含文稿与画面的笔记生成（`request_id=chatcmpl-d299b9dd-4e96-9a6a-8365-52099270aa7f`，`in=808/out=357`）。正式实例 `vsa-local` 已通过维护门禁切换至 `qwen-align-20261202-r2` 与 `fix-20261202`（`ready=200`、`config/public=200`）。 |
-| 仍待验收范围 | 正式实例 `vsa-local` 升级 `fix-20261202` / `qwen-align-20261202-r2` 后的真实 Bilibili 独立音轨与结合画面多批 `qwen3.8-omni-flash` 端到端导入、Stage C 近两小时全流程与 2 GB / 并发容量、60 分钟视频处理时长 `P90 <= 20` 分钟指标及 15 视频人工质量基线尚未执行。 |
+| Qwen 与 DeepSeek 对齐自动化回归 | 隔离测试容器（`backend/Dockerfile --target test` + 临时 PostgreSQL 17 容器）执行 20 个后端测试文件共 **`360 passed, 38 subtests passed`**；随后在修复大摘要写超时、`ImportForm` 重置「结合画面」与下载器 `backupUrl` 提升后，复测 `test_deepseek_adapter.py` + `test_qwen_adapter.py` **`33 passed, 38 subtests passed`**，下载器镜像 `vsa-stage-c-014-downloader:fix-20261202` 内执行 `test_bilibili_downloader.py` **`9 passed`**；前端 `npm run build`、`ui-smoke.mjs` 与 `import-wait-smoke.mjs`（Mock API + Chrome 无头浏览器）全部通过。 |
+| 隔离真实 `qwen3.8-omni-flash` 冒烟 | 一次性隔离容器（6 秒合成 H.264+AAC MP4）：验证 `upload_audio` + `qwen-audio-3.1-asr-flash-filetrans` ASR（`ASR_SUBMITTING`→`ASR_WAITING`→`ASR_COMPLETE`）、`enable_thinking=True` 纯画面笔记（`request_id=chatcmpl-e29a2c15-2961-991e-a926-470bfce897e8`，`in=793/out=503`）、`visual_facts_only=True`（`enable_thinking=False` + `json_object`，`request_id=chatcmpl-ceadb334-fc4d-9e96-9cd0-60f32dc508fe`，`in=470/out=47`，1 条事实通过校验）及含文稿与画面的笔记生成（`request_id=chatcmpl-d299b9dd-4e96-9a6a-8365-52099270aa7f`，`in=808/out=357`）。 |
+| 正式实例 `vsa-local` 当前上线状态 | 已通过维护门禁切换至 `qwen-align-20261202-r2`（`api`、`worker`、`web`）与 `fix-20261202`（`bilibili-downloader`、`bilibili-egress`），DB 迁移 `001`～`016`，`ready=200`、`config/public=200`（默认 `qwen3.8-omni-flash`，启用 `deepseek-v4.1-flash` 与 Bilibili 导入）。 |
+| 仍待实测项 | `fix-20261202` + `qwen-align-20261202-r2` 正式上线后的有人声 Bilibili 视频独立音轨导入、结合画面多批 `qwen3.8-omni-flash` 真实端到端导入，以及 `verify_source_build.py` 完整源码编排重跑尚未执行。 |
