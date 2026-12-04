@@ -222,17 +222,25 @@ def get_task(task_id, user_id):
         return _metadata(c, t, u, utcnow())
 
 
-def list_tasks(user_id, limit=50, offset=0):
+def list_tasks(user_id, limit=50, offset=0, filename=""):
     maintenance.ensure_open()
-    if not 1 <= limit <= 100 or offset < 0:
+    if not 1 <= limit <= 100 or not 0 <= offset <= 10000:
         raise HTTPException(422, "分页参数无效。")
+    needle = (filename or "").strip().lower()
     with connect() as c:
+        c.execute("SET LOCAL statement_timeout='2000ms'")
         u = lock_user(c, user_id)
         now = utcnow()
-        rows = c.execute(
-            "SELECT * FROM tasks WHERE user_id=%s AND deletion_requested_at IS NULL AND deleted_at IS NULL ORDER BY created_at DESC,id DESC LIMIT %s OFFSET %s",
-            (user_id, limit, offset),
-        ).fetchall()
+        if needle:
+            rows = c.execute(
+                "SELECT * FROM tasks WHERE user_id=%s AND deletion_requested_at IS NULL AND deleted_at IS NULL AND strpos(lower(COALESCE(display_filename,'')),%s)>0 ORDER BY created_at DESC,id DESC LIMIT %s OFFSET %s",
+                (user_id, needle, limit, offset),
+            ).fetchall()
+        else:
+            rows = c.execute(
+                "SELECT * FROM tasks WHERE user_id=%s AND deletion_requested_at IS NULL AND deleted_at IS NULL ORDER BY created_at DESC,id DESC LIMIT %s OFFSET %s",
+                (user_id, limit, offset),
+            ).fetchall()
         from app.deletion_control import blocked
 
         maintenance.ensure_open()

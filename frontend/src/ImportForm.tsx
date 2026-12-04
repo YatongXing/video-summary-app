@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
+import { ArrowRight, CheckCircle2, FileVideo, Link2, UploadCloud } from 'lucide-react'
 import { validTaskId } from './TaskIdentifier'
 import { apiFetch } from './api'
 import { DEEPSEEK_MODEL, NOTE_LANGUAGE_LABELS, NOTE_STYLE_LABELS, QWEN_MODEL } from './format'
@@ -72,8 +73,8 @@ function parseBody(text: string): unknown {
   try { return JSON.parse(text) as unknown } catch { return null }
 }
 
-export default function ImportForm({ csrfToken, deepseekAvailable, bilibiliAvailable, onExpired, onImported }: {
-  csrfToken: string; deepseekAvailable: boolean; bilibiliAvailable: boolean; onExpired: () => void; onImported?: () => void
+export default function ImportForm({ csrfToken, deepseekAvailable, bilibiliAvailable, onExpired, onImported, onViewTasks }: {
+  csrfToken: string; deepseekAvailable: boolean; bilibiliAvailable: boolean; onExpired: () => void; onImported?: () => void; onViewTasks?: () => void
 }) {
   const [source, setSource] = useState<Source>('local')
   const [model, setModel] = useState<Model>(QWEN_MODEL)
@@ -217,63 +218,120 @@ export default function ImportForm({ csrfToken, deepseekAvailable, bilibiliAvail
     }
   }
 
+  const modelLabel = (deepseekAvailable ? model : QWEN_MODEL) === DEEPSEEK_MODEL ? 'DeepSeek-V4.1-Flash' : 'Qwen3.8-Omni-Flash'
+
   return (
     <section className="import-section" aria-labelledby="import-title">
-      <div className="section-heading"><span className="eyebrow">导入视频</span><h2 id="import-title">从一个视频开始</h2></div>
-      <p className="import-description">文件不超过 2 GB、2 小时。实际容器、编码和完整性由服务器校验，导入与排队不扣处理机会。</p>
-      {error && <p className="message error" role="alert">{error}</p>}
-      {message && <p className="message notice" role="status">{message}</p>}
-      {result && <div className="import-success" role="status"><strong>导入成功</strong><p>{result.filename}</p><span>时长 {Math.ceil(result.duration_seconds)} 秒。视频已创建处理任务，请在“我的视频任务”中查看进度和结果。</span>{!result.has_audio && !result.has_subtitles && result.evidence !== 'PLATFORM_SUBTITLES' && <p>此视频没有音轨，后续将进行视觉理解；没有可用语音。</p>}</div>}
-      <div className="mode-switch" aria-label="视频来源">
-        <button type="button" aria-pressed={source === 'local'} onClick={() => switchSource('local')} disabled={busy}>本地文件</button>
-        {bilibiliAvailable && <button type="button" aria-pressed={source === 'bilibili'} onClick={() => switchSource('bilibili')} disabled={busy}>Bilibili 链接</button>}
+      <div className="page-header">
+        <div>
+          <h2 id="import-title">导入视频</h2>
+          <p className="import-description">支持本地文件或 Bilibili 链接，文件不超过 2 GB、2 小时。实际容器、编码和完整性由服务器校验，导入与排队不扣处理机会。</p>
+        </div>
       </div>
-      <form onSubmit={(event) => void submit(event)} aria-busy={busy}>
-        {deepseekAvailable && <div className="field">
-          <label htmlFor="processing-model">处理模型</label>
-          <select id="processing-model" value={model} disabled={busy} onChange={event => setModel(event.target.value === DEEPSEEK_MODEL ? DEEPSEEK_MODEL : QWEN_MODEL)}>
-            <option value={QWEN_MODEL}>Qwen3.8-Omni-Flash（默认）</option>
-            <option value={DEEPSEEK_MODEL}>DeepSeek-V4.1-Flash</option>
-          </select>
-          <span className="field-help">音轨用于语音转写，转写文字和关键画面用于生成摘要。</span>
-        </div>}
-        <div className="field-row">
-          <div className="field">
-            <label htmlFor="note-language">输出语言</label>
-            <select id="note-language" value={outputLanguage} disabled={busy} onChange={event => setOutputLanguage(event.target.value === 'en' ? 'en' : 'zh')}>
-              <option value="zh">{NOTE_LANGUAGE_LABELS.zh}（默认）</option>
-              <option value="en">{NOTE_LANGUAGE_LABELS.en}</option>
-            </select>
+      <form className="import-layout" onSubmit={(event) => void submit(event)} aria-busy={busy}>
+        <div className="import-main">
+          <div className="form-card">
+            <div className="card-step-header">
+              <span className="step-badge">第 1 步</span>
+              <h3>视频来源</h3>
+            </div>
+            <div className="mode-switch" aria-label="视频来源">
+              <button type="button" aria-pressed={source === 'local'} onClick={() => switchSource('local')} disabled={busy}><FileVideo size={15} aria-hidden="true" />本地文件</button>
+              {bilibiliAvailable && <button type="button" aria-pressed={source === 'bilibili'} onClick={() => switchSource('bilibili')} disabled={busy}><Link2 size={15} aria-hidden="true" />Bilibili 链接</button>}
+            </div>
+            {source === 'local' ? (
+              <div className="field">
+                <label htmlFor="video-file">选择视频</label>
+                <div className={`file-dropzone${file ? ' has-file' : ''}`}>
+                  <UploadCloud size={26} className="dropzone-icon" aria-hidden="true" />
+                  <p className="dropzone-title">{file ? file.name : '点击下方选择本地视频文件'}</p>
+                  <input ref={input} id="video-file" name="video" type="file" accept=".mp4,.mov" required disabled={busy} onChange={(event) => { setFile(event.target.files?.[0] ?? null); setRights(false) }} aria-describedby="file-help" />
+                </div>
+                <span className="field-help" id="file-help">支持 MP4、MOV；视频须为 H.264 / AVC，音轨（如有）须为 AAC 或 MP3。音轨用于语音转写，关键画面用于生成摘要，可用组合以实际校验为准。</span>
+              </div>
+            ) : (
+              <>
+                <div className="field">
+                  <label htmlFor="video-url">Bilibili 播放页链接</label>
+                  <input id="video-url" name="video-url" type="url" placeholder="https://www.bilibili.com/video/BVxxxxxxxxxx/" required maxLength={4096} autoComplete="off" spellCheck={false} value={url} onChange={(event) => { setUrl(event.target.value); setRights(false) }} disabled={busy} aria-describedby="url-help" />
+                  <span className="field-help" id="url-help">仅导入链接所指的一 P，未指定时默认 P1。优先使用平台字幕，无可用字幕时取独立音轨（上限 64 MiB）。勾选「结合画面」后，媒体上限 256 MiB，导入可能需要几分钟。</span>
+                </div>
+                <label className="rights-confirmation combine-visual-option"><input type="checkbox" id="combine-visual" checked={combineVisual} disabled={busy} onChange={event => setCombineVisual(event.target.checked)} /><span>结合画面（同时分析视频关键帧）</span></label>
+              </>
+            )}
           </div>
-          <div className="field">
-            <label htmlFor="note-style">笔记风格</label>
-            <select id="note-style" value={noteStyle} disabled={busy} onChange={event => setNoteStyle(event.target.value as NoteStyle)}>
-              <option value="detailed">{NOTE_STYLE_LABELS.detailed}（默认）</option>
-              <option value="minimal">{NOTE_STYLE_LABELS.minimal}</option>
-              <option value="tutorial">{NOTE_STYLE_LABELS.tutorial}</option>
-              <option value="meeting_minutes">{NOTE_STYLE_LABELS.meeting_minutes}</option>
-            </select>
+
+          <div className="form-card">
+            <div className="card-step-header">
+              <span className="step-badge">第 2 步</span>
+              <h3>笔记设置</h3>
+            </div>
+            {deepseekAvailable && <div className="field">
+              <label htmlFor="processing-model">处理模型</label>
+              <select id="processing-model" value={model} disabled={busy} onChange={event => setModel(event.target.value === DEEPSEEK_MODEL ? DEEPSEEK_MODEL : QWEN_MODEL)}>
+                <option value={QWEN_MODEL}>Qwen3.8-Omni-Flash（默认）</option>
+                <option value={DEEPSEEK_MODEL}>DeepSeek-V4.1-Flash</option>
+              </select>
+              <span className="field-help">音轨用于语音转写，转写文字和关键画面用于生成摘要。</span>
+            </div>}
+            <div className="field-row">
+              <div className="field">
+                <label htmlFor="note-language">输出语言</label>
+                <select id="note-language" value={outputLanguage} disabled={busy} onChange={event => setOutputLanguage(event.target.value === 'en' ? 'en' : 'zh')}>
+                  <option value="zh">{NOTE_LANGUAGE_LABELS.zh}（默认）</option>
+                  <option value="en">{NOTE_LANGUAGE_LABELS.en}</option>
+                </select>
+              </div>
+              <div className="field">
+                <label htmlFor="note-style">笔记风格</label>
+                <select id="note-style" value={noteStyle} disabled={busy} onChange={event => setNoteStyle(event.target.value as NoteStyle)}>
+                  <option value="detailed">{NOTE_STYLE_LABELS.detailed}（默认）</option>
+                  <option value="minimal">{NOTE_STYLE_LABELS.minimal}</option>
+                  <option value="tutorial">{NOTE_STYLE_LABELS.tutorial}</option>
+                  <option value="meeting_minutes">{NOTE_STYLE_LABELS.meeting_minutes}</option>
+                </select>
+              </div>
+            </div>
+            <div className="field field-last">
+              <label htmlFor="extra-prompt">自定义补充要求（可选）</label>
+              <textarea
+                id="extra-prompt"
+                rows={3}
+                maxLength={MAX_EXTRA_PROMPT}
+                value={extraPrompt}
+                disabled={busy}
+                placeholder="例如：重点整理公式推导、保留英文技术术语（不影响事实忠实度）"
+                onChange={(event) => setExtraPrompt(event.target.value)}
+                aria-describedby="extra-prompt-help"
+              />
+              <span className="field-help" id="extra-prompt-help">最多 {MAX_EXTRA_PROMPT} 字（已输入 {extraPrompt.length} / {MAX_EXTRA_PROMPT}）。</span>
+            </div>
           </div>
         </div>
-        <div className="field">
-          <label htmlFor="extra-prompt">自定义补充要求（可选）</label>
-          <textarea
-            id="extra-prompt"
-            rows={2}
-            maxLength={MAX_EXTRA_PROMPT}
-            value={extraPrompt}
-            disabled={busy}
-            placeholder="例如：重点整理公式推导、保留英文技术术语（不影响事实忠实度）"
-            onChange={(event) => setExtraPrompt(event.target.value)}
-            aria-describedby="extra-prompt-help"
-          />
-          <span className="field-help" id="extra-prompt-help">最多 {MAX_EXTRA_PROMPT} 字（已输入 {extraPrompt.length} / {MAX_EXTRA_PROMPT}）。</span>
-        </div>
-        {source === 'local' ? <div className="field"><label htmlFor="video-file">选择视频</label><input ref={input} id="video-file" name="video" type="file" accept=".mp4,.mov" required disabled={busy} onChange={(event) => { setFile(event.target.files?.[0] ?? null); setRights(false) }} aria-describedby="file-help" /><span className="field-help" id="file-help">MP4、MOV；视频 H.264 / AVC，音轨如存在须为 AAC 或 MP3（音轨用于语音转写，关键画面用于生成摘要）。可用组合以实际校验为准。</span></div> : <div className="field"><label htmlFor="video-url">Bilibili 播放页链接</label><input id="video-url" name="video-url" type="url" placeholder="https://www.bilibili.com/video/BVxxxxxxxxxx/" required maxLength={4096} autoComplete="off" spellCheck={false} value={url} onChange={(event) => { setUrl(event.target.value); setRights(false) }} disabled={busy} aria-describedby="url-help" /><span className="field-help" id="url-help">仅导入链接所指的一 P，未指定时使用 P1。默认优先使用平台字幕，缺少可用字幕时取独立音轨。独立音轨上限 64 MiB。勾选「结合画面」后，媒体上限 256 MiB，导入可能需要几分钟。</span></div>}
-        {source === 'bilibili' && <label className="rights-confirmation"><input type="checkbox" id="combine-visual" checked={combineVisual} disabled={busy} onChange={event => setCombineVisual(event.target.checked)} />结合画面</label>}
-        <label className="rights-confirmation"><input type="checkbox" checked={rights} onChange={(event) => setRights(event.target.checked)} disabled={busy} required /><span>我确认拥有上传、导入及处理此视频的合法授权。</span></label>
-        {busy && <div className="transfer-status" role="status"><span>{source === 'local' ? progress === 100 ? '上传完成，正在校验并保存视频…' : '正在上传视频…' : '正在导入并校验视频…'}</span>{source === 'local' && progress !== null && progress < 100 ? <><progress value={progress} max={100} aria-label="文件上传进度" /><span>{progress}%</span></> : <progress aria-label="等待导入和校验完成" />}<span className="field-help">任务创建后可在“我的视频任务”中查看处理进度。</span></div>}
-        <div className="import-actions"><button type="submit" className="primary" disabled={busy}>{busy ? '正在导入…' : '导入并校验'}</button>{busy && <button type="button" className="secondary" onClick={() => active.current?.abort()}>停止本次请求</button>}</div>
+
+        <aside className="import-aside">
+          <div className="form-card import-summary-card">
+            <h3>确认并提交</h3>
+            <dl className="import-summary-list">
+              <div><dt>来源</dt><dd>{source === 'local' ? '本地文件' : 'Bilibili 链接'}</dd></div>
+              <div><dt>语言</dt><dd>{NOTE_LANGUAGE_LABELS[outputLanguage]}</dd></div>
+              <div><dt>风格</dt><dd>{NOTE_STYLE_LABELS[noteStyle]}</dd></div>
+              {deepseekAvailable && <div><dt>模型</dt><dd>{modelLabel}</dd></div>}
+            </dl>
+            <label className="rights-confirmation"><input type="checkbox" checked={rights} onChange={(event) => setRights(event.target.checked)} disabled={busy} required /><span>我确认拥有上传、导入及处理此视频的合法授权。</span></label>
+            {error && <p className="message error" role="alert">{error}</p>}
+            {message && <p className="message notice" role="status">{message}</p>}
+            {busy && <div className="transfer-status" role="status"><span>{source === 'local' ? progress === 100 ? '上传完成，正在校验并保存视频…' : '正在上传视频…' : '正在导入并校验视频…'}</span>{source === 'local' && progress !== null && progress < 100 ? <><progress value={progress} max={100} aria-label="文件上传进度" /><span className="tabular">{progress}%</span></> : <progress aria-label="等待导入和校验完成" />}<span className="field-help">任务创建后可在「我的任务」中查看处理进度。</span></div>}
+            <div className="import-actions"><button type="submit" className="primary" disabled={busy}>{busy ? '正在导入…' : '导入并校验'}</button>{busy && <button type="button" className="secondary" onClick={() => active.current?.abort()}>停止本次请求</button>}</div>
+            {result && <div className="import-success" role="status">
+              <div className="import-success-head"><CheckCircle2 size={16} aria-hidden="true" /><strong>导入成功</strong></div>
+              <p>{result.filename}</p>
+              <span>时长 {Math.ceil(result.duration_seconds)} 秒。视频已创建处理任务，可在「我的任务」中查看进度和结果。</span>
+              {!result.has_audio && !result.has_subtitles && result.evidence !== 'PLATFORM_SUBTITLES' && <p>此视频没有音轨，后续将进行视觉理解；没有可用语音。</p>}
+              {onViewTasks && <button type="button" className="secondary view-tasks-btn" onClick={onViewTasks}>查看任务<ArrowRight size={14} aria-hidden="true" /></button>}
+            </div>}
+          </div>
+        </aside>
       </form>
     </section>
   )

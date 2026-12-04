@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { Check, ChevronDown, ChevronUp, Copy, Download } from 'lucide-react'
 import MarkdownNote from './MarkdownNote'
 import { apiFetch } from './api'
 import { NOTE_LANGUAGE_LABELS, NOTE_STYLE_LABELS, formatTimestampHMS } from './format'
@@ -227,6 +228,7 @@ export default function ResultPanel({
             disabled={!result || loading}
             onClick={() => void copyNote()}
           >
+            {copied ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
             {copied ? '已复制' : '复制全文'}
           </button>
           <button
@@ -235,6 +237,7 @@ export default function ResultPanel({
             disabled={!result || loading || downloading}
             onClick={() => void download()}
           >
+            <Download size={14} aria-hidden="true" />
             导出 .md
           </button>
         </div>
@@ -263,6 +266,7 @@ export default function ResultPanel({
                   aria-expanded={subtitlesOpen}
                   onClick={() => setSubtitlesOpen((open) => !open)}
                 >
+                  {subtitlesOpen ? <ChevronUp size={14} aria-hidden="true" /> : <ChevronDown size={14} aria-hidden="true" />}
                   {subtitlesOpen ? '收起字幕' : `展开字幕（共 ${subtitles.length} 条）`}
                 </button>
               )}

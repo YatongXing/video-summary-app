@@ -35,8 +35,8 @@ export async function fixture(root){
    if(!state.logged)return json({},401)
    if(req.method!=='GET'&&call.csrf!=='synthetic-csrf-only')return json({},403)
    if(path==='/api/auth/logout'){state.logged=false;return json({},204)}
-   if(path==='/api/quota')return json({credits:state.role==='ADMIN'?null:1,unlimited:state.role==='ADMIN',recovery_seconds:null})
-   if(path==='/api/tasks')return json(state.tasks)
+   if(path==='/api/quota')return json(state.quota||{credits:state.role==='ADMIN'?null:1,unlimited:state.role==='ADMIN',recovery_seconds:null})
+   if(path==='/api/tasks'){const q=url.searchParams.get('filename')?.trim().toLowerCase();let rows=state.tasks;if(q)rows=rows.filter(t=>(t.filename||'').toLowerCase().includes(q));const off=Number(url.searchParams.get('offset')||0),lim=Number(url.searchParams.get('limit')||50);return json(rows.slice(off,off+lim))}
    if(path==='/api/admin/tasks'){const q=url.searchParams.get('task_id')?.toLowerCase();let rows=state.tasks.map((t,i)=>({id:t.id,status:t.status,user_id:i===0?aid:uid,submitted_at:t.submitted_at,retry_count:0,quota_unlimited:i===0,credits_available:i===0?null:1}));if(q)rows=rows.filter(t=>t.id.toLowerCase().includes(q));rows=rows.slice(Number(url.searchParams.get('offset')||0),Number(url.searchParams.get('offset')||0)+Number(url.searchParams.get('limit')||50));return json(state.role==='ADMIN'?rows: {},state.role==='ADMIN'?200:403)}
    if(path.endsWith('/result'))return json(result(url.searchParams.get('language')||'zh'),state.contentStatus)
    if(path.endsWith('/export')){

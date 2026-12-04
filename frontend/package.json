@@ -10,6 +10,7 @@
     "test:ui": "npm run build && node --experimental-websocket tests/ui-smoke.mjs && node --experimental-websocket tests/import-wait-smoke.mjs"
   },
   "dependencies": {
+    "lucide-react": "^1.87.0",
     "react": "^19.3.0",
     "react-dom": "^19.3.0"
   },

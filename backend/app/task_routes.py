@@ -22,8 +22,13 @@ def quota(user: Principal = Depends(current_user)):
 
 
 @router.get("/tasks")
-def list_tasks(limit: int = Query(50, ge=1, le=100), offset: int = Query(0, ge=0), user: Principal = Depends(current_user)):
-    return tasks.list_tasks(user.id, limit, offset)
+def list_tasks(
+    filename: str = Query(""),
+    limit: int = Query(50, ge=1, le=100),
+    offset: int = Query(0, ge=0, le=10000),
+    user: Principal = Depends(current_user),
+):
+    return tasks.list_tasks(user.id, limit, offset, filename=filename)
 
 
 @router.get("/tasks/{task_id}")

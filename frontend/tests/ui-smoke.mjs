@@ -40,18 +40,18 @@ try{
  await click('导出 .md');await wait('window.__waiting');await click('退出登录');await wait('document.querySelector("#email")');await run('window.__release()');await delay(100);assert.equal(await run('window.__downloads'),1);assert(!await run("document.body.textContent.includes('合成中文笔记')"));mark('late download after logout cannot escape cleanup')
  state.tasks.push(...Array.from({length:25},(_,i)=>({...state.tasks[1],id:uuid(100+i)})));await f.login('admin@example.invalid');assert(!await run('Boolean(document.querySelector("#admin-task"))'));await wait('document.querySelector(".quota-card")?.textContent.includes("管理员 · 处理次数不限")');assert(!await run('/当前为离线流程验证模式|继续重试可能产生模型 API 费用/.test(document.body.textContent)'));await run('document.querySelector(".quota-card").scrollIntoView({block:"center"})');await screenshot('admin-tasks');mark('ADMIN unlimited without obsolete notices');await click('任务元数据');await wait('document.querySelector("#admin-task")');assert(!await run('Boolean(document.querySelector("video,.result-panel,.import-section,[aria-labelledby=tasks-title]"))'))
  assert(!await run('Boolean(document.querySelector(".admin-group video,.admin-group .result-panel"))'));assert(!await run('Array.from(document.querySelectorAll(".admin-group button")).some(b=>/摘要|视频|导出 .md|复制全文/.test(b.textContent))'));mark('metadata has no own/other content controls')
- await input('#admin-task',tid.toUpperCase());await click('搜索');await delay(150);assert(calls.some(c=>c.path==='/api/admin/tasks'&&new URLSearchParams(c.query).get('task_id')===tid.toUpperCase()));mark('search reaches backend including exact uppercase ID')
+ await input('#admin-task',tid.toUpperCase());await delay(400);assert(calls.some(c=>c.path==='/api/admin/tasks'&&new URLSearchParams(c.query).get('task_id')===tid.toUpperCase()));mark('search reaches backend including exact uppercase ID')
  for(const query of ['1','g','中文','%','_',"'",'a'.repeat(120)]){
-  const before=calls.length;await input('#admin-task',query);await click('搜索');await delay(100)
+  const before=calls.length;await input('#admin-task',query);await run("document.querySelector('#admin-task').form.requestSubmit()");await delay(100)
   assert(calls.slice(before).some(c=>c.path==='/api/admin/tasks'&&new URLSearchParams(c.query).get('task_id')===query));assert(!await run('Boolean(document.querySelector("[role=alert]"))'))
  }
  mark('arbitrary short/unicode/literal metacharacter/long search reaches backend')
  await input('#admin-task','');await wait('document.querySelectorAll(".admin-group .task-card").length===20');assert.equal(new URLSearchParams(calls.filter(c=>c.path==='/api/admin/tasks').at(-1).query).get('offset'),'0')
  await click('下一页','document.querySelector("[aria-labelledby=admin-title]")');await wait('document.querySelector("[aria-labelledby=admin-title] .task-pagination").textContent.includes("第 2 页")')
- await input('#admin-task','0');await click('搜索');await wait('document.querySelectorAll(".admin-group .task-card").length===20');await click('下一页','document.querySelector("[aria-labelledby=admin-title]")');await wait('document.querySelector("[aria-labelledby=admin-title] .task-pagination").textContent.includes("第 2 页")');await input('#admin-task','');await wait('document.querySelector("[aria-labelledby=admin-title] .task-pagination").textContent.includes("第 1 页")&&document.querySelectorAll(".admin-group .task-card").length===20')
+ await input('#admin-task','0');await run("document.querySelector('#admin-task').form.requestSubmit()");await wait('document.querySelectorAll(".admin-group .task-card").length===20');await click('下一页','document.querySelector("[aria-labelledby=admin-title]")');await wait('document.querySelector("[aria-labelledby=admin-title] .task-pagination").textContent.includes("第 2 页")');await input('#admin-task','');await wait('document.querySelector("[aria-labelledby=admin-title] .task-pagination").textContent.includes("第 1 页")&&document.querySelectorAll(".admin-group .task-card").length===20')
  assert.equal(new URLSearchParams(calls.filter(c=>c.path==='/api/admin/tasks').at(-1).query).get('offset'),'0');assert(!new URLSearchParams(calls.filter(c=>c.path==='/api/admin/tasks').at(-1).query).has('task_id'));mark('clearing input automatically restores default list and page one')
  await run("window.__metaFetch=window.fetch;window.fetch=async(...a)=>{const r=await window.__metaFetch(...a);if(String(a[0]).includes('task_id=late')){const read=r.json.bind(r);r.json=async()=>{const v=await read();window.__metaWaiting=true;await new Promise(resolve=>window.__metaRelease=resolve);return v}}return r}")
- await input('#admin-task','late');await click('搜索');await wait('window.__metaWaiting');await input('#admin-task','');await wait('document.querySelectorAll(".admin-group .task-card").length===20');await run('window.__metaRelease()');await delay(100);assert.equal(await run('document.querySelectorAll(".admin-group .task-card").length'),20);await run('window.fetch=window.__metaFetch');mark('late search response cannot overwrite cleared default list')
+ await input('#admin-task','late');await wait('window.__metaWaiting');await input('#admin-task','');await wait('document.querySelectorAll(".admin-group .task-card").length===20');await run('window.__metaRelease()');await delay(100);assert.equal(await run('document.querySelectorAll(".admin-group .task-card").length'),20);await run('window.fetch=window.__metaFetch');mark('late search response cannot overwrite cleared default list')
  await click('我的任务');await wait(owned);await click('查看结果',owned);await wait("document.querySelector('.markdown-note')?.textContent.includes('合成中文笔记')");assert.equal(await run('document.querySelector(".result-panel").closest(".task-card").querySelectorAll(".task-identifier").length'),1);assert(!await run('Boolean(document.querySelector(".result-panel .task-identifier"))'));assert(await run('Array.from(document.querySelectorAll(".result-panel button")).some(b=>b.textContent.trim()==="导出 .md")'));mark('ADMIN own result has one card ID/copy group and Markdown export')
  await click('退出登录');await wait('document.querySelector("#email")');state.supportEmail='feedback@example.invalid';await f.navigate();await wait("Array.from(document.querySelectorAll('a')).some(a=>a.getAttribute('href')==='mailto:feedback@example.invalid')");mark('public runtime feedback config before login')
  await f.command('Emulation.setDeviceMetricsOverride',{width:390,height:844,deviceScaleFactor:1,mobile:true});assert(await run('document.documentElement.scrollWidth<=innerWidth'));mark('mobile footer no horizontal overflow')
@@ -114,6 +114,33 @@ try{
  assert.equal(await run(legacyCard+".querySelector('.summary-text').textContent"),'旧版纯文本摘要内容')
  assert(!await run('Boolean('+legacyCard+".querySelector('.markdown-note'))"))
  mark('legacy 1.0 task renders as read-only plain text fallback')
+
+ // My Tasks filename debounced search, immediate clear, late-response guard & terminal zero-polling
+ state.quota={credits:0,unlimited:false,recovery_seconds:180}
+ const beforeSearch=calls.length
+ await input('#task-search','LEGACY')
+ await delay(100)
+ assert(!calls.slice(beforeSearch).some(c=>c.path==='/api/tasks'&&c.query.includes('filename=LEGACY')),'search should debounce 300ms')
+ await wait("document.querySelectorAll('[aria-labelledby=tasks-title] .task-card').length===1")
+ assert(calls.slice(beforeSearch).some(c=>c.path==='/api/tasks'&&new URLSearchParams(c.query).get('filename')==='LEGACY'))
+ await input('#task-search','no-such-video-xyz')
+ await wait("document.querySelector('[aria-labelledby=tasks-title] .empty-tasks')?.textContent.includes('未找到匹配的视频任务')")
+ await run("window.__taskFetch=window.fetch;window.fetch=async(...a)=>{const r=await window.__taskFetch(...a);if(String(a[0]).includes('filename=slow-late')){const read=r.json.bind(r);r.json=async()=>{const v=await read();window.__taskWaiting=true;await new Promise(resolve=>window.__taskRelease=resolve);return v}}return r}")
+ await input('#task-search','slow-late')
+ await wait('window.__taskWaiting')
+ await input('#task-search','')
+ await wait("document.querySelectorAll('[aria-labelledby=tasks-title] .task-card').length===3")
+ await run('window.__taskRelease()');await delay(100)
+ assert.equal(await run("document.querySelectorAll('[aria-labelledby=tasks-title] .task-card').length"),3)
+ await run('window.fetch=window.__taskFetch')
+ mark('my tasks debounced filename search, clear reset, and late response guard')
+
+ // All 3 tasks are SUCCEEDED (terminal) with quota countdown active: focus event must not trigger polling
+ const afterClear=calls.length
+ await run("window.dispatchEvent(new Event('focus'))")
+ await delay(250)
+ assert.equal(calls.slice(afterClear).filter(c=>c.path==='/api/tasks').length,0)
+ mark('terminal tasks with quota countdown do not auto-poll on focus')
 
  assert(!calls.some(c=>/support-request|consents|purpose/.test(c.path)));mark('no retired API traffic')
  assert(!f.events.some(e=>e.method==='Runtime.exceptionThrown'||(e.method==='Runtime.consoleAPICalled'&&e.params.type==='error')))

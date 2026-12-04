@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import type { ChangeEvent, FormEvent } from 'react'
+import { FileText, FolderOpen, RefreshCw, RotateCcw, Search, Trash2, Upload, X, XCircle } from 'lucide-react'
 import ResultPanel from './ResultPanel'
 import TaskIdentifier from './TaskIdentifier'
 import { apiFetch } from './api'
@@ -42,10 +44,14 @@ function validQuota(value: unknown): value is Quota {
   return typeof q.unlimited === 'boolean' && (q.credits === null || typeof q.credits === 'number')
     && (q.recovery_seconds === null || typeof q.recovery_seconds === 'number' && Number.isFinite(q.recovery_seconds))
 }
-export default function TaskPanel({ csrfToken, refreshVersion, onExpired }: {
-  csrfToken: string; refreshVersion: number; onExpired: () => void
+export default function TaskPanel({ csrfToken, refreshVersion, visible = true, onExpired, onImport }: {
+  csrfToken: string; refreshVersion: number; visible?: boolean; onExpired: () => void; onImport?: () => void
 }) {
   const [selectedTask, setSelectedTask] = useState<string | null>(null)
+  const [activeTaskId, setActiveTaskId] = useState<string | null>(null)
+  const [searchInput, setSearchInput] = useState('')
+  const [searchQuery, setSearchQuery] = useState('')
+  const [pageVisible, setPageVisible] = useState(() => typeof document === 'undefined' ? true : document.visibilityState === 'visible')
   const [quota, setQuota] = useState<Quota | null>(null)
   const [tasks, setTasks] = useState<Task[]>([])
   const [offset, setOffset] = useState(0)
@@ -58,6 +64,7 @@ export default function TaskPanel({ csrfToken, refreshVersion, onExpired }: {
   const received = useRef(performance.now())
   const mounted = useRef(true)
   const refreshing = useRef<AbortController | null>(null)
+  const searchTimer = useRef<number | null>(null)
   const version = useRef(0)
   const retryKeys = useRef(new Map<string, string>())
   const mutating = useRef(false)
@@ -67,10 +74,11 @@ export default function TaskPanel({ csrfToken, refreshVersion, onExpired }: {
     const controller = new AbortController()
     refreshing.current = controller
     const requestVersion = ++version.current
+    const query = searchQuery ? `&filename=${encodeURIComponent(searchQuery)}` : ''
     try {
       const [q, t] = await Promise.all([
         apiFetch('/api/quota', { signal: controller.signal }),
-        apiFetch(`/api/tasks?limit=20&offset=${offset}`, { signal: controller.signal }),
+        apiFetch(`/api/tasks?limit=20&offset=${offset}${query}`, { signal: controller.signal }),
       ])
       if (!mounted.current || requestVersion !== version.current) return
       if (q.status === 401 || t.status === 401) { onExpired(); return }
@@ -81,6 +89,7 @@ export default function TaskPanel({ csrfToken, refreshVersion, onExpired }: {
       if (!mounted.current || requestVersion !== version.current) return
       setQuota(quotaValue); setTasks(taskValue); setError('')
       setSelectedTask(current => current && taskValue.some(task => task.id === current && task.status === 'SUCCEEDED') ? current : null)
+      setActiveTaskId(current => current && taskValue.some(task => task.id === current) ? current : (taskValue[0]?.id ?? null))
       received.current = performance.now(); setElapsed(0)
     } catch (caught) {
       if (caught instanceof DOMException && caught.name === 'AbortError') return
@@ -88,19 +97,92 @@ export default function TaskPanel({ csrfToken, refreshVersion, onExpired }: {
     } finally {
       if (mounted.current && requestVersion === version.current) setLoading(false)
     }
-  }, [offset, onExpired])
+  }, [offset, searchQuery, onExpired])
 
   useEffect(() => {
     mounted.current = true
     void refresh()
-    const interval = window.setInterval(() => void refresh(), 15000)
-    const clock = window.setInterval(() => setElapsed((performance.now() - received.current) / 1000), 1000)
-    const focus = () => void refresh()
-    window.addEventListener('focus', focus)
-    return () => { mounted.current = false; refreshing.current?.abort(); window.clearInterval(interval); window.clearInterval(clock); window.removeEventListener('focus', focus) }
+    return () => {
+      mounted.current = false
+      refreshing.current?.abort()
+    }
   }, [refresh, refreshVersion])
 
+  useEffect(() => () => {
+    if (searchTimer.current !== null) {
+      window.clearTimeout(searchTimer.current)
+      searchTimer.current = null
+    }
+  }, [])
+
+  useEffect(() => {
+    const onVisibility = () => setPageVisible(document.visibilityState === 'visible')
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => document.removeEventListener('visibilitychange', onVisibility)
+  }, [])
+
+  const hasActiveTasks = tasks.some(task => task.status === 'QUEUED' || task.status === 'PROCESSING')
+  const isShown = visible && pageVisible
+  const prevShown = useRef(isShown)
+  useEffect(() => {
+    const returnedToView = isShown && !prevShown.current
+    prevShown.current = isShown
+    if (!hasActiveTasks || !isShown) return
+    if (returnedToView) void refresh()
+    const interval = window.setInterval(() => void refresh(), 60000)
+    return () => window.clearInterval(interval)
+  }, [hasActiveTasks, isShown, refresh])
+
+  const hasLocalCountdown = hasActiveTasks
+    || tasks.some(task => task.cooldown_seconds > 0)
+    || Boolean(quota && !quota.unlimited && quota.recovery_seconds !== null && quota.recovery_seconds > 0)
+  useEffect(() => {
+    if (!hasLocalCountdown) return
+    const clock = window.setInterval(() => setElapsed((performance.now() - received.current) / 1000), 1000)
+    return () => window.clearInterval(clock)
+  }, [hasLocalCountdown])
+
   useEffect(() => setOffset(0), [refreshVersion])
+
+  function handleSearchChange(event: ChangeEvent<HTMLInputElement>) {
+    const value = event.target.value
+    setSearchInput(value)
+    if (searchTimer.current !== null) {
+      window.clearTimeout(searchTimer.current)
+      searchTimer.current = null
+    }
+    const trimmed = value.trim()
+    if (!trimmed) {
+      setOffset(0)
+      setSearchQuery('')
+      return
+    }
+    searchTimer.current = window.setTimeout(() => {
+      searchTimer.current = null
+      setOffset(0)
+      setSearchQuery(trimmed)
+    }, 300)
+  }
+
+  function submitSearch(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (searchTimer.current !== null) {
+      window.clearTimeout(searchTimer.current)
+      searchTimer.current = null
+    }
+    setOffset(0)
+    setSearchQuery(searchInput.trim())
+  }
+
+  function clearSearch() {
+    if (searchTimer.current !== null) {
+      window.clearTimeout(searchTimer.current)
+      searchTimer.current = null
+    }
+    setSearchInput('')
+    setOffset(0)
+    setSearchQuery('')
+  }
 
   async function act(task: Task, action: 'cancel' | 'retry') {
     if (mutating.current) return
@@ -145,50 +227,139 @@ export default function TaskPanel({ csrfToken, refreshVersion, onExpired }: {
       if (!mounted.current) return
       if (accepted.accepted !== true || accepted.task_id !== task.id) throw new Error()
       refreshing.current?.abort(); ++version.current
-      setTasks(current => current.filter(row => row.id !== task.id)); setSelectedTask(null)
+      setTasks(current => {
+        const next = current.filter(row => row.id !== task.id)
+        setActiveTaskId(active => active === task.id ? (next[0]?.id ?? null) : active)
+        return next
+      }); setSelectedTask(null)
       setNotice('删除请求已接受，任务已移出列表。实际内容清理在后台进行，尚不能据此确认完成。')
     } catch { if (mounted.current) setActionError('删除请求结果未确认，请刷新任务状态后再试。') }
     finally { mutating.current = false; if (mounted.current) setPending(null) }
   }
 
   const recovery = quota?.recovery_seconds === null ? null : Math.max(0, (quota?.recovery_seconds ?? 0) - elapsed)
+  const effectiveActiveId = activeTaskId && tasks.some(task => task.id === activeTaskId) ? activeTaskId : (tasks[0]?.id ?? null)
+
   return (
     <section className="task-section" aria-labelledby="tasks-title">
-      <div className="section-heading"><span className="eyebrow">处理机会与任务</span><h2 id="tasks-title">我的视频任务</h2></div>
-      {quota && <div className="quota-card"><strong>{quota.unlimited ? '管理员 · 处理次数不限' : `可用处理机会：${quota.credits} / 1`}</strong>{!quota.unlimited && recovery !== null && <span>下次恢复约需 {formatDurationZh(recovery)}。以服务器结果为准。</span>}<span>同一任务重试不额外扣机会</span></div>}
+      <div className="page-header">
+        <div>
+          <h2 id="tasks-title">我的视频任务</h2>
+          <p className="page-subtitle">选择左侧任务查看详情与进度，或打开已完成的视频笔记。</p>
+        </div>
+        {quota && <div className="quota-card"><strong>{quota.unlimited ? '管理员 · 处理次数不限' : `可用处理机会：${quota.credits} / 1`}</strong><div className="quota-meta">{!quota.unlimited && recovery !== null && <span className="tabular">下次恢复约需 {formatDurationZh(recovery)}（以服务器结果为准）</span>}<span>同一任务重试不额外扣机会</span></div></div>}
+      </div>
       {error && <p className="message error" role="alert">{error}</p>}
       {actionError && <p className="message error" role="alert">{actionError}</p>}
       {notice && <p className="message notice" role="status">{notice}</p>}
-      <div className="task-toolbar"><span>每页最多 20 个任务，状态定期刷新。</span><button type="button" className="secondary" onClick={() => void refresh()} disabled={pending !== null}>刷新</button></div>
-      {loading ? <p role="status">正在读取任务…</p> : tasks.length === 0 ? <p className="empty-tasks">当前页暂无视频任务。</p> : <ul className="task-list">{tasks.map(task => {
-        const cooldown = Math.max(0, task.cooldown_seconds - elapsed)
-        return <li className="task-card" key={task.id}>
-          <div className="task-heading"><strong>{task.filename || '未命名视频'}</strong><span className={`task-state state-${task.status.toLowerCase()}`}>{TASK_STATUS_LABELS[task.status]}</span></div>
-          <TaskIdentifier taskId={task.id} />
-          {task.submitted_at && <p className="task-time">提交于 {new Date(task.submitted_at).toLocaleString()}</p>}
-          {(task.output_language || task.note_style) && (
-            <p className="task-time">
-              笔记设置：{task.output_language ? NOTE_LANGUAGE_LABELS[task.output_language] : '中文'} ·{' '}
-              {task.note_style ? NOTE_STYLE_LABELS[task.note_style] : '详细解析'}
-            </p>
-          )}
-          <p>{refunds[task.refund_status] || '额度状态待确认'} · 已接受重试 {task.retry_count} / 20 次</p>
-          {(task.status === 'QUEUED' || task.status === 'PROCESSING' || task.status === 'SUCCEEDED') && <div className="task-progress">
-            <progress aria-label={TASK_STATUS_LABELS[task.status]} {...(task.status === 'SUCCEEDED' ? { value: 100, max: 100 } : task.status === 'QUEUED' ? { value: 0, max: 100 } : {})} />
-            {task.status === 'QUEUED' && <span>等待可用处理名额{typeof task.queue_seconds === 'number' ? ` · 已排队 ${formatDurationZh(task.queue_seconds + elapsed)}` : ''}</span>}
-            {task.status === 'PROCESSING' && <span>正在分析音视频{typeof task.processing_seconds === 'number' ? ` · 已处理 ${formatDurationZh(task.processing_seconds + elapsed)}` : ''}。完成时间尚不能准确估计。</span>}
-            {task.target_seconds != null && <span>60 分钟视频处理目标：20 分钟内完成（不含排队，目标尚待实际验证）。</span>}
-            {task.status === 'SUCCEEDED' && <span>处理已完成{typeof task.processing_seconds === 'number' ? ` · 实际处理 ${formatDurationZh(task.processing_seconds)}` : ''}</span>}
-          </div>}
-          {task.failure_category && <p>{(task.failure_code && modelFailures[task.failure_code]) || failures[task.failure_category] || '任务失败，原因待核实'}</p>}
-          {task.failure_code && <p>错误代码：{task.failure_code}</p>}
-          {cooldown > 0 && <p className="task-wait">再次尝试约需等待 {formatDurationZh(cooldown)}。等待结束后仍须由服务器确认。</p>}
-          {task.status === 'FAILED' && !task.retry_allowed && cooldown <= 0 && <p className="field-help">{task.retry_count >= 20 ? '已达到累计重试上限。' : task.retry_reason === 'MODEL_DISABLED' ? '此任务的处理模型暂未启用。' : task.retry_reason === 'MODEL_REQUEST_UNCONFIRMED' ? '上次模型调用状态未确认，请联系管理员核对。' : '当前状态暂不可重试，请刷新确认。'}</p>}
-          <div className="task-actions"><button className="secondary" type="button" disabled={pending !== null} onClick={() => void removeTask(task)}>删除任务</button>{task.status === 'SUCCEEDED' && <button className="secondary" type="button" onClick={() => setSelectedTask(current => current === task.id ? null : task.id)} aria-expanded={selectedTask === task.id}>{selectedTask === task.id ? '收起结果' : '查看结果'}</button>}{(task.status === 'QUEUED' || task.status === 'PROCESSING') && <button type="button" className="secondary" disabled={pending !== null} onClick={() => void act(task, 'cancel')}>{pending === task.id ? '正在处理…' : '取消任务'}</button>}{task.status === 'FAILED' && <button type="button" className="secondary" disabled={pending !== null || !task.retry_allowed || cooldown > 0} onClick={() => void act(task, 'retry')}>{pending === task.id ? '正在处理…' : '重试任务'}</button>}</div>
-          {selectedTask === task.id && task.status === 'SUCCEEDED' && <ResultPanel key={`result-${task.id}`} taskId={task.id} onExpired={onExpired} />}
-        </li>
-      })}</ul>}
-      <div className="task-pagination"><button type="button" className="secondary" onClick={() => setOffset(Math.max(0, offset - 20))} disabled={offset === 0 || pending !== null}>上一页</button><span>第 {offset / 20 + 1} 页</span><button type="button" className="secondary" onClick={() => setOffset(offset + 20)} disabled={tasks.length < 20 || pending !== null}>下一页</button></div>
+      <div className="task-toolbar-card">
+        <form className="task-search-bar" onSubmit={submitSearch}>
+          <label htmlFor="task-search" className="sr-only">按视频名称搜索</label>
+          <div className="search-input-wrap">
+            <Search size={15} className="search-input-icon" aria-hidden="true" />
+            <input
+              id="task-search"
+              type="search"
+              placeholder="按视频名称搜索（留空查看全部）"
+              value={searchInput}
+              onChange={handleSearchChange}
+              autoComplete="off"
+              spellCheck={false}
+            />
+            {searchInput && (
+              <button type="button" className="search-clear-btn" onClick={clearSearch} aria-label="清空搜索">
+                <X size={14} aria-hidden="true" />
+              </button>
+            )}
+          </div>
+          <button type="button" className="secondary" onClick={() => void refresh()} disabled={pending !== null}><RefreshCw size={14} aria-hidden="true" />刷新</button>
+        </form>
+      </div>
+      {loading ? <p className="loading-state" role="status">正在读取任务…</p> : tasks.length === 0 ? (
+        searchQuery ? (
+          <div className="empty-tasks">
+            <Search size={32} aria-hidden="true" />
+            <p>未找到匹配的视频任务。</p>
+            <span>没有文件名包含「{searchQuery}」的任务，可尝试其他关键词或清空搜索。</span>
+            <button type="button" className="secondary empty-cta" onClick={clearSearch}>清空搜索</button>
+          </div>
+        ) : (
+          <div className="empty-tasks">
+            <FolderOpen size={32} aria-hidden="true" />
+            <p>当前页暂无视频任务。</p>
+            <span>导入本地视频或 Bilibili 链接，即可开始自动整理双语笔记。</span>
+            {onImport && <button type="button" className="primary empty-cta" onClick={onImport}><Upload size={15} aria-hidden="true" />去导入视频</button>}
+          </div>
+        )
+      ) : (
+        <ul className="task-list">{tasks.map(task => {
+          const cooldown = Math.max(0, task.cooldown_seconds - elapsed)
+          const isActive = task.id === effectiveActiveId
+          const statusClass = `task-state state-${task.status.toLowerCase()}`
+          const statusLabel = TASK_STATUS_LABELS[task.status]
+          return <li className={`task-card${isActive ? ' is-active' : ''}`} key={task.id}>
+            <div
+              className="task-row-item"
+              role="button"
+              tabIndex={0}
+              aria-current={isActive ? 'true' : undefined}
+              onClick={() => setActiveTaskId(task.id)}
+              onKeyDown={event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); setActiveTaskId(task.id) } }}
+            >
+              <div className="task-row-top">
+                <strong className="task-row-name">{task.filename || '未命名视频'}</strong>
+                <span className={statusClass}>{statusLabel}</span>
+              </div>
+              <div className="task-row-sub">
+                {task.submitted_at && <span className="task-time tabular">{new Date(task.submitted_at).toLocaleString()}</span>}
+                {(task.output_language || task.note_style) && (
+                  <span className="task-row-setting">
+                    {task.output_language ? NOTE_LANGUAGE_LABELS[task.output_language] : '中文'} · {task.note_style ? NOTE_STYLE_LABELS[task.note_style] : '详细解析'}
+                  </span>
+                )}
+              </div>
+            </div>
+            <div className="task-detail-pane">
+              <div className="task-heading">
+                <div className="task-heading-main">
+                  <h3>{task.filename || '未命名视频'}</h3>
+                  <span className={statusClass}>{statusLabel}</span>
+                </div>
+                <div className="task-actions">
+                  {task.status === 'SUCCEEDED' && <button className={selectedTask === task.id ? 'secondary' : 'primary'} type="button" onClick={() => { setActiveTaskId(task.id); setSelectedTask(current => current === task.id ? null : task.id) }} aria-expanded={selectedTask === task.id}><FileText size={14} aria-hidden="true" />{selectedTask === task.id ? '收起结果' : '查看结果'}</button>}
+                  {(task.status === 'QUEUED' || task.status === 'PROCESSING') && <button type="button" className="secondary" disabled={pending !== null} onClick={() => void act(task, 'cancel')}><XCircle size={14} aria-hidden="true" />{pending === task.id ? '正在处理…' : '取消任务'}</button>}
+                  {task.status === 'FAILED' && <button type="button" className="secondary" disabled={pending !== null || !task.retry_allowed || cooldown > 0} onClick={() => void act(task, 'retry')}><RotateCcw size={14} aria-hidden="true" />{pending === task.id ? '正在处理…' : '重试任务'}</button>}
+                  <button className="secondary danger-outline" type="button" disabled={pending !== null} onClick={() => void removeTask(task)}><Trash2 size={14} aria-hidden="true" />删除任务</button>
+                </div>
+              </div>
+              <TaskIdentifier taskId={task.id} />
+              <div className="task-meta-grid">
+                {task.submitted_at && <div className="task-meta-item"><span>提交时间</span><strong className="tabular">{new Date(task.submitted_at).toLocaleString()}</strong></div>}
+                {(task.output_language || task.note_style) && (
+                  <div className="task-meta-item">
+                    <span>笔记设置</span>
+                    <strong>{task.output_language ? NOTE_LANGUAGE_LABELS[task.output_language] : '中文'} · {task.note_style ? NOTE_STYLE_LABELS[task.note_style] : '详细解析'}</strong>
+                  </div>
+                )}
+                <div className="task-meta-item"><span>额度与重试</span><strong className="tabular">{refunds[task.refund_status] || '额度状态待确认'} · 已接受重试 {task.retry_count} / 20 次</strong></div>
+              </div>
+              {(task.status === 'QUEUED' || task.status === 'PROCESSING' || task.status === 'SUCCEEDED') && <div className="task-progress">
+                <progress aria-label={statusLabel} {...(task.status === 'SUCCEEDED' ? { value: 100, max: 100 } : task.status === 'QUEUED' ? { value: 0, max: 100 } : {})} />
+                {task.status === 'QUEUED' && <span className="tabular">等待可用处理名额{typeof task.queue_seconds === 'number' ? ` · 已排队 ${formatDurationZh(task.queue_seconds + elapsed)}` : ''}</span>}
+                {task.status === 'PROCESSING' && <span className="tabular">正在分析音视频{typeof task.processing_seconds === 'number' ? ` · 已处理 ${formatDurationZh(task.processing_seconds + elapsed)}` : ''}。完成时间尚不能准确估计。</span>}
+                {task.target_seconds != null && <span>60 分钟视频处理目标：20 分钟内完成（不含排队，目标尚待实际验证）。</span>}
+                {task.status === 'SUCCEEDED' && <span className="tabular">处理已完成{typeof task.processing_seconds === 'number' ? ` · 实际处理 ${formatDurationZh(task.processing_seconds)}` : ''}</span>}
+              </div>}
+              {task.failure_category && <p className="task-failure-msg">{(task.failure_code && modelFailures[task.failure_code]) || failures[task.failure_category] || '任务失败，原因待核实'}</p>}
+              {task.failure_code && <p className="task-failure-code">错误代码：<code>{task.failure_code}</code></p>}
+              {cooldown > 0 && <p className="task-wait tabular">再次尝试约需等待 {formatDurationZh(cooldown)}。等待结束后仍须由服务器确认。</p>}
+              {task.status === 'FAILED' && !task.retry_allowed && cooldown <= 0 && <p className="field-help">{task.retry_count >= 20 ? '已达到累计重试上限。' : task.retry_reason === 'MODEL_DISABLED' ? '此任务的处理模型暂未启用。' : task.retry_reason === 'MODEL_REQUEST_UNCONFIRMED' ? '上次模型调用状态未确认，请联系管理员核对。' : '当前状态暂不可重试，请刷新确认。'}</p>}
+              {selectedTask === task.id && task.status === 'SUCCEEDED' && <ResultPanel key={`result-${task.id}`} taskId={task.id} onExpired={onExpired} />}
+            </div>
+          </li>
+        })}</ul>
+      )}
+      <div className="task-pagination"><button type="button" className="secondary" onClick={() => setOffset(Math.max(0, offset - 20))} disabled={offset === 0 || pending !== null}>上一页</button><span className="tabular">第 {offset / 20 + 1} 页</span><button type="button" className="secondary" onClick={() => setOffset(offset + 20)} disabled={tasks.length < 20 || pending !== null}>下一页</button></div>
     </section>
   )
 }

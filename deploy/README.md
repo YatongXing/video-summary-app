@@ -8,10 +8,12 @@
 
 - **Compose 与环境**：显式指定 `--context desktop-linux`、项目 `vsa-local`、`COMPOSE_DISABLE_ENV_FILE=1` 与仓库外私密配置，按顺序加载 `compose.wp07.yaml`、`compose.s3-12.yaml`、`compose.stage-c.yaml` 及发布叠加配置。`DASHSCOPE_API_KEY` 仅传给 Worker；`SUPPORT_EMAIL`（留空则隐藏页脚链接）与 `DEEPSEEK_ENABLED` 注入 API/Worker。
 - **当前上线版本**：
-  - `api` / `worker` / `web`：`qwen-align-20261202-r2`（`vsa-main-c120-*:qwen-align-20261202-r2`）
+  - `api`：`vsa-main-c120-api:ui-redesign-20261204-r2`、`web`：`vsa-main-c120-web:ui-redesign-20261204-r3`（叠加 `release/ui-redesign-2026-12-04/compose.ui-redesign.yaml`，含桌面端 SaaS UI 重设计、「我的任务」视频名 300ms 防抖搜索与按需 60 秒轮询、管理员元数据统一搜索框与仅手动刷新）
+  - `worker`：`vsa-main-c120-worker:qwen-align-20261202-r2`
   - `bilibili-downloader` / `bilibili-egress` / `bilibili-sockets`：`vsa-stage-c-014-downloader:fix-20261202`（自动提升合规 443 `backupUrl`）
 - **保留回退基线**：
-  - `vsa-main-c120-api:notes-016-20261202`、`vsa-main-c120-worker:notes-016-20261202`、`vsa-main-c120-web:notes-016-20261202`
+  - `vsa-main-c120-api:qwen-align-20261202-r2`、`vsa-main-c120-web:qwen-align-20261202-r2`（`api` / `web` 最近可用回退版）
+  - `vsa-main-c120-worker:notes-016-20261202`（`worker` 最近可用回退版）
   - `vsa-stage-c-014-downloader:fix-20261201`
   - 资源淘汰与清理审批遵循[本机部署资源保留与退役](../AGENTS.md#本机部署资源保留与退役)。
 - **超时与预算边界**：Qwen 与 DeepSeek 共用 `DEEPSEEK_SUMMARY_TIMEOUT_SECONDS`（默认 `3600` 秒，Worker 与 HTTP 读取共用），大摘要请求体按字节放宽写入超时；ASR 时限 `600` 秒；Bilibili 轻量导入 `240` 秒、视觉导入 `900` 秒（Web `915` 秒兜底）、视觉汇总单批 `300` 秒/总计 `1,200` 秒。断流或超时保留 `SUMMARY_SUBMITTING` 未知提交状态，须先对账后再决定重试。具体传输规则见[千问模型与临时音频配置](../docs/guides/QWEN_OSS.md)。

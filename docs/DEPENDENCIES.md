@@ -6,7 +6,7 @@
 | --- | --- | --- | --- |
 | Docker Desktop（Linux 容器）和 Compose v2 | 必需 | 必需 | 构建或加载镜像，运行 Web、API、Worker、PostgreSQL 与对象存储。 |
 | Edge 或 Chrome | 使用网页；源码浏览器验收也需要 | 使用网页 | 登录、上传和查看结果。Windows 自带的 Edge 即可。 |
-| Node.js 22.12 或更高的 22.x，含 npm | 在宿主机构建前端时需要 | 容器构建或使用预构建镜像时可省略 | 按锁文件安装前端依赖，将 TypeScript 和 React 编译成静态文件。 |
+| Node.js 22.12 或更高的 22.x，含 npm | 在宿主机构建前端时需要 | 容器构建或使用预构建镜像时可省略 | 按锁文件安装前端依赖（React 19、`lucide-react`（MIT）图标库与 Vite/TypeScript 工具链），将前端编译成静态文件；运行时不依赖外部字体 CDN。 |
 | Python 3.11 | 运行源码隔离验收脚本时需要 | 可省略 | 在宿主机编排构建和验收；API 与 Worker 的 Python 由镜像提供。 |
 | Git | 用 Git 克隆时需要 | 用 Git 克隆时需要 | 下载 Release 源码 ZIP 并解压可省略。 |
 

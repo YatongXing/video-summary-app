@@ -52,10 +52,10 @@ try{
  assert(!await run('/排障授权|待处理排障请求|删除记录|人工清理/.test(document.body.textContent)'))
  await click('任务元数据');await wait('document.querySelector("#admin-task")');assert(!await run('Boolean(document.querySelector("video,.result-panel,.import-section,[aria-labelledby=tasks-title]"))'))
  const target=metrics[0].taskId
- await input('#admin-task',target.toUpperCase());await click('搜索');await wait('document.querySelector(".admin-group")?.textContent.includes('+JSON.stringify(target)+')')
+ await input('#admin-task',target.toUpperCase());await wait('document.querySelector(".admin-group")?.textContent.includes('+JSON.stringify(target)+')')
  assert(!await run('Boolean(document.querySelector(".admin-group video,.admin-group .result-panel"))'));assert(!await run('Array.from(document.querySelectorAll(".admin-group button")).some(b=>/摘要|视频|导出/.test(b.textContent))'))
- await input('#admin-task',target.slice(0,1).toUpperCase());await click('搜索');await wait('document.querySelector(".admin-group")?.textContent.includes('+JSON.stringify(target)+')')
- await input('#admin-task','中文%_');await click('搜索')
+ await input('#admin-task',target.slice(0,1).toUpperCase());await wait('document.querySelector(".admin-group")?.textContent.includes('+JSON.stringify(target)+')')
+ await input('#admin-task','中文%_')
  await wait('document.querySelector("[aria-labelledby=admin-title]").textContent.includes("当前页没有匹配的任务记录")')
  assert(!await run('Boolean(document.querySelector("[aria-labelledby=admin-title] [role=alert]"))'))
  await input('#admin-task','')

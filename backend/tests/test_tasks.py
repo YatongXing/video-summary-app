@@ -303,3 +303,28 @@ def test_deepseek_retry_waits_for_reconciliation_and_keeps_model(db,clock,monkey
     assert tasks.request_retry(tid,uid,uuid4())['requested_model']=='deepseek-v4.1-flash'
     assert tasks.start_task(tid)['requested_model']=='deepseek-v4.1-flash'
     assert count(db,'SPEND')==count(db,'REFUND')==1
+
+
+def test_list_tasks_filename_search_literal_pagination_and_isolation(db,clock):
+    from app import tasks
+    owner=user(db)
+    other=user(db)
+    def insert_named(uid,name):
+        return db.execute("INSERT INTO tasks(user_id,input_kind,display_filename) VALUES (%s,'LOCAL',%s) RETURNING id",(uid,name)).fetchone()[0]
+    insert_named(owner,'Lecture_01_Intro.mp4')
+    insert_named(owner,'100%_Demo.mp4')
+    insert_named(owner,'lecture-02-summary.mov')
+    insert_named(other,'Lecture_Secret_Other.mp4')
+    # Case-insensitive literal substring match and user isolation
+    found=tasks.list_tasks(owner,limit=20,offset=0,filename='  LECTURE ')
+    assert sorted(row['filename'] for row in found)==['Lecture_01_Intro.mp4','lecture-02-summary.mov']
+    # Literal SQL wildcard characters (% and _) must not act as wildcards
+    assert [row['filename'] for row in tasks.list_tasks(owner,limit=20,offset=0,filename='%')]==['100%_Demo.mp4']
+    assert [row['filename'] for row in tasks.list_tasks(owner,limit=20,offset=0,filename='_01_')]==['Lecture_01_Intro.mp4']
+    # Pagination and offset cap
+    page1=tasks.list_tasks(owner,limit=1,offset=0,filename='lecture')
+    page2=tasks.list_tasks(owner,limit=1,offset=1,filename='lecture')
+    assert len(page1)==1 and len(page2)==1 and page1[0]['id']!=page2[0]['id']
+    with pytest.raises(HTTPException) as error:
+        tasks.list_tasks(owner,limit=20,offset=10001,filename='lecture')
+    assert error.value.status_code==422
