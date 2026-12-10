@@ -11,7 +11,7 @@ import re
 import secrets
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -20,6 +20,8 @@ from app.tasks import USER_CREDIT_LIMIT
 
 router = APIRouter()
 COOKIE_NAME = "vsa_session"
+ACCOUNTS_COOKIE_NAME = "vsa_accounts"
+MAX_SIGNED_IN_ACCOUNTS = 3
 
 
 def connect():
@@ -96,10 +98,77 @@ def csrf_token(token: str) -> str:
     return digest("csrf:" + token)
 
 
+def accounts_csrf_token(tokens: list[str]) -> str:
+    return digest("accounts_csrf:" + ".".join(sorted(tokens))) if tokens else ""
+
+
+def parse_account_tokens(request: Request) -> list[str]:
+    raw = request.cookies.get(ACCOUNTS_COOKIE_NAME, "")
+    tokens: list[str] = []
+    seen: set[str] = set()
+    for part in raw.split("."):
+        if part and len(part) <= 128 and part not in seen:
+            tokens.append(part)
+            seen.add(part)
+    active = request.cookies.get(COOKIE_NAME, "")
+    if active and len(active) <= 128 and active not in seen:
+        tokens.append(active)
+    return tokens
+
+
+def set_session_cookie(response: Response, token: str) -> None:
+    response.set_cookie(
+        COOKIE_NAME,
+        token,
+        httponly=True,
+        samesite="strict",
+        secure=os.getenv("AUTH_COOKIE_SECURE", "false").lower() == "true",
+        path="/",
+    )
+
+
+def set_accounts_cookie(response: Response, tokens: list[str]) -> None:
+    if not tokens:
+        response.delete_cookie(ACCOUNTS_COOKIE_NAME, path="/")
+        return
+    response.set_cookie(
+        ACCOUNTS_COOKIE_NAME,
+        ".".join(tokens),
+        httponly=True,
+        samesite="strict",
+        secure=os.getenv("AUTH_COOKIE_SECURE", "false").lower() == "true",
+        path="/",
+    )
+
+
+def load_valid_account_sessions(connection, tokens: list[str]) -> list[tuple[str, dict]]:
+    if not tokens:
+        return []
+    hashes = [digest(token) for token in tokens]
+    rows = connection.execute(
+        """SELECT s.id AS session_id, s.token_hash, u.id, u.email_normalized, u.username, u.role, u.theme_preference
+        FROM sessions s JOIN users u ON u.id=s.user_id
+        WHERE s.token_hash = ANY(%s) AND s.revoked_at IS NULL
+        AND s.expires_at > clock_timestamp() AND u.disabled_at IS NULL""",
+        (hashes,),
+    ).fetchall()
+    by_hash = {row["token_hash"]: row for row in rows}
+    valid: list[tuple[str, dict]] = []
+    seen_users: set[UUID] = set()
+    for token in tokens:
+        row = by_hash.get(digest(token))
+        if row is None or row["id"] in seen_users:
+            continue
+        seen_users.add(row["id"])
+        valid.append((token, row))
+    return valid
+
+
 class Credentials(BaseModel):
     model_config = ConfigDict(extra="forbid")
     email: str = Field(max_length=254)
     password: str = Field(min_length=1, max_length=128)
+    add_account: bool = False
 
     @field_validator("email")
     @classmethod
@@ -202,21 +271,45 @@ def record_limit(connection, keys):
     rate_limit.record_sliding_failure(connection, keys, block_seconds=setting("AUTH_BLOCK_SECONDS", 900))
 
 
-def issue_session(connection, user_id, request: Request, response: Response) -> str:
+class SwitchAccountRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    user_id: UUID
+
+
+class LogoutRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    user_id: UUID | None = None
+
+
+def issue_session(
+    connection,
+    user_id,
+    request: Request,
+    response: Response,
+    *,
+    add_account: bool = False,
+) -> str | None:
     token = secrets.token_urlsafe(32)
     expires = datetime.now(timezone.utc) + timedelta(seconds=setting("AUTH_SESSION_SECONDS", 28800))
-    old = request.cookies.get(COOKIE_NAME)
-    if old:
-        connection.execute("UPDATE sessions SET revoked_at=now() WHERE token_hash=%s AND revoked_at IS NULL", (digest(old),))
+    if add_account:
+        valid_sessions = load_valid_account_sessions(connection, parse_account_tokens(request))
+        other_sessions = [(t, r) for t, r in valid_sessions if r["id"] != user_id]
+        if len(other_sessions) >= MAX_SIGNED_IN_ACCOUNTS:
+            return None
+        for same_token, _ in [item for item in valid_sessions if item[1]["id"] == user_id]:
+            connection.execute(
+                "UPDATE sessions SET revoked_at=now() WHERE token_hash=%s AND revoked_at IS NULL",
+                (digest(same_token),),
+            )
+        next_tokens = [token] + [t for t, _ in other_sessions]
+    else:
+        old = request.cookies.get(COOKIE_NAME)
+        if old:
+            connection.execute("UPDATE sessions SET revoked_at=now() WHERE token_hash=%s AND revoked_at IS NULL", (digest(old),))
+        next_tokens = [token]
     connection.execute("INSERT INTO sessions(user_id,token_hash,expires_at) VALUES (%s,%s,%s)", (user_id, digest(token), expires))
-    response.set_cookie(
-        COOKIE_NAME,
-        token,
-        httponly=True,
-        samesite="strict",
-        secure=os.getenv("AUTH_COOKIE_SECURE", "false").lower() == "true",
-        path="/",
-    )
+    set_session_cookie(response, token)
+    set_accounts_cookie(response, next_tokens)
     response.headers["Cache-Control"] = "no-store"
     return csrf_token(token)
 
@@ -228,6 +321,14 @@ def register(data: Registration, request: Request, response: Response):
     username = normalize_username(data.username, fallback_email=data.email)
     keys = limit_keys(request, register=True)
     with connect() as connection:
+        if data.add_account:
+            existing_sessions = load_valid_account_sessions(connection, parse_account_tokens(request))
+            if len(existing_sessions) >= MAX_SIGNED_IN_ACCOUNTS:
+                maintenance.ensure_open()
+                return JSONResponse(
+                    {"code": "MAX_ACCOUNTS_REACHED", "detail": "Maximum 3 signed-in accounts reached"},
+                    status_code=409,
+                )
         if not prepare_limits(connection, keys):
             maintenance.ensure_open()
             return JSONResponse({"detail": "Please try again later"}, status_code=429)
@@ -241,7 +342,13 @@ def register(data: Registration, request: Request, response: Response):
         if row is None:
             maintenance.ensure_open()
             return JSONResponse({"detail": "Registration unavailable"}, status_code=409)
-        csrf = issue_session(connection, row["id"], request, response)
+        csrf = issue_session(connection, row["id"], request, response, add_account=data.add_account)
+        if csrf is None:
+            maintenance.ensure_open()
+            return JSONResponse(
+                {"code": "MAX_ACCOUNTS_REACHED", "detail": "Maximum 3 signed-in accounts reached"},
+                status_code=409,
+            )
         maintenance.ensure_open()
     return {"user": user_json(row), "csrf_token": csrf}
 
@@ -268,9 +375,60 @@ def login(data: Credentials, request: Request, response: Response):
             "UPDATE auth_limits SET failure_count=0,blocked_until=NULL,window_started_at=now() WHERE scope=%s AND subject_hash=%s",
             ("login_account", digest(data.email)),
         )
-        csrf = issue_session(connection, row["id"], request, response)
+        csrf = issue_session(connection, row["id"], request, response, add_account=data.add_account)
+        if csrf is None:
+            maintenance.ensure_open()
+            return JSONResponse(
+                {"code": "MAX_ACCOUNTS_REACHED", "detail": "Maximum 3 signed-in accounts reached"},
+                status_code=409,
+            )
         maintenance.ensure_open()
     return {"user": user_json(row), "csrf_token": csrf}
+
+
+@router.get("/auth/accounts")
+def list_accounts(request: Request, response: Response):
+    maintenance.ensure_open()
+    raw_tokens = parse_account_tokens(request)
+    active_token = request.cookies.get(COOKIE_NAME, "")
+    with connect() as connection:
+        valid_sessions = load_valid_account_sessions(connection, raw_tokens)
+        maintenance.ensure_open()
+    valid_tokens = [token for token, _ in valid_sessions]
+    if valid_tokens != raw_tokens:
+        set_accounts_cookie(response, valid_tokens)
+    response.headers["Cache-Control"] = "no-store"
+    return {
+        "accounts": [{**user_json(row), "active": (token == active_token)} for token, row in valid_sessions],
+        "accounts_csrf_token": accounts_csrf_token(valid_tokens),
+    }
+
+
+@router.post("/auth/switch")
+def switch_account(data: SwitchAccountRequest, request: Request, response: Response):
+    maintenance.ensure_open()
+    check_origin(request)
+    raw_tokens = parse_account_tokens(request)
+    active_token = request.cookies.get(COOKIE_NAME, "")
+    with connect() as connection:
+        valid_sessions = load_valid_account_sessions(connection, raw_tokens)
+        maintenance.ensure_open()
+    valid_tokens = [token for token, _ in valid_sessions]
+    supplied = request.headers.get("x-csrf-token", "")
+    valid_csrf = (
+        (valid_tokens and hmac.compare_digest(supplied.encode(), accounts_csrf_token(valid_tokens).encode()))
+        or (active_token and hmac.compare_digest(supplied.encode(), csrf_token(active_token).encode()))
+    )
+    if not valid_csrf:
+        raise HTTPException(403, "CSRF token required")
+    target = next(((token, row) for token, row in valid_sessions if row["id"] == data.user_id), None)
+    if target is None:
+        raise HTTPException(401, "Login required")
+    target_token, target_row = target
+    set_session_cookie(response, target_token)
+    set_accounts_cookie(response, valid_tokens)
+    response.headers["Cache-Control"] = "no-store"
+    return {"user": user_json(target_row), "csrf_token": csrf_token(target_token)}
 
 
 @router.get("/auth/me")
@@ -289,12 +447,37 @@ def me(request: Request, response: Response, user: Principal = Depends(current_u
 
 
 @router.post("/auth/logout", status_code=204)
-def logout(response: Response, user: Principal = Depends(mutation_user)):
+def logout(request: Request, response: Response, data: LogoutRequest | None = Body(default=None)):
     maintenance.ensure_open()
+    check_origin(request)
+    raw_tokens = parse_account_tokens(request)
+    active_token = request.cookies.get(COOKIE_NAME, "")
     with connect() as connection:
-        connection.execute("UPDATE sessions SET revoked_at=now() WHERE id=%s AND revoked_at IS NULL", (user.session_id,))
+        valid_sessions = load_valid_account_sessions(connection, raw_tokens)
+        valid_tokens = [token for token, _ in valid_sessions]
+        supplied = request.headers.get("x-csrf-token", "")
+        valid_csrf = (
+            (active_token and hmac.compare_digest(supplied.encode(), csrf_token(active_token).encode()))
+            or (valid_tokens and hmac.compare_digest(supplied.encode(), accounts_csrf_token(valid_tokens).encode()))
+        )
+        if not valid_csrf:
+            raise HTTPException(403, "CSRF token required")
+        if data is not None and data.user_id is not None:
+            target = next(((token, row) for token, row in valid_sessions if row["id"] == data.user_id), None)
+        else:
+            target = next(((token, row) for token, row in valid_sessions if token == active_token), None)
+        if target is None:
+            raise HTTPException(401, "Login required")
+        target_token, target_row = target
+        connection.execute(
+            "UPDATE sessions SET revoked_at=now() WHERE id=%s AND revoked_at IS NULL",
+            (target_row["session_id"],),
+        )
         maintenance.ensure_open()
-    response.delete_cookie(COOKIE_NAME, path="/")
+    remaining_tokens = [token for token, row in valid_sessions if row["id"] != target_row["id"]]
+    set_accounts_cookie(response, remaining_tokens)
+    if target_token == active_token:
+        response.delete_cookie(COOKIE_NAME, path="/")
 
 
 _DUMMY_HASH = password_hash("synthetic-missing-account-password")

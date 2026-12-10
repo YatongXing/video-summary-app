@@ -280,3 +280,110 @@ def test_delete_account_hard_deletes_all_traces_and_enforces_guards(account_db, 
                 count = account_db.execute(f"SELECT count(*) FROM {table} WHERE {col}=%s", (uid,)).fetchone()[0]
                 assert count == 0, f"Residual rows in {table}"
     asyncio.run(scenario())
+
+
+def test_multi_account_switch_limit_and_logout(account_db):
+    async def scenario():
+        async with client("127.0.0.41") as c, client("127.0.0.42") as c4:
+            # 1. Register 3 distinct accounts with add_account=True in the same browser client
+            users = []
+            for idx in range(1, 4):
+                r = await c.post(
+                    "/auth/register",
+                    json={"email": f"multi{idx}@example.invalid", "password": PASSWORD, "username": f"User{idx}", "add_account": True},
+                )
+                assert r.status_code == 201, r.text
+                users.append(r.json()["user"])
+
+            acc_resp = await c.get("/auth/accounts")
+            assert acc_resp.status_code == 200
+            acc_data = acc_resp.json()
+            assert [a["email"] for a in acc_data["accounts"]] == [
+                "multi3@example.invalid",
+                "multi2@example.invalid",
+                "multi1@example.invalid",
+            ]
+            assert acc_data["accounts"][0]["active"] is True
+            assert all(not a["active"] for a in acc_data["accounts"][1:])
+            acc_csrf = acc_data["accounts_csrf_token"]
+
+            # 2. 4th account register with add_account=True is blocked with 409 and creates no user
+            r4_reg = await c.post(
+                "/auth/register",
+                json={"email": "multi4@example.invalid", "password": PASSWORD, "add_account": True},
+            )
+            assert r4_reg.status_code == 409
+            assert r4_reg.json()["code"] == "MAX_ACCOUNTS_REACHED"
+            assert account_db.execute("SELECT count(*) FROM users WHERE email_normalized='multi4@example.invalid'").fetchone()[0] == 0
+
+            # 4th account login with add_account=True is also blocked with 409
+            r4_ext = await c4.post("/auth/register", json={"email": "multi4@example.invalid", "password": PASSWORD})
+            assert r4_ext.status_code == 201
+            r4_login = await c.post(
+                "/auth/login",
+                json={"email": "multi4@example.invalid", "password": PASSWORD, "add_account": True},
+            )
+            assert r4_login.status_code == 409
+            assert r4_login.json()["code"] == "MAX_ACCOUNTS_REACHED"
+
+            # Re-logging into an already-signed-in account (multi1) succeeds without exceeding limit
+            r1_relogin = await c.post(
+                "/auth/login",
+                json={"email": "multi1@example.invalid", "password": PASSWORD, "add_account": True},
+            )
+            assert r1_relogin.status_code == 200
+            assert len((await c.get("/auth/accounts")).json()["accounts"]) == 3
+
+            # 3. Switch to multi2 without password (requires valid CSRF)
+            assert (await c.post("/auth/switch", json={"user_id": users[1]["id"]})).status_code == 403
+            acc_csrf = (await c.get("/auth/accounts")).json()["accounts_csrf_token"]
+            sw = await c.post(
+                "/auth/switch",
+                json={"user_id": users[1]["id"]},
+                headers={"X-CSRF-Token": acc_csrf},
+            )
+            assert sw.status_code == 200, sw.text
+            assert sw.json()["user"]["email"] == "multi2@example.invalid"
+            assert (await c.get("/auth/me")).json()["user"]["email"] == "multi2@example.invalid"
+
+            # 4. Log out multi3 specifically; multi2 remains active and count drops to 2
+            lo3 = await c.post(
+                "/auth/logout",
+                json={"user_id": users[2]["id"]},
+                headers={"X-CSRF-Token": acc_csrf},
+            )
+            assert lo3.status_code == 204
+            assert (await c.get("/auth/me")).json()["user"]["email"] == "multi2@example.invalid"
+            remaining_emails = {a["email"] for a in (await c.get("/auth/accounts")).json()["accounts"]}
+            assert remaining_emails == {"multi1@example.invalid", "multi2@example.invalid"}
+
+            # Now multi4 can be added
+            r4_ok = await c.post(
+                "/auth/login",
+                json={"email": "multi4@example.invalid", "password": PASSWORD, "add_account": True},
+            )
+            assert r4_ok.status_code == 200
+            assert len((await c.get("/auth/accounts")).json()["accounts"]) == 3
+
+            # 5. Log out current account (multi4) -> guest state (/auth/me -> 401), remaining 2 stay signed in
+            csrf4 = r4_ok.json()["csrf_token"]
+            assert (await c.post("/auth/logout", headers={"X-CSRF-Token": csrf4})).status_code == 204
+            assert (await c.get("/auth/me")).status_code == 401
+            guest_acc = (await c.get("/auth/accounts")).json()
+            assert {a["email"] for a in guest_acc["accounts"]} == {"multi1@example.invalid", "multi2@example.invalid"}
+            assert all(not a["active"] for a in guest_acc["accounts"])
+
+            # 6. Switch from guest state into multi1 without password, then delete multi1 -> multi2 stays signed in
+            sw1 = await c.post(
+                "/auth/switch",
+                json={"user_id": users[0]["id"]},
+                headers={"X-CSRF-Token": guest_acc["accounts_csrf_token"]},
+            )
+            assert sw1.status_code == 200
+            csrf1 = sw1.json()["csrf_token"]
+            del1 = await c.request("DELETE", "/account", json={"current_password": PASSWORD}, headers={"X-CSRF-Token": csrf1})
+            assert del1.status_code == 204
+            assert (await c.get("/auth/me")).status_code == 401
+            after_del = (await c.get("/auth/accounts")).json()["accounts"]
+            assert [a["email"] for a in after_del] == ["multi2@example.invalid"]
+    asyncio.run(scenario())

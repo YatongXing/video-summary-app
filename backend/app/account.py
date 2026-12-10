@@ -303,6 +303,8 @@ def delete_account(
             ("login_account", auth.digest(row["email_normalized"])),
         )
         connection.execute("DELETE FROM users WHERE id=%s", (user.id,))
+        remaining_sessions = auth.load_valid_account_sessions(connection, auth.parse_account_tokens(request))
         maintenance.ensure_open()
     response.delete_cookie(auth.COOKIE_NAME, path="/")
+    auth.set_accounts_cookie(response, [token for token, _ in remaining_sessions])
     response.headers["Cache-Control"] = "no-store"

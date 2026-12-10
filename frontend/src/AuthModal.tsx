@@ -6,6 +6,7 @@ export type AuthMode = 'login' | 'register'
 
 export default function AuthModal({
   open,
+  prefillEmail = '',
   busy,
   error,
   notice,
@@ -15,6 +16,7 @@ export default function AuthModal({
   onSubmitRegister,
 }: {
   open: boolean
+  prefillEmail?: string
   busy: boolean
   error: string
   notice: string
@@ -36,12 +38,16 @@ export default function AuthModal({
       setPassword('')
       return
     }
+    if (prefillEmail) {
+      setMode('login')
+      setEmail(prefillEmail)
+    }
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape' && !busy) onClose()
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [open, busy, onClose])
+  }, [open, prefillEmail, busy, onClose])
 
   if (!open) return null
 

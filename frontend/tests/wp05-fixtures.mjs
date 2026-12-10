@@ -14,14 +14,14 @@ export function result(language='zh', note_style='detailed'){
  return {format:'markdown',language,note_style,markdown,subtitles:[]}
 }
 export async function fixture(root){
+ let regSeq=20
+ const knownUsers=new Map()
+ const signedIn=new Map()
  const calls=[],state={
-  logged:false,
-  role:'USER',
-  user:uid,
-  email:null,
-  username:null,
-  password:'synthetic-only-password',
-  theme_preference:'system',
+  activeUserId:null,
+  get logged(){return Boolean(state.activeUserId&&signedIn.has(state.activeUserId))},
+  get role(){return signedIn.get(state.activeUserId)?.role||'USER'},
+  get user(){return state.activeUserId||uid},
   existingEmails:new Set(['taken@example.invalid']),
   deletedEmails:new Set(),
   activeTaskBlocksDelete:false,
@@ -32,11 +32,10 @@ export async function fixture(root){
  }
  const task=(id,status)=>({id,input_kind:'LOCAL',filename:id===tid?'synthetic.mp4':'state-'+status+'.mp4',status,submitted_at:new Date().toISOString(),started_at:status==='QUEUED'?null:new Date().toISOString(),finished_at:['QUEUED','PROCESSING'].includes(status)?null:new Date().toISOString(),retry_count:0,retry_allowed:status==='FAILED',cooldown_seconds:0,failure_category:status==='FAILED'?'INTERNAL':null,refund_status:status==='QUEUED'?'NOT_CHARGED':'CHARGED',api_fee_warning:false,processing_seconds:1,output_language:'zh',note_style:'detailed'})
  state.tasks=[task(tid,'SUCCEEDED'),task(uuid(2),'QUEUED'),task(uuid(3),'PROCESSING'),task(uuid(4),'FAILED'),task(uuid(5),'CANCELLED')]
- const session=()=>{
-  const email=state.email||(state.role==='ADMIN'?'admin@example.invalid':'synthetic@example.invalid')
-  const username=state.username||email.split('@')[0].slice(0,32)
-  return {user:{id:state.user,email,username,role:state.role,theme_preference:state.theme_preference},csrf_token:'synthetic-csrf-only'}
- }
+ const publicUser=acc=>({id:acc.id,email:acc.email,username:acc.username,role:acc.role,theme_preference:acc.theme_preference})
+ const sessionFor=acc=>({user:publicUser(acc),csrf_token:'synthetic-csrf-only'})
+ const activeAcc=()=>state.activeUserId?signedIn.get(state.activeUserId)||null:null
+ const findKnownByEmail=email=>[...knownUsers.values()].find(u=>u.email===email)||null
  const server=createServer(async(req,res)=>{
   const url=new URL(req.url,'http://localhost'),path=url.pathname
   const json=(v,status=200)=>{if(res.destroyed)return;res.writeHead(status,{'content-type':'application/json','cache-control':'no-store'});res.end(status===204?'':JSON.stringify(v))}
@@ -48,77 +47,106 @@ export async function fixture(root){
    if(path==='/api/config/public')return json({support_email:state.supportEmail,bilibili_import_enabled:true,default_model:'qwen3.8-omni-flash',
      available_models:state.deepseekEnabled?['qwen3.8-omni-flash','deepseek-v4.1-flash']:['qwen3.8-omni-flash']})
    if(path==='/api/health/live')return json({status:'alive'})
+   if(path==='/api/auth/accounts'){
+    const accounts=[...signedIn.values()].map(acc=>({...publicUser(acc),active:acc.id===state.activeUserId}))
+    return json({accounts,accounts_csrf_token:accounts.length?'synthetic-accounts-csrf':''})
+   }
    if(path==='/api/auth/login'){
     const targetEmail=String(body.email||'').trim().toLowerCase()
     if(state.deletedEmails.has(targetEmail))return json({detail:'Email or password incorrect'},401)
-    if(state.email&&targetEmail===state.email&&body.password!==state.password)return json({detail:'Email or password incorrect'},401)
-    res.setHeader('Set-Cookie','wp05session=synthetic; HttpOnly; SameSite=Lax; Path=/')
-    state.logged=true
-    if(targetEmail!==state.email){
-     state.email=targetEmail
-     state.username=targetEmail.split('@')[0].slice(0,32)
-     state.password=body.password||'synthetic-only-password'
-     state.role=targetEmail.startsWith('admin')?'ADMIN':'USER'
-     state.user=targetEmail.startsWith('second')?uuid(12):state.role==='ADMIN'?aid:uid
-     state.theme_preference='system'
+    let acc=findKnownByEmail(targetEmail)
+    if(acc&&body.password!==acc.password)return json({detail:'Email or password incorrect'},401)
+    if(!acc){
+     const role=targetEmail.startsWith('admin')?'ADMIN':'USER'
+     const id=targetEmail.startsWith('second')?uuid(12):role==='ADMIN'?aid:uid
+     acc={id,email:targetEmail,username:targetEmail.split('@')[0].slice(0,32),role,theme_preference:'system',password:body.password||'synthetic-only-password'}
     }
-    return json(session())
+    const others=[...signedIn.values()].filter(u=>u.id!==acc.id)
+    if(body.add_account&&others.length>=3)return json({code:'MAX_ACCOUNTS_REACHED',detail:'Maximum 3 signed-in accounts reached'},409)
+    if(!body.add_account)signedIn.clear()
+    knownUsers.set(acc.id,acc)
+    signedIn.delete(acc.id)
+    signedIn.set(acc.id,acc)
+    state.activeUserId=acc.id
+    res.setHeader('Set-Cookie','wp05session=synthetic; HttpOnly; SameSite=Lax; Path=/')
+    return json(sessionFor(acc))
    }
    if(path==='/api/auth/register'){
     const targetEmail=String(body.email||'').trim().toLowerCase()
-    if(state.existingEmails.has(targetEmail))return json({detail:'Registration unavailable'},409)
-    res.setHeader('Set-Cookie','wp05session=synthetic; HttpOnly; SameSite=Lax; Path=/')
-    state.logged=true
-    state.email=targetEmail
-    state.username=typeof body.username==='string'&&body.username.trim()?body.username.trim().slice(0,32):targetEmail.split('@')[0].slice(0,32)
-    state.password=body.password||'synthetic-only-password'
-    state.role='USER'
-    state.user=uuid(20)
-    state.theme_preference='system'
+    if(state.existingEmails.has(targetEmail)||findKnownByEmail(targetEmail))return json({detail:'Registration unavailable'},409)
+    if(body.add_account&&signedIn.size>=3)return json({code:'MAX_ACCOUNTS_REACHED',detail:'Maximum 3 signed-in accounts reached'},409)
+    const id=uuid(regSeq++)
+    const acc={
+     id,
+     email:targetEmail,
+     username:typeof body.username==='string'&&body.username.trim()?body.username.trim().slice(0,32):targetEmail.split('@')[0].slice(0,32),
+     role:'USER',
+     theme_preference:'system',
+     password:body.password||'synthetic-only-password',
+    }
+    if(!body.add_account)signedIn.clear()
+    knownUsers.set(id,acc)
+    signedIn.set(id,acc)
+    state.activeUserId=id
     state.deletedEmails.delete(targetEmail)
-    return json(session(),201)
+    res.setHeader('Set-Cookie','wp05session=synthetic; HttpOnly; SameSite=Lax; Path=/')
+    return json(sessionFor(acc),201)
    }
-   if(path==='/api/auth/me')return json(state.logged?session():{},state.logged?200:401)
-   if(!state.logged)return json({detail:'Login required'},401)
+   if(path==='/api/auth/switch'){
+    if(!['synthetic-csrf-only','synthetic-accounts-csrf'].includes(call.csrf))return json({},403)
+    const acc=signedIn.get(body.user_id)
+    if(!acc)return json({detail:'Login required'},401)
+    state.activeUserId=acc.id
+    return json(sessionFor(acc))
+   }
+   if(path==='/api/auth/logout'){
+    if(!['synthetic-csrf-only','synthetic-accounts-csrf'].includes(call.csrf))return json({},403)
+    const targetId=body.user_id||state.activeUserId
+    if(!targetId||!signedIn.has(targetId))return json({detail:'Login required'},401)
+    signedIn.delete(targetId)
+    if(targetId===state.activeUserId)state.activeUserId=null
+    return json({},204)
+   }
+   if(path==='/api/auth/me'){const acc=activeAcc();return json(acc?sessionFor(acc):{},acc?200:401)}
+   const acc=activeAcc()
+   if(!acc)return json({detail:'Login required'},401)
    if(req.method!=='GET'&&call.csrf!=='synthetic-csrf-only')return json({},403)
-   if(path==='/api/auth/logout'){state.logged=false;return json({},204)}
    if(path==='/api/account/username'&&req.method==='PATCH'){
     const cleaned=String(body.username||'').trim()
     if(!cleaned||cleaned.length>32)return json({detail:'Invalid username'},422)
-    state.username=cleaned
-    return json({user:session().user})
+    acc.username=cleaned
+    return json({user:publicUser(acc)})
    }
    if(path==='/api/account/email'&&req.method==='PATCH'){
-    if(body.current_password!==state.password)return json({detail:'Current password incorrect'},401)
+    if(body.current_password!==acc.password)return json({detail:'Current password incorrect'},401)
     const nextEmail=String(body.email||'').trim().toLowerCase()
-    if(state.existingEmails.has(nextEmail))return json({detail:'Email already in use'},409)
-    state.email=nextEmail
-    return json({user:session().user})
+    if(state.existingEmails.has(nextEmail)||(findKnownByEmail(nextEmail)&&findKnownByEmail(nextEmail).id!==acc.id))return json({detail:'Email already in use'},409)
+    acc.email=nextEmail
+    return json({user:publicUser(acc)})
    }
    if(path==='/api/account/password'&&req.method==='PATCH'){
-    if(body.current_password!==state.password)return json({detail:'Current password incorrect'},401)
+    if(body.current_password!==acc.password)return json({detail:'Current password incorrect'},401)
     if(!body.new_password||String(body.new_password).length<8)return json({detail:'Invalid request'},422)
-    state.password=body.new_password
+    acc.password=body.new_password
     return json({},204)
    }
    if(path==='/api/account/preferences'&&req.method==='PATCH'){
     if(!['system','light','gray','black'].includes(body.theme_preference))return json({detail:'Invalid request'},422)
-    state.theme_preference=body.theme_preference
-    return json({user:session().user})
+    acc.theme_preference=body.theme_preference
+    return json({user:publicUser(acc)})
    }
    if(path==='/api/account'&&req.method==='DELETE'){
-    if(body.current_password!==state.password)return json({detail:'Current password incorrect'},401)
+    if(body.current_password!==acc.password)return json({detail:'Current password incorrect'},401)
     if(state.activeTaskBlocksDelete)return json({code:'ACTIVE_TASKS_EXIST'},409)
-    if(state.email)state.deletedEmails.add(state.email)
-    state.logged=false
-    state.email=null
-    state.username=null
-    state.theme_preference='system'
+    state.deletedEmails.add(acc.email)
+    knownUsers.delete(acc.id)
+    signedIn.delete(acc.id)
+    state.activeUserId=null
     return json({},204)
    }
-   if(path==='/api/quota')return json(state.quota||{credits:state.role==='ADMIN'?null:1,unlimited:state.role==='ADMIN',recovery_seconds:null})
+   if(path==='/api/quota')return json(state.quota||{credits:acc.role==='ADMIN'?null:1,unlimited:acc.role==='ADMIN',recovery_seconds:null})
    if(path==='/api/tasks'){const q=url.searchParams.get('filename')?.trim().toLowerCase();let rows=state.tasks;if(q)rows=rows.filter(t=>(t.filename||'').toLowerCase().includes(q));const off=Number(url.searchParams.get('offset')||0),lim=Number(url.searchParams.get('limit')||50);return json(rows.slice(off,off+lim))}
-   if(path==='/api/admin/tasks'){const q=url.searchParams.get('task_id')?.toLowerCase();let rows=state.tasks.map((t,i)=>({id:t.id,status:t.status,user_id:i===0?aid:uid,submitted_at:t.submitted_at,retry_count:0,quota_unlimited:i===0,credits_available:i===0?null:1}));if(q)rows=rows.filter(t=>t.id.toLowerCase().includes(q));rows=rows.slice(Number(url.searchParams.get('offset')||0),Number(url.searchParams.get('offset')||0)+Number(url.searchParams.get('limit')||50));return json(state.role==='ADMIN'?rows: {},state.role==='ADMIN'?200:403)}
+   if(path==='/api/admin/tasks'){const q=url.searchParams.get('task_id')?.toLowerCase();let rows=state.tasks.map((t,i)=>({id:t.id,status:t.status,user_id:i===0?aid:uid,submitted_at:t.submitted_at,retry_count:0,quota_unlimited:i===0,credits_available:i===0?null:1}));if(q)rows=rows.filter(t=>t.id.toLowerCase().includes(q));rows=rows.slice(Number(url.searchParams.get('offset')||0),Number(url.searchParams.get('offset')||0)+Number(url.searchParams.get('limit')||50));return json(acc.role==='ADMIN'?rows: {},acc.role==='ADMIN'?200:403)}
    if(path.endsWith('/result'))return json(result(url.searchParams.get('language')||'zh'),state.contentStatus)
    if(path.endsWith('/export')){
     const language=url.searchParams.get('language')||'zh'
@@ -170,6 +198,10 @@ export async function fixture(root){
     if(!await run("Boolean(document.querySelector('.auth-modal'))")){
      await wait("Boolean(document.querySelector('.account-guest-button'))")
      await run("document.querySelector('.account-guest-button').click()")
+     await delay(50)
+     if(await run("Boolean(document.querySelector('.account-popover'))")){
+      await click('添加其他账户',"document.querySelector('.account-popover')")
+     }
     }
     await wait("Boolean(document.querySelector('#auth-email'))")
     await input('#auth-email',email)
