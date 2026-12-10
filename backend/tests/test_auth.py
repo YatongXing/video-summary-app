@@ -46,10 +46,13 @@ def client(source="127.0.0.1"):
     )
 
 
-async def register(c, email="owner@example.invalid"):
-    response = await c.post("/auth/register", json={"email": email, "password": PASSWORD})
+async def register(c, email="owner@example.invalid", username=None):
+    payload = {"email": email, "password": PASSWORD}
+    if username is not None:
+        payload["username"] = username
+    response = await c.post("/auth/register", json=payload)
     assert response.status_code == 201, response.text
-    return response.json()
+    return response.json()["user"]
 
 
 async def login(c, email="owner@example.invalid"):
@@ -61,10 +64,19 @@ async def login(c, email="owner@example.invalid"):
 def test_registration_persists_hash_and_login_logout(auth_db):
     async def scenario():
         async with client() as c:
-            registered = await register(c)
+            reg_response = await c.post("/auth/register", json={"email": "owner@example.invalid", "password": PASSWORD})
+            assert reg_response.status_code == 201, reg_response.text
+            reg_payload = reg_response.json()
+            registered = reg_payload["user"]
             assert registered["role"] == "USER"
+            assert registered["username"] == "owner"
+            assert registered["theme_preference"] == "system"
+            reg_cookie = reg_response.headers["set-cookie"].lower()
+            assert "httponly" in reg_cookie and "samesite=strict" in reg_cookie
             row = auth_db.execute("SELECT password_hash FROM users").fetchone()
             assert row and row[0] != PASSWORD and PASSWORD not in row[0]
+            assert (await c.get("/auth/me")).status_code == 200
+            assert (await c.post("/auth/logout", headers={"X-CSRF-Token": reg_payload["csrf_token"]})).status_code == 204
             assert (await c.get("/auth/me")).status_code == 401
             response = await login(c)
             cookie = response.headers["set-cookie"].lower()
@@ -74,7 +86,7 @@ def test_registration_persists_hash_and_login_logout(auth_db):
             payload = response.json()
             assert payload["user"]["id"] == registered["id"]
             assert payload["csrf_token"]
-            token_hash = auth_db.execute("SELECT token_hash FROM sessions").fetchone()[0]
+            token_hash = auth_db.execute("SELECT token_hash FROM sessions WHERE revoked_at IS NULL").fetchone()[0]
             assert all(value != token_hash for value in c.cookies.values())
             assert (await c.get("/auth/me")).status_code == 200
             assert (await c.post("/auth/logout")).status_code == 403
@@ -105,13 +117,13 @@ def test_registration_rejects_escalation_and_normalizes_email(auth_db):
 
 def test_anonymous_cross_user_and_deleted_task_access(auth_db):
     async def scenario():
-        async with client("127.0.0.2") as owner, client("127.0.0.3") as other:
+        async with client("127.0.0.2") as owner, client("127.0.0.3") as other, client("127.0.0.4") as anon:
             user = await register(owner)
             await register(other, "other@example.invalid")
             task = auth_db.execute(
                 "INSERT INTO tasks(user_id,input_kind) VALUES (%s,'LOCAL') RETURNING id",
                 (user["id"],)).fetchone()[0]
-            assert (await owner.get(f"/tasks/{task}")).status_code == 401
+            assert (await anon.get(f"/tasks/{task}")).status_code == 401
             await login(owner)
             other_login = (await login(other, "other@example.invalid")).json()
             assert (await owner.get(f"/tasks/{task}")).status_code == 200

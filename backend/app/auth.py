@@ -33,11 +33,35 @@ def setting(name: str, default: int) -> int:
     return value
 
 
+VALID_THEMES = ("system", "light", "gray", "black")
+
+
 def normalize_email(value: str) -> str:
     value = value.strip().lower()
     if not value.isprintable() or len(value) > 254 or not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", value):
         raise ValueError("Invalid email")
     return value
+
+
+def normalize_username(value: str | None, *, fallback_email: str | None = None) -> str:
+    cleaned = value.strip() if value is not None else ""
+    if not cleaned:
+        if fallback_email is not None:
+            cleaned = fallback_email.split("@", 1)[0].strip()[:32]
+            if cleaned and cleaned.isprintable():
+                return cleaned
+            return "user"
+        raise ValueError("Invalid username")
+    if len(cleaned) > 32 or not cleaned.isprintable() or any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise ValueError("Invalid username")
+    return cleaned
+
+
+def normalize_theme(value: str) -> str:
+    cleaned = value.strip().lower()
+    if cleaned not in VALID_THEMES:
+        raise ValueError("Invalid theme")
+    return cleaned
 
 
 def password_hash(password: str) -> str:
@@ -85,18 +109,34 @@ class Credentials(BaseModel):
 
 class Registration(Credentials):
     password: str = Field(min_length=8, max_length=128)
+    username: str | None = Field(default=None, max_length=64)
+
+    @field_validator("username")
+    @classmethod
+    def valid_username(cls, value):
+        if value is None or not value.strip():
+            return None
+        return normalize_username(value)
 
 
 @dataclass(frozen=True)
 class Principal:
     id: UUID
     email: str
+    username: str
     role: str
+    theme_preference: str
     session_id: UUID
 
 
 def user_json(user):
-    return {"id": str(user["id"]), "email": user["email_normalized"], "role": user["role"]}
+    return {
+        "id": str(user["id"]),
+        "email": user["email_normalized"],
+        "username": user["username"],
+        "role": user["role"],
+        "theme_preference": user["theme_preference"],
+    }
 
 
 def check_origin(request: Request) -> None:
@@ -116,7 +156,7 @@ def current_user(request: Request) -> Principal:
         raise HTTPException(401, "Login required")
     with connect() as connection:
         row = connection.execute(
-            """SELECT u.id, u.email_normalized, u.role, s.id AS session_id
+            """SELECT u.id, u.email_normalized, u.username, u.role, u.theme_preference, s.id AS session_id
             FROM sessions s JOIN users u ON u.id=s.user_id
             WHERE s.token_hash=%s AND s.revoked_at IS NULL
             AND s.expires_at>clock_timestamp() AND u.disabled_at IS NULL""",
@@ -125,7 +165,14 @@ def current_user(request: Request) -> Principal:
         maintenance.ensure_open()
     if row is None:
         raise HTTPException(401, "Login required")
-    return Principal(row["id"], row["email_normalized"], row["role"], row["session_id"])
+    return Principal(
+        row["id"],
+        row["email_normalized"],
+        row["username"],
+        row["role"],
+        row["theme_preference"],
+        row["session_id"],
+    )
 
 
 def mutation_user(request: Request, user: Principal = Depends(current_user)) -> Principal:
@@ -155,10 +202,30 @@ def record_limit(connection, keys):
     rate_limit.record_sliding_failure(connection, keys, block_seconds=setting("AUTH_BLOCK_SECONDS", 900))
 
 
+def issue_session(connection, user_id, request: Request, response: Response) -> str:
+    token = secrets.token_urlsafe(32)
+    expires = datetime.now(timezone.utc) + timedelta(seconds=setting("AUTH_SESSION_SECONDS", 28800))
+    old = request.cookies.get(COOKIE_NAME)
+    if old:
+        connection.execute("UPDATE sessions SET revoked_at=now() WHERE token_hash=%s AND revoked_at IS NULL", (digest(old),))
+    connection.execute("INSERT INTO sessions(user_id,token_hash,expires_at) VALUES (%s,%s,%s)", (user_id, digest(token), expires))
+    response.set_cookie(
+        COOKIE_NAME,
+        token,
+        httponly=True,
+        samesite="strict",
+        secure=os.getenv("AUTH_COOKIE_SECURE", "false").lower() == "true",
+        path="/",
+    )
+    response.headers["Cache-Control"] = "no-store"
+    return csrf_token(token)
+
+
 @router.post("/auth/register", status_code=201)
-def register(data: Registration, request: Request):
+def register(data: Registration, request: Request, response: Response):
     maintenance.ensure_open()
     check_origin(request)
+    username = normalize_username(data.username, fallback_email=data.email)
     keys = limit_keys(request, register=True)
     with connect() as connection:
         if not prepare_limits(connection, keys):
@@ -167,15 +234,16 @@ def register(data: Registration, request: Request):
         record_limit(connection, keys)
         hashed = password_hash(data.password)
         row = connection.execute(
-            """INSERT INTO users(email_normalized,password_hash,credits_available) VALUES (%s,%s,%s)
-            ON CONFLICT (email_normalized) DO NOTHING RETURNING id,email_normalized,role""",
-            (data.email, hashed, USER_CREDIT_LIMIT),
+            """INSERT INTO users(email_normalized,username,password_hash,credits_available) VALUES (%s,%s,%s,%s)
+            ON CONFLICT (email_normalized) DO NOTHING RETURNING id,email_normalized,username,role,theme_preference""",
+            (data.email, username, hashed, USER_CREDIT_LIMIT),
         ).fetchone()
         if row is None:
             maintenance.ensure_open()
             return JSONResponse({"detail": "Registration unavailable"}, status_code=409)
+        csrf = issue_session(connection, row["id"], request, response)
         maintenance.ensure_open()
-    return user_json(row)
+    return {"user": user_json(row), "csrf_token": csrf}
 
 
 @router.post("/auth/login")
@@ -200,29 +268,24 @@ def login(data: Credentials, request: Request, response: Response):
             "UPDATE auth_limits SET failure_count=0,blocked_until=NULL,window_started_at=now() WHERE scope=%s AND subject_hash=%s",
             ("login_account", digest(data.email)),
         )
-        token = secrets.token_urlsafe(32)
-        expires = datetime.now(timezone.utc) + timedelta(seconds=setting("AUTH_SESSION_SECONDS", 28800))
-        old = request.cookies.get(COOKIE_NAME)
-        if old:
-            connection.execute("UPDATE sessions SET revoked_at=now() WHERE token_hash=%s AND revoked_at IS NULL", (digest(old),))
-        connection.execute("INSERT INTO sessions(user_id,token_hash,expires_at) VALUES (%s,%s,%s)", (row["id"], digest(token), expires))
+        csrf = issue_session(connection, row["id"], request, response)
         maintenance.ensure_open()
-    response.set_cookie(
-        COOKIE_NAME,
-        token,
-        httponly=True,
-        samesite="strict",
-        secure=os.getenv("AUTH_COOKIE_SECURE", "false").lower() == "true",
-        path="/",
-    )
-    response.headers["Cache-Control"] = "no-store"
-    return {"user": user_json(row), "csrf_token": csrf_token(token)}
+    return {"user": user_json(row), "csrf_token": csrf}
 
 
 @router.get("/auth/me")
 def me(request: Request, response: Response, user: Principal = Depends(current_user)):
     response.headers["Cache-Control"] = "no-store"
-    return {"user": {"id": str(user.id), "email": user.email, "role": user.role}, "csrf_token": csrf_token(request.cookies[COOKIE_NAME])}
+    return {
+        "user": {
+            "id": str(user.id),
+            "email": user.email,
+            "username": user.username,
+            "role": user.role,
+            "theme_preference": user.theme_preference,
+        },
+        "csrf_token": csrf_token(request.cookies[COOKIE_NAME]),
+    }
 
 
 @router.post("/auth/logout", status_code=204)

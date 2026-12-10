@@ -10,6 +10,7 @@ import psycopg
 from starlette.concurrency import run_in_threadpool
 
 from app import maintenance
+from app.account import router as account_router
 from app.admin_routes import router as admin_router
 from app.auth import router as auth_router
 from app.cleanup_routes import router as cleanup_router
@@ -56,6 +57,7 @@ app = FastAPI(title="Video Summary App", docs_url=None, redoc_url=None, lifespan
 app.add_middleware(MaintenanceMiddleware)
 
 app.include_router(auth_router)
+app.include_router(account_router)
 app.include_router(public_config_router)
 app.include_router(input_router)
 app.include_router(task_router)

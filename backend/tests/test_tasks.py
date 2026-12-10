@@ -194,7 +194,7 @@ def test_http_private_list_quota_cancel_retry_csrf(db):
             assert (await c.get('/quota')).status_code==401
             data={'email':'taskowner@example.invalid','password':'Synthetic-test-only-42!'}
             registered=await c.post('/auth/register',json=data); assert registered.status_code==201
-            uid=registered.json()['id']; assert balance(db,uid)==1
+            uid=registered.json()['user']['id']; assert balance(db,uid)==1
             tid=task(db,uid);other=task(db,user(db))
             login=await c.post('/auth/login',json=data);csrf=login.json()['csrf_token']
             quota=await c.get('/quota');assert quota.status_code==200 and quota.json()['credits']==1

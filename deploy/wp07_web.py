@@ -14,6 +14,7 @@ class Proxy(http.server.SimpleHTTPRequestHandler):
     def do_GET(self):self.forward() if self.path.startswith('/api/') else super().do_GET()
     def do_HEAD(self):self.forward() if self.path.startswith('/api/') else super().do_HEAD()
     def do_POST(self):self.forward()
+    def do_PATCH(self):self.forward()
     def do_DELETE(self):self.forward()
 
     def wait_for_import_response(self, upstream, *, deadline=None):

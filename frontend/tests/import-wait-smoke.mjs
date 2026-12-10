@@ -21,7 +21,7 @@ state.hook = async (call, { json }) => {
 
 try {
   await browser.navigate()
-  await browser.login()
+  await browser.login('synthetic@example.invalid', { toTasks: false })
   await wait("document.querySelector('#processing-model')?.value === 'qwen3.8-omni-flash'")
   assert.deepEqual(await run("Array.from(document.querySelector('#processing-model').options, option => option.value)"),
     ['qwen3.8-omni-flash', 'deepseek-v4.1-flash'])

@@ -14,10 +14,29 @@ export function result(language='zh', note_style='detailed'){
  return {format:'markdown',language,note_style,markdown,subtitles:[]}
 }
 export async function fixture(root){
- const calls=[],state={logged:false,role:'USER',user:uid,hook:null,contentStatus:200,supportEmail:null,deepseekEnabled:false}
+ const calls=[],state={
+  logged:false,
+  role:'USER',
+  user:uid,
+  email:null,
+  username:null,
+  password:'synthetic-only-password',
+  theme_preference:'system',
+  existingEmails:new Set(['taken@example.invalid']),
+  deletedEmails:new Set(),
+  activeTaskBlocksDelete:false,
+  hook:null,
+  contentStatus:200,
+  supportEmail:null,
+  deepseekEnabled:false,
+ }
  const task=(id,status)=>({id,input_kind:'LOCAL',filename:id===tid?'synthetic.mp4':'state-'+status+'.mp4',status,submitted_at:new Date().toISOString(),started_at:status==='QUEUED'?null:new Date().toISOString(),finished_at:['QUEUED','PROCESSING'].includes(status)?null:new Date().toISOString(),retry_count:0,retry_allowed:status==='FAILED',cooldown_seconds:0,failure_category:status==='FAILED'?'INTERNAL':null,refund_status:status==='QUEUED'?'NOT_CHARGED':'CHARGED',api_fee_warning:false,processing_seconds:1,output_language:'zh',note_style:'detailed'})
  state.tasks=[task(tid,'SUCCEEDED'),task(uuid(2),'QUEUED'),task(uuid(3),'PROCESSING'),task(uuid(4),'FAILED'),task(uuid(5),'CANCELLED')]
- const session=()=>({user:{id:state.user,email:state.email||(state.role==='ADMIN'?'admin@example.invalid':'synthetic@example.invalid'),role:state.role},csrf_token:'synthetic-csrf-only'})
+ const session=()=>{
+  const email=state.email||(state.role==='ADMIN'?'admin@example.invalid':'synthetic@example.invalid')
+  const username=state.username||email.split('@')[0].slice(0,32)
+  return {user:{id:state.user,email,username,role:state.role,theme_preference:state.theme_preference},csrf_token:'synthetic-csrf-only'}
+ }
  const server=createServer(async(req,res)=>{
   const url=new URL(req.url,'http://localhost'),path=url.pathname
   const json=(v,status=200)=>{if(res.destroyed)return;res.writeHead(status,{'content-type':'application/json','cache-control':'no-store'});res.end(status===204?'':JSON.stringify(v))}
@@ -29,12 +48,74 @@ export async function fixture(root){
    if(path==='/api/config/public')return json({support_email:state.supportEmail,bilibili_import_enabled:true,default_model:'qwen3.8-omni-flash',
      available_models:state.deepseekEnabled?['qwen3.8-omni-flash','deepseek-v4.1-flash']:['qwen3.8-omni-flash']})
    if(path==='/api/health/live')return json({status:'alive'})
-   if(path==='/api/auth/login'){res.setHeader('Set-Cookie','wp05session=synthetic; HttpOnly; SameSite=Lax; Path=/');state.logged=true;state.email=body.email;state.role=body.email?.startsWith('admin')?'ADMIN':'USER';state.user=body.email?.startsWith('second')?uuid(12):state.role==='ADMIN'?aid:uid;return json(session())}
+   if(path==='/api/auth/login'){
+    const targetEmail=String(body.email||'').trim().toLowerCase()
+    if(state.deletedEmails.has(targetEmail))return json({detail:'Email or password incorrect'},401)
+    if(state.email&&targetEmail===state.email&&body.password!==state.password)return json({detail:'Email or password incorrect'},401)
+    res.setHeader('Set-Cookie','wp05session=synthetic; HttpOnly; SameSite=Lax; Path=/')
+    state.logged=true
+    if(targetEmail!==state.email){
+     state.email=targetEmail
+     state.username=targetEmail.split('@')[0].slice(0,32)
+     state.password=body.password||'synthetic-only-password'
+     state.role=targetEmail.startsWith('admin')?'ADMIN':'USER'
+     state.user=targetEmail.startsWith('second')?uuid(12):state.role==='ADMIN'?aid:uid
+     state.theme_preference='system'
+    }
+    return json(session())
+   }
+   if(path==='/api/auth/register'){
+    const targetEmail=String(body.email||'').trim().toLowerCase()
+    if(state.existingEmails.has(targetEmail))return json({detail:'Registration unavailable'},409)
+    res.setHeader('Set-Cookie','wp05session=synthetic; HttpOnly; SameSite=Lax; Path=/')
+    state.logged=true
+    state.email=targetEmail
+    state.username=typeof body.username==='string'&&body.username.trim()?body.username.trim().slice(0,32):targetEmail.split('@')[0].slice(0,32)
+    state.password=body.password||'synthetic-only-password'
+    state.role='USER'
+    state.user=uuid(20)
+    state.theme_preference='system'
+    state.deletedEmails.delete(targetEmail)
+    return json(session(),201)
+   }
    if(path==='/api/auth/me')return json(state.logged?session():{},state.logged?200:401)
-   if(path==='/api/auth/register')return json({},201)
-   if(!state.logged)return json({},401)
+   if(!state.logged)return json({detail:'Login required'},401)
    if(req.method!=='GET'&&call.csrf!=='synthetic-csrf-only')return json({},403)
    if(path==='/api/auth/logout'){state.logged=false;return json({},204)}
+   if(path==='/api/account/username'&&req.method==='PATCH'){
+    const cleaned=String(body.username||'').trim()
+    if(!cleaned||cleaned.length>32)return json({detail:'Invalid username'},422)
+    state.username=cleaned
+    return json({user:session().user})
+   }
+   if(path==='/api/account/email'&&req.method==='PATCH'){
+    if(body.current_password!==state.password)return json({detail:'Current password incorrect'},401)
+    const nextEmail=String(body.email||'').trim().toLowerCase()
+    if(state.existingEmails.has(nextEmail))return json({detail:'Email already in use'},409)
+    state.email=nextEmail
+    return json({user:session().user})
+   }
+   if(path==='/api/account/password'&&req.method==='PATCH'){
+    if(body.current_password!==state.password)return json({detail:'Current password incorrect'},401)
+    if(!body.new_password||String(body.new_password).length<8)return json({detail:'Invalid request'},422)
+    state.password=body.new_password
+    return json({},204)
+   }
+   if(path==='/api/account/preferences'&&req.method==='PATCH'){
+    if(!['system','light','gray','black'].includes(body.theme_preference))return json({detail:'Invalid request'},422)
+    state.theme_preference=body.theme_preference
+    return json({user:session().user})
+   }
+   if(path==='/api/account'&&req.method==='DELETE'){
+    if(body.current_password!==state.password)return json({detail:'Current password incorrect'},401)
+    if(state.activeTaskBlocksDelete)return json({code:'ACTIVE_TASKS_EXIST'},409)
+    if(state.email)state.deletedEmails.add(state.email)
+    state.logged=false
+    state.email=null
+    state.username=null
+    state.theme_preference='system'
+    return json({},204)
+   }
    if(path==='/api/quota')return json(state.quota||{credits:state.role==='ADMIN'?null:1,unlimited:state.role==='ADMIN',recovery_seconds:null})
    if(path==='/api/tasks'){const q=url.searchParams.get('filename')?.trim().toLowerCase();let rows=state.tasks;if(q)rows=rows.filter(t=>(t.filename||'').toLowerCase().includes(q));const off=Number(url.searchParams.get('offset')||0),lim=Number(url.searchParams.get('limit')||50);return json(rows.slice(off,off+lim))}
    if(path==='/api/admin/tasks'){const q=url.searchParams.get('task_id')?.toLowerCase();let rows=state.tasks.map((t,i)=>({id:t.id,status:t.status,user_id:i===0?aid:uid,submitted_at:t.submitted_at,retry_count:0,quota_unlimited:i===0,credits_available:i===0?null:1}));if(q)rows=rows.filter(t=>t.id.toLowerCase().includes(q));rows=rows.slice(Number(url.searchParams.get('offset')||0),Number(url.searchParams.get('offset')||0)+Number(url.searchParams.get('limit')||50));return json(state.role==='ADMIN'?rows: {},state.role==='ADMIN'?200:403)}
@@ -78,6 +159,35 @@ export async function fixture(root){
   const input=(selector,value)=>run('(()=>{const e=document.querySelector('+JSON.stringify(selector)+');const proto=e.tagName==="SELECT"?HTMLSelectElement.prototype:e.tagName==="TEXTAREA"?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;Object.getOwnPropertyDescriptor(proto,"value").set.call(e,'+JSON.stringify(value)+');e.dispatchEvent(new Event(e.tagName==="SELECT"?"change":"input",{bubbles:true}))})()')
   await command('Page.enable');await command('Runtime.enable')
   await command('Page.addScriptToEvaluateOnNewDocument',{source:"window.__downloads=0;window.__alerts=0;window.alert=()=>window.__alerts++;window.confirm=()=>true;HTMLAnchorElement.prototype.click=function(){window.__downloads++};window.__clipboard=[];Object.defineProperty(navigator,'clipboard',{value:{writeText:async v=>window.__clipboard.push(v)},configurable:true})"})
-  return {state,calls,run,wait,click,input,command,events,origin,browser,close,get resources(){return {serverClosed:!server.listening,browserExited:child.exitCode!==null||child.signalCode!==null,profileRemoved:!existsSync(profile)}},async navigate(){await command('Page.navigate',{url:origin});await wait("document.querySelector('#email')&&!document.querySelector('.checking')")},async login(email='synthetic@example.invalid'){await input('#email',email);await input('#password','synthetic-only-password');await click('登录',"document.querySelector('form')");await wait("document.querySelector('[aria-labelledby=tasks-title]')")}}
+  return {
+   state,calls,run,wait,click,input,command,events,origin,browser,close,
+   get resources(){return {serverClosed:!server.listening,browserExited:child.exitCode!==null||child.signalCode!==null,profileRemoved:!existsSync(profile)}},
+   async navigate(){
+    await command('Page.navigate',{url:origin})
+    await wait("document.querySelector('#import-title')&&!document.querySelector('.account-guest-button')?.textContent.includes('正在确认')")
+   },
+   async login(email='synthetic@example.invalid',{toTasks=true,password='synthetic-only-password'}={}){
+    if(!await run("Boolean(document.querySelector('.auth-modal'))")){
+     await wait("Boolean(document.querySelector('.account-guest-button'))")
+     await run("document.querySelector('.account-guest-button').click()")
+    }
+    await wait("Boolean(document.querySelector('#auth-email'))")
+    await input('#auth-email',email)
+    await input('#auth-password',password)
+    await click('登录',"document.querySelector('.auth-modal form')")
+    await wait("Boolean(document.querySelector('.account-trigger'))")
+    if(toTasks){
+     await click('我的任务',"document.querySelector('.side-nav')")
+     await wait("Boolean(document.querySelector('[aria-labelledby=tasks-title]'))")
+    }
+   },
+   async logout(){
+    await wait("Boolean(document.querySelector('.account-trigger'))")
+    await run("document.querySelector('.account-trigger').click()")
+    await wait("Boolean(document.querySelector('.account-popover'))")
+    await click('退出登录',"document.querySelector('.account-popover')")
+    await wait("Boolean(document.querySelector('.account-guest-button'))")
+   },
+  }
  }catch(e){await close();throw e}
 }

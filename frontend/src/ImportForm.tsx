@@ -73,8 +73,8 @@ function parseBody(text: string): unknown {
   try { return JSON.parse(text) as unknown } catch { return null }
 }
 
-export default function ImportForm({ csrfToken, deepseekAvailable, bilibiliAvailable, onExpired, onImported, onViewTasks }: {
-  csrfToken: string; deepseekAvailable: boolean; bilibiliAvailable: boolean; onExpired: () => void; onImported?: () => void; onViewTasks?: () => void
+export default function ImportForm({ csrfToken, authenticated = true, deepseekAvailable, bilibiliAvailable, onRequireAuth, onExpired, onImported, onViewTasks }: {
+  csrfToken: string; authenticated?: boolean; deepseekAvailable: boolean; bilibiliAvailable: boolean; onRequireAuth?: () => void; onExpired: () => void; onImported?: () => void; onViewTasks?: () => void
 }) {
   const [source, setSource] = useState<Source>('local')
   const [model, setModel] = useState<Model>(QWEN_MODEL)
@@ -143,6 +143,10 @@ export default function ImportForm({ csrfToken, deepseekAvailable, bilibiliAvail
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
+    if (!authenticated) {
+      onRequireAuth?.()
+      return
+    }
     if (running.current) return
     setError('')
     setMessage('')
@@ -228,7 +232,7 @@ export default function ImportForm({ csrfToken, deepseekAvailable, bilibiliAvail
           <p className="import-description">支持本地文件或 Bilibili 链接，文件不超过 2 GB、2 小时。实际容器、编码和完整性由服务器校验，导入与排队不扣处理机会。</p>
         </div>
       </div>
-      <form className="import-layout" onSubmit={(event) => void submit(event)} aria-busy={busy}>
+      <form className="import-layout" noValidate={!authenticated} onSubmit={(event) => void submit(event)} aria-busy={busy}>
         <div className="import-main">
           <div className="form-card">
             <div className="card-step-header">

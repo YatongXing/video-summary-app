@@ -10,7 +10,7 @@
 | 因普通用户活动任务或额度受阻时有限越过队首 | 已批准 | [ADR-002](adr/ADR-002-conditional-bypass.md)；原排序键仍有效 |
 | 本地 API、数据库、队列、媒体、结果与日志 | 已采用 | 应用保留无内容的软件重建资料，外部副本按 [ADR-005](adr/ADR-005-cr-001-deletion-troubleshooting.md) 核实处置；外部服务用于千问/DeepSeek 推理与千问平台临时 OSS 音轨上传。 |
 | Qwen3.8-Omni-Flash（默认）与 DeepSeek-V4.1-Flash | 已部署 | 共用本地抽帧与异步 ASR 证据管线（全时长 SSE），音轨经千问平台临时 OSS（`oss://`）传输，无需自建阿里云私有 OSS 桶。 |
-| Python API/Worker、PostgreSQL 17、私有 RustFS 1.0.4 | 已部署 | [ADR-004](adr/ADR-004-approved-mvp-architecture-baseline.md)；数据库迁移至 `001`～`016`（`016_note_preferences.sql`）。 |
+| Python API/Worker、PostgreSQL 17、私有 RustFS 1.0.4 | 已部署 | [ADR-004](adr/ADR-004-approved-mvp-architecture-baseline.md)；数据库迁移至 `001`～`017`（`017_user_profile_and_theme.sql`）。 |
 | 输入容器为 MP4/MOV；视频 H.264/AVC，音轨若存在为 AAC/MP3 | 现行白名单 | 本地 2 小时 / 2 GB；Bilibili 独立音轨 64 MiB、结合画面 256 MiB。 |
 | URL 仅限 HTTPS Bilibili BV 播放页 | 已开放 | 隔离无网络下载器与受限出站白名单，参见 [Bilibili 导入与下载边界](#bilibili-导入与下载边界)。 |
 
@@ -40,13 +40,13 @@ API 与 Worker 共享单一后端代码库；`backend/app/` 按单向四层组�
 | 1. 基础设施与控制原语层 | `database`（统一连接与 `connect_maintenance` 有界超时）、`object_store` 与 `storage`（私有 S3/RustFS 客户端、版本化拦截与流式上传校验）、`control_plane`（无符号链接 JSON 读取与原子写入控制面）、`rate_limit`（PostgreSQL 事务级 `pg_advisory_xact_lock` 限流）、`task_locks`（稳定 inode `flock` 共享生产锁与独占清理锁、子进程 FD 继承）、`deletion_control`（独立删除意图 journal 与身份核验）、`deployment` 与 `maintenance`（数据库角色核验与维护门禁）。 |
 | 2. 纯契约、媒体执行与外部传输层 | `note_prompts`（4 种笔记风格、单语 Markdown 提示词与偏好校验）、`result_contract`（零 I/O `2.0` 单语笔记净化与 `.md` 导出渲染）、`media_exec` 与 `media` / `preprocess` / `bilibili_visual` / `subtitles`（受控 FFmpeg/FFprobe、安全 demuxer 白名单、数字静音判据、音轨压缩、视觉拼图采样与本地内嵌字幕提取）、`bilibili_evidence`（字幕解析与文稿转换）、`qianwen_temp_upload`（千问临时 OSS 音频直传）、`dashscope_transport`（DashScope HTTPS/SSE 有界读取、用量解析、取消/截止时间中断与笔记校验）、`qwen_adapter` / `deepseek_adapter` / `visual_summary` / `model_adapter`（模型推理与异步 ASR 适配）。 |
 | 3. 领域编排层 | `ingest`（本地与 Bilibili 流式暂存、笔记偏好校验及入库）、`tasks` 与 `queue`（状态机、额度扣退、重试冷却、FIFO 有限越过领取与租约心跳）、`processing`（Worker 尝试编排：源加载、分段证据准备、适配器调用、校验发布与计量）、`cleanup` 与 `cleanup_ops`（四态物理清理、逐资产核验、90 天脱敏审计与受控维护 CLI）。 |
-| 4. 路由与进程入口层 | `main`（ASGI 生命周期与路由装配）、`auth`（注册、会话与 CSRF）、`task_routes`（个人任务列表及按 `filename` 字面子串搜索、详情、取消与重试）、`results`（所有者 `2.0` Markdown 笔记、折叠字幕与 `.md` 导出）、`admin_routes`（管理员任务元数据分页、字面搜索及 `ANY(%s)` 批量聚合）、`cleanup_routes`（`DELETE /tasks/{task_id}`）、`retired_routes`（非现行关闭路径鉴权后返回 `410`）、`worker`（独立后台消费与清理轮询进程）。 |
+| 4. 路由与进程入口层 | `main`（ASGI 生命周期与路由装配）、`auth`（注册自动签发会话、登录、登出与 CSRF）、`account`（用户名、验密改邮箱/密码、主题偏好与验密硬删账户）、`task_routes`（个人任务列表及按 `filename` 字面子串搜索、详情、取消与重试）、`results`（所有者 `2.0` Markdown 笔记、折叠字幕与 `.md` 导出）、`admin_routes`（管理员任务元数据分页、字面搜索及 `ANY(%s)` 批量聚合）、`cleanup_routes`（`DELETE /tasks/{task_id}`）、`retired_routes`（非现行关闭路径鉴权后返回 `410`）、`worker`（独立后台消费与清理轮询进程）。 |
 
-前端 `frontend/src/` 提取公共模块 `api.ts`（同源 `/api` 请求与 CSRF 注入）、`format.ts`（模型标识、笔记语言/风格标签、五态标签与时长格式化）与零依赖纯 React 安全 Markdown 组件 `MarkdownNote.tsx`，由 `App.tsx`、`AppShell.tsx`（桌面端侧边栏应用框架、常驻挂载的导入/任务页面切换与服务连接状态）、`ImportForm.tsx`、`TaskPanel.tsx`（桌面端 CSS Grid 主从布局、300ms 防抖视频名搜索与按需 60 秒轮询）、`ResultPanel.tsx`、`AdminPanel.tsx`（仅手动刷新）、`TaskIdentifier.tsx` 和 `FeedbackFooter.tsx` 复用；界面图标使用 `lucide-react`（MIT），字体沿用中文桌面系统字体栈，不加载外部网络字体。
+前端 `frontend/src/` 提取公共模块 `api.ts`（同源 `/api` 请求与 CSRF 注入）、`theme.ts`（`system` / `light` / `gray` / `black` 主题解析与 `localStorage` 同步，配合 `index.html` 首屏防闪烁脚本）、`format.ts`（模型标识、笔记语言/风格标签、五态标签与时长格式化）与零依赖纯 React 安全 Markdown 组件 `MarkdownNote.tsx`，由 `App.tsx`（访客直达「导入视频」、未登录拦截弹窗与表单状态保留）、`AppShell.tsx`（桌面端侧边栏应用框架、左下角账户弹出菜单与设置入口）、`AuthModal.tsx`（登录/注册弹窗）、`SettingsModal.tsx`（Master-Detail「账户」「外观」设置弹窗）、`ImportForm.tsx`、`TaskPanel.tsx`（桌面端 CSS Grid 主从布局、300ms 防抖视频名搜索与按需 60 秒轮询）、`ResultPanel.tsx`、`AdminPanel.tsx`（仅手动刷新）、`TaskIdentifier.tsx` 和 `FeedbackFooter.tsx` 复用；界面图标使用 `lucide-react`（MIT），字体沿用中文桌面系统字体栈，不加载外部网络字体。
 
 ## 3. 核心数据与状态
 
-PostgreSQL 是账户、会话、任务、额度、尝试、资产、审计及删除作业的权威状态；迁移 ledger 为 `001`～`016`（`015_task_subtitles.sql` 新增 `tasks.subtitles`，`016_note_preferences.sql` 新增 `output_language`、`note_style` 与 `extra_prompt`）。
+PostgreSQL 是账户、会话、任务、额度、尝试、资产、审计及删除作业的权威状态；迁移 ledger 为 `001`～`017`（`015_task_subtitles.sql` 新增 `tasks.subtitles`，`016_note_preferences.sql` 新增 `output_language`、`note_style` 与 `extra_prompt`，`017_user_profile_and_theme.sql` 新增 `users.username` 默认回填触发器与 `users.theme_preference`）。
 
 用户界面仅展示 `Queued`、`Processing`、`Completed`（对应 `SUCCEEDED`）、`Failed`、`Cancelled`。已完成或已取消任务不得被迟到 Worker、取消或模型响应改写；删除栅栏优先于所有新内容生成。任务、资产及普通日志自任务创建起保留 30 天，删除审计自各事件起保留 90 天。
 

@@ -1,9 +1,11 @@
+import { useEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
-import { Database, ListChecks, LogOut, RefreshCw, Upload } from 'lucide-react'
+import { Database, ListChecks, LogIn, LogOut, RefreshCw, Settings, Upload } from 'lucide-react'
 import FeedbackFooter from './FeedbackFooter'
 
 export type WorkspaceView = 'import' | 'tasks' | 'metadata'
 export type Health = 'checking' | 'healthy' | 'unavailable'
+export type ShellUser = { id: string; email: string; username: string; role: string }
 
 const healthLabels: Record<Health, string> = {
   checking: '正在检查连接',
@@ -28,11 +30,62 @@ export function HealthStatus({ health, busy, onRecheck }: { health: Health; busy
 }
 
 export default function AppShell({
-  email, admin, view, onView, newTasks, busy, health, onRecheck, onLogout, supportEmail, children,
+  user,
+  checkingSession = false,
+  view,
+  onView,
+  newTasks,
+  busy,
+  health,
+  onRecheck,
+  onOpenAuth,
+  onOpenSettings,
+  onLogout,
+  supportEmail,
+  children,
 }: {
-  email: string; admin: boolean; view: WorkspaceView; onView: (view: WorkspaceView) => void; newTasks: boolean
-  busy: boolean; health: Health; onRecheck: () => void; onLogout: () => void; supportEmail: unknown; children: ReactNode
+  user: ShellUser | null
+  checkingSession?: boolean
+  view: WorkspaceView
+  onView: (view: WorkspaceView) => void
+  newTasks: boolean
+  busy: boolean
+  health: Health
+  onRecheck: () => void
+  onOpenAuth: () => void
+  onOpenSettings: () => void
+  onLogout: () => void
+  supportEmail: unknown
+  children: ReactNode
 }) {
+  const [menuOpen, setMenuOpen] = useState(false)
+  const accountWrapRef = useRef<HTMLDivElement>(null)
+  const admin = user?.role === 'ADMIN'
+
+  useEffect(() => {
+    if (!user) setMenuOpen(false)
+  }, [user])
+
+  useEffect(() => {
+    if (!menuOpen) return
+    const onPointerDown = (event: MouseEvent) => {
+      if (accountWrapRef.current && !accountWrapRef.current.contains(event.target as Node)) {
+        setMenuOpen(false)
+      }
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setMenuOpen(false)
+    }
+    document.addEventListener('mousedown', onPointerDown)
+    window.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown)
+      window.removeEventListener('keydown', onKeyDown)
+    }
+  }, [menuOpen])
+
+  const displayName = user ? (user.username || user.email) : ''
+
   return (
     <div className="app-shell">
       <aside className="sidebar">
@@ -55,12 +108,65 @@ export default function AppShell({
         <div className="sidebar-footer">
           <HealthStatus health={health} busy={busy} onRecheck={onRecheck} />
           <FeedbackFooter configured={supportEmail} />
-          <div className="account">
-            <div className="account-avatar" aria-hidden="true">{email.slice(0, 1).toUpperCase()}</div>
-            <div className="account-details"><strong title={email}>{email}</strong><span>{admin ? '管理员账户' : '个人账户'}</span></div>
-            <button type="button" className="icon-button" onClick={onLogout} disabled={busy} aria-label="退出登录" title="退出登录">
-              <LogOut size={16} aria-hidden="true" /><span className="logout-text">{busy ? '正在退出…' : '退出登录'}</span>
-            </button>
+          <div className="account-wrap" ref={accountWrapRef}>
+            {user ? (
+              <>
+                {menuOpen && (
+                  <div className="account-popover" role="menu" aria-label="账户菜单">
+                    <div className="account-popover-head">
+                      <strong title={displayName}>{displayName}</strong>
+                      <span title={user.email}>{user.email}</span>
+                    </div>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="account-popover-item"
+                      onClick={() => { setMenuOpen(false); onLogout() }}
+                      disabled={busy}
+                    >
+                      <LogOut size={15} aria-hidden="true" />
+                      <span>{busy ? '正在退出…' : '退出登录'}</span>
+                    </button>
+                  </div>
+                )}
+                <div className="account">
+                  <button
+                    type="button"
+                    className="account-trigger"
+                    aria-expanded={menuOpen}
+                    aria-haspopup="menu"
+                    onClick={() => setMenuOpen(value => !value)}
+                  >
+                    <div className="account-avatar" aria-hidden="true">{displayName.slice(0, 1).toUpperCase()}</div>
+                    <div className="account-details">
+                      <strong title={displayName}>{displayName}</strong>
+                      <span>{admin ? '管理员账户' : '个人账户'}</span>
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-button"
+                    onClick={() => { setMenuOpen(false); onOpenSettings() }}
+                    disabled={busy}
+                    aria-label="设置"
+                    title="设置"
+                  >
+                    <Settings size={16} aria-hidden="true" />
+                    <span className="logout-text">设置</span>
+                  </button>
+                </div>
+              </>
+            ) : (
+              <button
+                type="button"
+                className="account-guest-button"
+                onClick={onOpenAuth}
+                disabled={busy}
+              >
+                <LogIn size={16} aria-hidden="true" />
+                <span>{checkingSession ? '正在确认登录状态…' : '登录 / 注册'}</span>
+              </button>
+            )}
           </div>
         </div>
       </aside>
