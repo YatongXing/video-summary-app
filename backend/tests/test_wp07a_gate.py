@@ -218,7 +218,7 @@ def test_cleanup_late_close_does_not_commit_ack_or_completion(gated,monkeypatch,
 def test_bootstrap_rejects_identical_decoded_secrets(monkeypatch,tmp_path):
  from app.deployment import configuration
  monkeypatch.setenv('MAINTENANCE_GATE_REQUIRED','true')
- monkeypatch.setenv('WP07_NEW_INSTANCE','true')
+ monkeypatch.setenv('VSA_NEW_INSTANCE','true')
  monkeypatch.setenv('MODEL_CALLS_ENABLED','false')
  monkeypatch.setenv('DELETION_JOURNAL_DIR',str(tmp_path))
  for key,role,password in (

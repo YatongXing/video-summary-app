@@ -9,7 +9,7 @@ from threading import Event, Thread
 import time
 
 sys.path.insert(0, '/srv')
-from wp07_web import Proxy
+from web_proxy import Proxy
 
 received_cancel_test = Event()
 observed_disconnect = Event()

@@ -1,3 +1,6 @@
+x-labels: &labels
+  vsa.synthetic_only: "${VSA_SYNTHETIC_ONLY:-false}"
+
 x-app-build: &app-build
   context: ./backend
   target: runtime
@@ -27,9 +30,11 @@ x-app-volumes: &app-volumes
 
 x-bilibili-base: &bilibili-base
   image: ${VSA_BILIBILI_IMAGE:-video-summary-app-bilibili:local}
+  pull_policy: ${VSA_PULL_POLICY:-missing}
   build:
     context: .
-    dockerfile: deploy/Dockerfile.bilibili-standalone
+    dockerfile: deploy/bilibili/Dockerfile
+  labels: *labels
   read_only: true
   cap_drop: [ALL]
   security_opt: [no-new-privileges:true]
@@ -41,7 +46,10 @@ x-bilibili-base: &bilibili-base
 
 services:
   db:
-    image: postgres:17-alpine
+    image: ${VSA_DB_IMAGE:-postgres:17-alpine}
+    pull_policy: ${VSA_PULL_POLICY:-missing}
+    labels: *labels
+    restart: unless-stopped
     environment:
       POSTGRES_USER: vsa_init
       POSTGRES_PASSWORD: ${VSA_DB_INIT_PASSWORD:-vsa-local-init-secret-change-me}
@@ -56,7 +64,10 @@ services:
       retries: 20
 
   object-store:
-    image: rustfs/rustfs:1.0.4
+    image: ${VSA_OBJECT_STORE_IMAGE:-rustfs/rustfs:1.0.4}
+    pull_policy: ${VSA_PULL_POLICY:-missing}
+    labels: *labels
+    restart: unless-stopped
     environment:
       RUSTFS_ACCESS_KEY: ${VSA_OBJECT_ACCESS_KEY:-vsalocalobjectaccess}
       RUSTFS_SECRET_KEY: ${VSA_OBJECT_SECRET_KEY:-vsa-local-object-secret-change-me}
@@ -71,8 +82,10 @@ services:
       retries: 20
 
   volume-init:
-    image: ${VSA_APP_IMAGE:-video-summary-app-backend:local}
+    image: ${VSA_API_IMAGE:-${VSA_APP_IMAGE:-video-summary-app-backend:local}}
+    pull_policy: ${VSA_PULL_POLICY:-missing}
     build: *app-build
+    labels: *labels
     user: "0:0"
     networks: [private]
     volumes: *app-volumes
@@ -80,8 +93,10 @@ services:
     restart: "no"
 
   bootstrap:
-    image: ${VSA_APP_IMAGE:-video-summary-app-backend:local}
+    image: ${VSA_API_IMAGE:-${VSA_APP_IMAGE:-video-summary-app-backend:local}}
+    pull_policy: ${VSA_PULL_POLICY:-missing}
     build: *app-build
+    labels: *labels
     user: "10001:10001"
     networks: [private]
     volumes: *app-volumes
@@ -101,10 +116,36 @@ services:
         condition: service_completed_successfully
     restart: "no"
 
+  initialize:
+    image: ${VSA_API_IMAGE:-${VSA_APP_IMAGE:-video-summary-app-backend:local}}
+    pull_policy: ${VSA_PULL_POLICY:-missing}
+    build: *app-build
+    profiles: ["initialize"]
+    labels: *labels
+    user: "10001:10001"
+    networks: [private]
+    volumes: *app-volumes
+    environment:
+      <<: *runtime-env
+      VSA_NEW_INSTANCE: "true"
+      MODEL_CALLS_ENABLED: "false"
+      INITIAL_DATABASE_URL: postgresql://vsa_init:${VSA_DB_INIT_PASSWORD:-vsa-local-init-secret-change-me}@db:5432/${VSA_DB_NAME:-video_summary}
+      MAINTENANCE_DATABASE_URL: postgresql://vsa_maint:${VSA_DB_MAINT_PASSWORD:-vsa-local-maint-secret-change-me}@db:5432/${VSA_DB_NAME:-video_summary}
+      RUNTIME_DATABASE_URL: postgresql://vsa_runtime:${VSA_DB_RUNTIME_PASSWORD:-vsa-local-runtime-secret-change-me}@db:5432/${VSA_DB_NAME:-video_summary}
+    command: ["python", "-m", "app.deployment", "initialize"]
+    depends_on:
+      db:
+        condition: service_healthy
+      object-store:
+        condition: service_healthy
+    restart: "no"
+
   maintenance:
-    image: ${VSA_APP_IMAGE:-video-summary-app-backend:local}
+    image: ${VSA_API_IMAGE:-${VSA_APP_IMAGE:-video-summary-app-backend:local}}
+    pull_policy: ${VSA_PULL_POLICY:-missing}
     build: *app-build
     profiles: ["maintenance"]
+    labels: *labels
     user: "10001:10001"
     networks: [private]
     volumes: *app-volumes
@@ -115,6 +156,7 @@ services:
     depends_on:
       db:
         condition: service_healthy
+    restart: "no"
 
   bilibili-sockets:
     <<: *bilibili-base
@@ -131,6 +173,7 @@ services:
 
   bilibili-egress:
     <<: *bilibili-base
+    restart: unless-stopped
     command: ["/opt/bilibili/egress.py"]
     networks: [bilibili-public]
     volumes:
@@ -141,6 +184,7 @@ services:
 
   bilibili-downloader:
     <<: *bilibili-base
+    restart: unless-stopped
     network_mode: none
     volumes:
       - bilibili-work:/work
@@ -153,8 +197,11 @@ services:
         condition: service_started
 
   api:
-    image: ${VSA_APP_IMAGE:-video-summary-app-backend:local}
+    image: ${VSA_API_IMAGE:-${VSA_APP_IMAGE:-video-summary-app-backend:local}}
+    pull_policy: ${VSA_PULL_POLICY:-missing}
     build: *app-build
+    labels: *labels
+    restart: unless-stopped
     user: "10001:10001"
     networks: [private]
     volumes:
@@ -181,8 +228,11 @@ services:
       retries: 10
 
   worker:
-    image: ${VSA_APP_IMAGE:-video-summary-app-backend:local}
+    image: ${VSA_WORKER_IMAGE:-${VSA_APP_IMAGE:-video-summary-app-backend:local}}
+    pull_policy: ${VSA_PULL_POLICY:-missing}
     build: *app-build
+    labels: *labels
+    restart: unless-stopped
     user: "10001:10001"
     networks: [private]
     volumes: *app-volumes
@@ -208,30 +258,43 @@ services:
 
   web:
     image: ${VSA_WEB_IMAGE:-video-summary-app-web:local}
+    pull_policy: ${VSA_PULL_POLICY:-missing}
     build:
       context: .
-      dockerfile: deploy/Dockerfile.web-standalone
+      dockerfile: deploy/Dockerfile.web
+    labels: *labels
+    restart: unless-stopped
     user: "10001:10001"
     networks: [private]
     ports:
       - "127.0.0.1:${APP_PORT:-8080}:8080"
     environment:
-      WP07_API_UPSTREAM: http://api:8000
+      API_UPSTREAM: http://api:8000
     depends_on:
       api:
         condition: service_healthy
 
 volumes:
   postgres-data:
+    labels: *labels
   object-data:
+    labels: *labels
   deletion-control:
+    labels: *labels
   input-staging:
+    labels: *labels
   processing-work:
+    labels: *labels
   bilibili-api:
+    labels: *labels
   bilibili-egress:
+    labels: *labels
   bilibili-work:
+    labels: *labels
 
 networks:
   private:
+    labels: *labels
   bilibili-public:
+    labels: *labels
     driver: bridge

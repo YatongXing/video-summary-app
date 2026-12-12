@@ -14,7 +14,7 @@
 
 使用根目录 `docker-compose.yml` 一键部署时，只需在根目录 `.env` 填入按量 `DASHSCOPE_API_KEY` 即可自动启用真实千问与 DeepSeek（如仅需启用 Qwen，可设 `DEEPSEEK_ENABLED=false`；默认 `WORKER_PROCESSOR_MODE=auto` 与 `MODEL_CALLS_ENABLED=auto` 会根据是否存在 `DASHSCOPE_API_KEY` 自动切换离线/真实模型模式）。
 
-若使用 `deploy/` 下的严格叠加配置（如正式实例 `vsa-local`），仍按 `deploy/compose.s3-12.yaml` 显式设置 `WORKER_PROCESSOR_MODE=qwen` 与 `MODEL_CALLS_ENABLED=true`：
+正式实例 `vsa-local` 共用同一 `docker-compose.yml`，在仓库外私密 `vsa-local.env` 中显式固定 `WORKER_PROCESSOR_MODE=qwen`、`MODEL_CALLS_ENABLED=true` 与 `DEEPSEEK_ENABLED=true`：
 
 ~~~dotenv
 DASHSCOPE_API_KEY=

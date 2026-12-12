@@ -5,4 +5,4 @@
 !frontend/tsconfig.json
 !frontend/vite.config.ts
 !frontend/src/**
-!deploy/wp07_web.py
+!deploy/web_proxy.py

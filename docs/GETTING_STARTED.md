@@ -8,7 +8,7 @@
 
 执行 `docker compose up -d --build` 后，Compose 会按依赖顺序自动完成以下工作（与严格生产部署保持相同的三角色数据库隔离、独立删除控制与维护门禁）：
 
-1. **多阶段构建**：`web` 通过 [Dockerfile.web-standalone](../deploy/Dockerfile.web-standalone) 在容器内用 Node 22 编译前端静态产物，再交给 UID `10001` 的轻量 Python 同源代理服务；`bilibili-*` 通过 [Dockerfile.bilibili-standalone](../deploy/Dockerfile.bilibili-standalone) 构建无网络隔离下载器与受限出站服务。
+1. **多阶段构建**：`web` 通过 [Dockerfile.web](../deploy/Dockerfile.web) 在容器内用 Node 22 编译前端静态产物，再交给 UID `10001` 的轻量 Python 同源代理服务（[web_proxy.py](../deploy/web_proxy.py)）；`bilibili-*` 通过 [Dockerfile](../deploy/bilibili/Dockerfile) 构建无网络隔离下载器与受限出站服务。
 2. **基础设施就绪**：拉起 `db`（PostgreSQL 17）与 `object-store`（RustFS 1.0.4）并等待健康检查通过。
 3. **幂等初始化（`bootstrap`）**：
    - 首次启动空实例时，自动创建 RustFS 存储桶、创建 `vsa_maint` 与无特权 `vsa_runtime` 角色、按序应用全部 SQL 迁移、初始化独立 `deletion_control` 身份，并将维护门禁设为 `OPEN`。

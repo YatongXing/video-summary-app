@@ -14,7 +14,7 @@ from psycopg.rows import dict_row
 def _validate_dsn_and_root(*, require_new_instance_flag: bool, require_empty_root: bool):
     if os.getenv('MAINTENANCE_GATE_REQUIRED') != 'true':
         raise ValueError('NEW_INSTANCE_AND_GATE_REQUIRED')
-    if require_new_instance_flag and os.getenv('WP07_NEW_INSTANCE') != 'true':
+    if require_new_instance_flag and (os.getenv('VSA_NEW_INSTANCE') != 'true' and os.getenv('WP07_NEW_INSTANCE') != 'true'):
         raise ValueError('NEW_INSTANCE_AND_GATE_REQUIRED')
     if os.getenv('MODEL_CALLS_ENABLED','false') != 'false':
         raise ValueError('OFFLINE_REQUIRED')

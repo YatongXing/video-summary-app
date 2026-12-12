@@ -102,7 +102,7 @@ PostgreSQL 是账户、会话、任务、额度、尝试、资产、审计及删
 
 ## 7. 本机部署安全
 
-正式实例 `vsa-local`（通过 `deploy/compose.wp07.yaml` 等叠加配方）与根目录一键部署（`docker-compose.yml`）共同遵守以下隔离边界：Web 仅绑定 IPv4 回环端口，API、Worker、PostgreSQL 17 和 RustFS 在内部私网通信；Web、API、Worker 与 Bilibili 下载器均以非 root UID `10001` 运行，普通服务无 Docker socket；`DASHSCOPE_API_KEY` 仅传给 Worker（API 仅通过布尔标志感知配置状态）；初始化、维护 owner 与 runtime 使用独立数据库凭据。其中一键部署通过幂等 `python -m app.deployment bootstrap` 自动完成新实例建库、迁移与首次开门（并保持既有门禁状态不被重启覆盖）。
+正式实例 `vsa-local` 与全新一键部署共用根目录唯一权威编排 [docker-compose.yml](../docker-compose.yml)（`vsa-local` 额外通过仓库外私密 `vsa-local.env` 与 `vsa-local.volumes.yaml` 锁定既有持久卷与镜像标签），共同遵守以下隔离边界：Web 仅绑定 IPv4 回环端口，API、Worker、PostgreSQL 17 和 RustFS 在内部私网通信；Web、API、Worker 与 Bilibili 下载器均以非 root UID `10001` 运行，普通服务无 Docker socket；`DASHSCOPE_API_KEY` 仅传给 Worker（API 仅通过布尔标志感知配置状态）；初始化、维护 owner 与 runtime 使用独立数据库凭据。其中一键部署通过幂等 `python -m app.deployment bootstrap` 自动完成新实例建库、迁移与首次开门（并保持既有门禁状态不被重启覆盖）。
 
 严格部署启用维护门禁（`MAINTENANCE_GATE_REQUIRED=true`）：控制异常或 `CLOSED` 时拒绝业务读写与就绪检查（`/api/health/ready` 返回 `503`，`/api/health/live` 保留 `200` 诊断）；仅受信维护 CLI（`app.maintenance close/open`、`app.cleanup_ops health`）可校验数据库 owner 身份并切换门禁或排查 `cleanup_alerts`。
 

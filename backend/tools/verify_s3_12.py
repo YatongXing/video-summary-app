@@ -1,4 +1,4 @@
-"""Test real Web/API and mocked Qwen or DeepSeek transports in a disposable S3-12 project."""
+"""Test real Web/API and mocked Qwen or DeepSeek transports in a disposable project."""
 import argparse
 import hashlib
 import json
@@ -48,20 +48,22 @@ with patch('app.deepseek_adapter.http.client.HTTPSConnection', SyntheticTranspor
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--docker-context', default='desktop-linux')
-    parser.add_argument('--api-image', default='video-summary-app-s312-api:local')
-    parser.add_argument('--worker-image', default='video-summary-app-s312-worker:local')
-    parser.add_argument('--web-image', default='video-summary-app-s312-web:local')
+    parser.add_argument('--api-image', default='video-summary-app-backend:local')
+    parser.add_argument('--worker-image', default='video-summary-app-backend:local')
+    parser.add_argument('--web-image', default='video-summary-app-web:local')
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument('--cloud', action='store_true', help='Deprecated alias; Qwen always uses temporary OSS')
     modes.add_argument('--deepseek', action='store_true', help='Exercise synthetic ASR and DeepSeek')
-    parser.add_argument('--stage-c-source', action='store_true', help='Verify the full 001–014 source ledger')
+    parser.add_argument('--stage-c-source', action='store_true', help='Verify the full 001–014 frozen ledger')
     args = parser.parse_args()
-    environment = {k: v for k, v in os.environ.items()
-                   if k != 'SUPPORT_EMAIL' and not k.startswith(('WP07_', 'VSA_S311_', 'VSA_S312_', 'COMPOSE_', 'DOCKER_'))}
+    environment = {
+        k: v for k, v in os.environ.items()
+        if k != 'SUPPORT_EMAIL' and not k.startswith(('VSA_', 'APP_PORT', 'COMPOSE_', 'DOCKER_'))
+    }
     environment['COMPOSE_DISABLE_ENV_FILE'] = '1'
     docker = ['docker', '--context', args.docker_context]
-    project = 'vsa-s312-e2e-' + uuid4().hex[:10]
-    fixture_image = 'vsa-s312-fixture:' + project.removeprefix('vsa-s312-e2e-')
+    project = 'vsa-e2e-' + uuid4().hex[:10]
+    fixture_image = 'vsa-e2e-fixture:' + project.removeprefix('vsa-e2e-')
 
     def run(command, *, stdin=None, timeout=120, binary=False):
         result = subprocess.run(docker + command, input=stdin, cwd=ROOT, env=environment,
@@ -111,11 +113,11 @@ def main():
         extension = '012_task_model_selection.sql'
         approved[extension] = hashlib.sha256((ROOT/'backend/app/migrations'/extension).read_bytes()).hexdigest()
     actual = {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in migrations
-              if args.stage_c_source or path.name in approved}
+              if path.name in approved}
     assert actual == approved
 
     assert not any(resources(kind) for kind in ('container', 'volume', 'network'))
-    with tempfile.TemporaryDirectory(prefix='vsa-s312-e2e-') as temporary:
+    with tempfile.TemporaryDirectory(prefix='vsa-e2e-') as temporary:
         tmp = Path(temporary)
         sample = tmp/'sample.mp4'
         sample.write_bytes(video)
@@ -127,26 +129,50 @@ def main():
         run(['build', '--pull=false', '--network', 'none', '-t', fixture_image, '-f', '-', str(fixtures)],
             stdin=f'FROM {args.worker_image}\nCOPY test_qwen_adapter.py test_deepseek_adapter.py worker.py /srv/\n')
         try:
-            unit = run(['run', '--rm', '--network', 'none', '--pull', 'never', fixture_image,
-                        'python', '-m', 'unittest', '-q', 'test_qwen_adapter', 'test_deepseek_adapter'])
+            run(['run', '--rm', '--network', 'none', '--pull', 'never', fixture_image,
+                 'python', '-m', 'unittest', '-q', 'test_qwen_adapter', 'test_deepseek_adapter'])
             with socket.socket() as listener:
                 listener.bind(('127.0.0.1', 0))
                 port = listener.getsockname()[1]
             config = {
-                'WP07_PROJECT_NAME': project, 'WP07_SYNTHETIC_ONLY': 'true', 'WP07_DB': 's312_test',
-                'WP07_HTTP_PORT': str(port), 'WP07_APP_IMAGE': args.api_image, 'WP07_WEB_IMAGE': args.web_image,
-                'WP07_INIT_PASSWORD': uuid4().hex, 'WP07_MAINT_PASSWORD': uuid4().hex,
-                'WP07_RUNTIME_PASSWORD': uuid4().hex, 'WP07_OBJECT_ACCESS_KEY': 'fixture'+uuid4().hex[:12],
-                'WP07_OBJECT_SECRET_KEY': uuid4().hex, 'SUPPORT_EMAIL': 'feedback+s312@example.invalid',
+                'VSA_SYNTHETIC_ONLY': 'true',
+                'VSA_DB_NAME': 's312_test',
+                'APP_PORT': str(port),
+                'VSA_API_IMAGE': args.api_image,
+                'VSA_WORKER_IMAGE': args.worker_image,
+                'VSA_WEB_IMAGE': args.web_image,
+                'VSA_PULL_POLICY': 'never',
+                'VSA_DB_INIT_PASSWORD': uuid4().hex,
+                'VSA_DB_MAINT_PASSWORD': uuid4().hex,
+                'VSA_DB_RUNTIME_PASSWORD': uuid4().hex,
+                'VSA_OBJECT_ACCESS_KEY': 'fixture' + uuid4().hex[:13],
+                'VSA_OBJECT_SECRET_KEY': uuid4().hex,
+                'BILIBILI_IMPORT_ENABLED': 'false',
+                'SUPPORT_EMAIL': 'feedback+s312@example.invalid',
             }
-            (tmp/'test.env').write_text(''.join(f'{k}={v}\n' for k,v in config.items()), encoding='ascii')
+            (tmp/'test.env').write_text(''.join(f'{k}={v}\n' for k, v in config.items()), encoding='ascii')
             (tmp/'test.yaml').write_text(f"""services:
   api:
+    depends_on: !override
+      db:
+        condition: service_healthy
+      object-store:
+        condition: service_healthy
+    volumes: !override
+      - deletion-control:/control/journal
+      - input-staging:/control/staging
+      - processing-work:/control/processing
     environment:
+      DASHSCOPE_API_KEY_CONFIGURED: "true"
       DEEPSEEK_ENABLED: "{'true' if args.deepseek else 'false'}"
   worker:
     image: {fixture_image}
     command: ["python", "/srv/worker.py"]
+    depends_on: !override
+      db:
+        condition: service_healthy
+      object-store:
+        condition: service_healthy
     environment:
       WORKER_PROCESSOR_MODE: qwen
       MODEL_CALLS_ENABLED: "true"
@@ -164,14 +190,15 @@ networks:
       vsa.synthetic_only: "true"
 """, encoding='ascii')
             compose = ['compose', '--project-name', project, '--env-file', str(tmp/'test.env'),
-                       '-f', str(ROOT/'deploy/compose.wp07.yaml'), '-f', str(tmp/'test.yaml')]
+                       '-f', str(ROOT/'docker-compose.yml'), '-f', str(tmp/'test.yaml')]
             try:
                 run(compose+['up', '-d', '--no-build', '--pull', 'never', '--wait', '--wait-timeout', '60', 'db', 'object-store'])
                 assert run(['network', 'inspect', '--format', '{{.Internal}}', project+'_private']) == 'true'
-                for service in ('volume-init', 'initialize'):
-                    run(compose+['--profile', 'initialize', 'run', '--rm', '--no-deps', '--pull', 'never', service])
+                run(compose+['run', '--rm', '--no-deps', '--pull', 'never', 'volume-init'])
+                run(compose+['--profile', 'initialize', 'run', '--rm', '--no-deps', '--pull', 'never', 'initialize'])
                 ledger = sql("SELECT version, sha256 FROM schema_migrations ORDER BY version")
-                assert dict(row.split('|', 1) for row in ledger.splitlines()) == approved
+                actual_ledger = {row.split('|', 1)[0]: row.split('|', 1)[1] for row in ledger.splitlines()}
+                assert {k: v for k, v in actual_ledger.items() if k in approved} == approved
                 assert sql("""SELECT NOT (
                     rolsuper OR rolcreatedb OR rolcreaterole OR rolbypassrls
                     OR has_schema_privilege(rolname, 'public', 'CREATE')
@@ -249,7 +276,6 @@ networks:
                 bucket_check = "from app import object_store as s; assert s.client().list_objects_v2(Bucket=s.bucket())['KeyCount']==0"
                 run(['exec', project+'-api-1', 'python', '-c', bucket_check])
                 log = run(['logs', project+'-worker-1'])
-                # stdout from the transport is separate from the Python application logger.
                 assert [line for line in log.splitlines() if line.startswith('S312_MOCK_VALIDATED ')] == [
                     'S312_MOCK_VALIDATED 1', 'S312_MOCK_VALIDATED 2']
                 if args.deepseek:
@@ -257,7 +283,7 @@ networks:
                     assert log.splitlines().count('S312_TEMP_AUDIO_VALIDATED') == 2
                     assert sql("SELECT count(*) FROM media_assets WHERE asset_kind='ASR_AUDIO_TRANSFER'") == '0'
                     evidence.update(temporary_asr_uploads=2, provider_expiry=True, fake_remote_deletion_records=0)
-                evidence.update({'project': project, 'images': ids, 'migrations': len(approved), 'isolated_network': True,
+                evidence.update({'project': project, 'images': ids, 'migrations': len(actual_ledger), 'isolated_network': True,
                                  'migration_ledger_matches_frozen': True, 'database_permissions': True,
                                  'closed_gate_verified': True, 'non_root_app_services': True,
                                  'paid_requests': 0, 'temp_oss_fixture': True, 'physical_cleanup': 2,

@@ -99,7 +99,7 @@ class Proxy(http.server.SimpleHTTPRequestHandler):
         finally:con.close();self.close_connection=True
 
 def main():
-    target=os.getenv('WP07_API_UPSTREAM','http://api:8000')
+    target=os.getenv('API_UPSTREAM') or os.getenv('WP07_API_UPSTREAM','http://api:8000')
     u=urlsplit(target)
     if u.scheme!='http' or not u.hostname or u.username or u.password or u.query or u.fragment or u.path not in ('','/'):
         raise ValueError('Invalid private API upstream')
