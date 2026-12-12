@@ -8,11 +8,11 @@
 
 - **Compose 与环境**：显式指定 `--context desktop-linux`、项目 `vsa-local`、`COMPOSE_DISABLE_ENV_FILE=1` 与仓库外私密配置，按顺序加载 `compose.wp07.yaml`、`compose.s3-12.yaml`、`compose.stage-c.yaml` 及发布叠加配置。`DASHSCOPE_API_KEY` 仅传给 Worker；`SUPPORT_EMAIL`（留空则隐藏页脚链接）与 `DEEPSEEK_ENABLED` 注入 API/Worker。
 - **当前上线版本**：
-  - `api`：`vsa-main-c120-api:lang-018-20261211`（`sha256:e1954463…`）、`web`：`vsa-main-c120-web:lang-018-20261211`（`sha256:c1fd9f55…`）（叠加 `release/lang-018-2026-12-11/compose.lang-018.yaml`，含设置「体验 / Experience」分组与「语言 / Language」全界面中英切换、访客快捷语言切换、注册语言继承、导入输出语言联动与迁移 `018`）
-  - `worker`：`vsa-main-c120-worker:qwen-align-20261202-r2`
+  - `api`：`vsa-main-c120-api:startup-refactor-20261212`（`sha256:3f54faa8…`）、`worker`：`vsa-main-c120-worker:startup-refactor-20261212`（`sha256:3509cba5…`）（叠加 `release/startup-refactor-2026-12-12/compose.startup-refactor.yaml`，包含幂等 `app.deployment bootstrap` 与 `auto` 模型模式支持；`vsa-local` 仍保留显式 `qwen` 与维护门禁配置）
+  - `web`：`vsa-main-c120-web:lang-018-20261211`（`sha256:c1fd9f55…`）（叠加 `release/lang-018-2026-12-11/compose.lang-018.yaml`，含设置「体验 / Experience」分组与「语言 / Language」全界面中英切换、访客快捷语言切换、注册语言继承、导入输出语言联动与迁移 `018`）
   - `bilibili-downloader` / `bilibili-egress` / `bilibili-sockets`：`vsa-stage-c-014-downloader:fix-20261202`（自动提升合规 443 `backupUrl`）
 - **保留回退基线**：
-  - `vsa-main-c120-api:multi-account-20261210`（`sha256:ce69a98d…`）、`vsa-main-c120-web:multi-account-20261210`（`sha256:87686252…`）（`api` / `web` 最近可用回退版，与 `001`～`018` 数据库账本兼容；`018` 仅新增带默认 `'zh'` 的 `language_preference` 列）
+  - `vsa-main-c120-api:lang-018-20261211`（`sha256:e1954463…`）、`vsa-main-c120-web:lang-018-20261211`（`sha256:c1fd9f55…`）及 `multi-account-20261210`（与 `001`～`018` 数据库账本兼容）
   - `vsa-main-c120-worker:qwen-align-20261202-r2` / `notes-016-20261202`
   - `vsa-stage-c-014-downloader:fix-20261202` / `fix-20261201`
   - 资源淘汰与清理审批遵循[本机部署资源保留与退役](../AGENTS.md#本机部署资源保留与退役)。
