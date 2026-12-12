@@ -12,7 +12,9 @@
 
 ## 配置方法
 
-仅需在项目配置中填写按量 `DASHSCOPE_API_KEY`（并确保 `WORKER_PROCESSOR_MODE=qwen`、`MODEL_CALLS_ENABLED=true`）：
+使用根目录 `docker-compose.yml` 一键部署时，只需在根目录 `.env` 填入按量 `DASHSCOPE_API_KEY` 即可自动启用真实千问与 DeepSeek（如仅需启用 Qwen，可设 `DEEPSEEK_ENABLED=false`；默认 `WORKER_PROCESSOR_MODE=auto` 与 `MODEL_CALLS_ENABLED=auto` 会根据是否存在 `DASHSCOPE_API_KEY` 自动切换离线/真实模型模式）。
+
+若使用 `deploy/` 下的严格叠加配置（如正式实例 `vsa-local`），仍按 `deploy/compose.s3-12.yaml` 显式设置 `WORKER_PROCESSOR_MODE=qwen` 与 `MODEL_CALLS_ENABLED=true`：
 
 ~~~dotenv
 DASHSCOPE_API_KEY=
@@ -20,4 +22,4 @@ DASHSCOPE_BASE_URL=https://maas.qianwenaiapi.com/compatible-mode/v1
 QWEN_MODEL=qwen3.8-omni-flash
 ~~~
 
-入口和就绪检查见[本机运维](../../deploy/README.md)。
+一键部署操作见[从这里开始](../GETTING_STARTED.md)，正式实例入口和就绪检查见[本机运维](../../deploy/README.md)。

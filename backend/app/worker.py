@@ -265,8 +265,18 @@ def main() -> int:
 
 
 def _configured_processor():
-    mode = os.getenv('WORKER_PROCESSOR_MODE', 'disabled')
-    enabled = os.getenv('MODEL_CALLS_ENABLED', 'false').lower()
+    mode = os.getenv('WORKER_PROCESSOR_MODE', 'disabled').strip().lower()
+    enabled = os.getenv('MODEL_CALLS_ENABLED', 'false').strip().lower()
+    if mode == 'auto':
+        if enabled == 'auto':
+            has_key = bool(os.getenv('DASHSCOPE_API_KEY', '').strip())
+            mode, enabled = ('qwen', 'true') if has_key else ('offline', 'false')
+        elif enabled == 'false':
+            mode = 'offline'
+        elif enabled == 'true':
+            mode = 'qwen'
+        else:
+            raise ValueError('Model mode and external-call setting do not match')
     if mode == 'disabled' and enabled == 'false':
         return None
     from app.pipeline import run_pipeline

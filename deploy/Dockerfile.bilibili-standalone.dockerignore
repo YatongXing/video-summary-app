@@ -1,0 +1,6 @@
+**
+!backend/app/bilibili_evidence.py
+!deploy/bilibili/requirements.txt
+!deploy/bilibili/egress.py
+!deploy/bilibili/extract.py
+!deploy/bilibili/runner.py

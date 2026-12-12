@@ -496,9 +496,10 @@ def _enrich_evidence(
     prepared,
 ):
     from app.deepseek_adapter import ASR_SECONDS, DeepSeekModelAdapter
+    from app.model_selection import model_calls_enabled
 
     if (kind == AUDIO or (visual_bilibili and visual_audio is not None)) and not request.transcript:
-        if os.getenv("MODEL_CALLS_ENABLED", "false") != "true":
+        if not model_calls_enabled():
             raise AdapterError("unavailable")
         # Both summary models share the existing file-transcription service.
         asr = adapter if evidence_adapter else DeepSeekModelAdapter(os.environ["DASHSCOPE_API_KEY"].strip())

@@ -1,0 +1,8 @@
+**
+!frontend/index.html
+!frontend/package.json
+!frontend/package-lock.json
+!frontend/tsconfig.json
+!frontend/vite.config.ts
+!frontend/src/**
+!deploy/wp07_web.py

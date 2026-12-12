@@ -1,54 +1,89 @@
 # 依赖安装与自检
 
-以下步骤适用于 Windows 和 PowerShell。先按路线准备工具，再回到[从这里开始](GETTING_STARTED.md)创建实例。
+以下步骤适用于 **Windows / macOS / Linux**。一键部署只需安装 Docker 与浏览器；只有修改前端源码或运行开发者隔离验收脚本时，才需要额外的本机工具。
 
-| 工具 | 从源码部署 | Docker 部署 | 用途 |
+| 工具 | Docker 一键部署 | 本地开发（前端热重载） | 用途 |
 | --- | --- | --- | --- |
-| Docker Desktop（Linux 容器）和 Compose v2 | 必需 | 必需 | 构建或加载镜像，运行 Web、API、Worker、PostgreSQL 与对象存储。 |
-| Edge 或 Chrome | 使用网页；源码浏览器验收也需要 | 使用网页 | 登录、上传和查看结果。Windows 自带的 Edge 即可。 |
-| Node.js 22.12 或更高的 22.x，含 npm | 在宿主机构建前端时需要 | 容器构建或使用预构建镜像时可省略 | 按锁文件安装前端依赖（React 19、`lucide-react`（MIT）图标库与 Vite/TypeScript 工具链），将前端编译成静态文件；运行时不依赖外部字体 CDN。 |
-| Python 3.11 | 运行源码隔离验收脚本时需要 | 可省略 | 在宿主机编排构建和验收；API 与 Worker 的 Python 由镜像提供。 |
-| Git | 用 Git 克隆时需要 | 用 Git 克隆时需要 | 下载 Release 源码 ZIP 并解压可省略。 |
+| Docker & Compose v2 | 必需 | 必需 | 自动构建镜像并运行 Web、API、Worker、Bilibili 隔离下载器、PostgreSQL 17 与 RustFS。 |
+| 现代浏览器（Chrome / Edge / Safari / Firefox） | 必需 | 必需 | 访问应用页面；运行前端浏览器冒烟测试需要 Chrome 或 Edge。 |
+| Node.js 22.12+（含 npm） | 不需要（容器内自动编译） | 必需 | 运行 `npm run dev` 热重载及 `npm run test:ui`；运行时不依赖外部字体 CDN。 |
+| Python 3.11 | 不需要 | 仅跑 `verify_source_build.py` 需要 | 宿主机编排源码隔离构建与验证脚本；API/Worker 的 Python 环境由容器提供。 |
+| Git | 克隆仓库时需要 | 克隆仓库时需要 | 下载源码压缩包解压时可省略。 |
 
-## 1. 安装 Docker Desktop，确认 Linux 引擎可用
+---
 
-1. 检查电脑是否符合 [Docker Desktop 的 Windows 系统要求](https://docs.docker.com/desktop/setup/install/windows-install/)。使用 WSL 2 后端时，在 PowerShell 运行下面的检查。如果系统尚未安装 WSL，在管理员 PowerShell 执行 `wsl --install`，按提示重启；若提示内核过旧，执行 `wsl --update`。[微软 WSL 安装说明](https://learn.microsoft.com/windows/wsl/install)
-2. 从 Docker 官方页面下载安装 Docker Desktop，安装时选择 WSL 2 后端。启动 Docker Desktop，等引擎显示运行中，再新开一个普通 PowerShell 窗口。
-3. 依次执行以下命令。最后两项应显示 Linux 服务端和 Compose 版本。后续命令使用同一个 `desktop-linux` 上下文。
+## 1. 安装并检查 Docker 与 Compose v2
 
-~~~powershell
+### Windows（PowerShell）
+
+1. 安装 [Docker Desktop for Windows](https://docs.docker.com/desktop/setup/install/windows-install/)，安装时选择 **WSL 2** 后端，并确保使用 **Linux containers**。
+2. 如系统尚未启用 WSL 2，可在管理员 PowerShell 执行 `wsl --install`（或 `wsl --update`）并按提示重启。
+3. 打开普通 PowerShell 校验引擎与 Compose（如存在多上下文，显式确认 `desktop-linux`）：
+
+```powershell
 wsl --status
-docker context ls
 docker --context desktop-linux info --format '{{.OSType}}'
+docker --context desktop-linux compose version
+```
+
+### macOS
+
+1. 安装并启动 [Docker Desktop for Mac](https://docs.docker.com/desktop/setup/install/mac-install/)。
+2. 在终端执行校验：
+
+```bash
+docker info --format '{{.OSType}}'
 docker compose version
-~~~
+```
 
-如果找不到 `docker`，重新打开终端。如果没有 `desktop-linux` 或无法连接引擎，先启动 Docker Desktop，确认使用 Linux containers，并在设置中检查 WSL 2 引擎。看到 `linux` 后再继续。首次下载镜像和依赖需要联网；若公司网络要求代理，请配置 Docker Desktop 的代理，并检查终端访问 npm 源的权限。
+### Linux
 
-## 2. 按路线安装开发工具
+1. 按发行版安装 [Docker Engine](https://docs.docker.com/engine/install/) 与 `docker-compose-plugin`。
+2. 确认当前用户有权限访问 Docker 守护进程（或已加入 `docker` 用户组）：
 
-**Node.js 与 npm。** 在官网下载页面选择 Windows 安装包和 22.x 系列中的 22.12 或更新版本，保留 npm 和 PATH 选项。安装后重开终端运行以下两条命令。若 PowerShell 阻止执行 `npm.ps1`，直接运行 `npm.cmd` 即可。[Node.js 官方下载](https://nodejs.org/en/download)
+```bash
+docker info --format '{{.OSType}}'
+docker compose version
+```
 
-~~~powershell
+> 首次构建镜像需要联网拉取基础镜像与依赖；若所在网络要求代理，请在 Docker Desktop 设置或 Docker daemon 中配置 HTTP/HTTPS 代理。
+
+---
+
+## 2. 按需安装本地开发工具
+
+### Node.js 22.12+（仅本地前端热重载 / UI 测试需要）
+
+从 [Node.js 官网](https://nodejs.org/en/download) 安装 22.x（≥ 22.12.0）：
+
+```bash
 node --version
-npm.cmd --version
-~~~
+npm --version
+```
 
-**Python 3.11。** 若要运行 README 中的隔离验收，从 Python 官网安装 Windows 的 Python Install Manager，在新终端运行 `py install 3.11`，再用下面命令确认。已安装旧版 Python Launcher 且能选中 3.11 时，可直接使用。脚本自行构建容器，宿主机无需预装 FastAPI 或数据库驱动。[Python 官方 Windows 下载](https://www.python.org/downloads/windows/)
+> Windows PowerShell 若阻止运行 `npm.ps1`，可直接使用 `npm.cmd`。
 
-~~~powershell
+### Python 3.11（仅源码隔离验收脚本需要）
+
+仅当你需要运行 `backend/tools/verify_source_build.py`（全量无缓存隔离镜像构建与验证）时，在宿主机安装 [Python 3.11](https://www.python.org/downloads/)；普通 Docker 部署和日常开发均无需在宿主机安装 Python 或任何后端 `pip` 包。
+
+```bash
+# Windows
 py -3.11 --version
-~~~
 
-**Git 与浏览器。** 选择克隆源码时，安装 Git for Windows 后在新终端运行 `git --version`。选择 ZIP 时，只需解压到可写目录，打开含 `README.md`、`backend`、`deploy` 和 `frontend` 的那一层。自动浏览器验收默认寻找 Chrome 或 Edge；若安装在自定义位置，设置 `$env:UI_TEST_BROWSER` 为实际的浏览器可执行文件绝对路径。[Git for Windows](https://git-scm.com/downloads/win)
+# macOS / Linux
+python3.11 --version
+```
 
-## 3. 确认服务依赖和模型账户
+---
 
-| 依赖 | 谁来提供 |
+## 3. 容器内自动提供的组件与模型账户
+
+| 依赖 | 提供方式 |
 | --- | --- |
-| PostgreSQL 17、RustFS 1.0.4 | Compose 使用配方指定的镜像并管理数据卷。宿主机无需另装数据库或对象存储。 |
-| Python 运行库、FFmpeg 和 FFprobe | 由应用镜像安装，Worker 从容器内读取视频信息。安装在宿主机上的 FFmpeg 不会替代容器中的工具。 |
-| 模型账户 | 离线流程无需密钥。要获取真实摘要，需要能调用项目所用模型的千问服务账户、Worker 专用的 API Key 和出站连接；服务可能计费。 |
-| 临时媒体传输 | Qwen 与 DeepSeek 的音轨均通过千问平台临时 OSS 上传（复用 `DASHSCOPE_API_KEY`）以执行异步 ASR 语音转写，无需自建阿里云 OSS 桶。本地 RustFS 负责应用自己的文件存储。详见[千问临时传输指南](guides/QWEN_OSS.md)。 |
+| **PostgreSQL 17、RustFS 1.0.4** | 由根目录 `docker-compose.yml` 自动拉起并由 `bootstrap` 初始化角色、迁移与私有存储桶，宿主机无需单独安装。 |
+| **Python 运行库、FFmpeg / FFprobe、yt-dlp** | 由后端与 Bilibili 独立镜像内置安装，宿主机无需预装 FFmpeg。 |
+| **模型账户（可选）** | `DASHSCOPE_API_KEY` 留空即进入离线演示模式；需要真实生成笔记时，准备千问服务按量 `DASHSCOPE_API_KEY` 并保证容器可访问千问 API（详见 [千问模型与临时音频配置](guides/QWEN_OSS.md)）。 |
+| **临时媒体传输** | Qwen 与 DeepSeek 均复用千问平台临时 OSS 上传音轨执行异步 ASR，无需自建阿里云私有 OSS 桶。 |
 
-准备好后，打开[从这里开始](GETTING_STARTED.md)。在新窗口继续操作时，先回到源码根目录；部署过程中设置的 PowerShell 变量只在当前窗口生效。
+准备好后，回到 [README](../README.md) 或打开 [从这里开始](GETTING_STARTED.md) 启动服务。

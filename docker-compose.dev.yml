@@ -1,0 +1,13 @@
+services:
+  api:
+    ports:
+      - "127.0.0.1:${DEV_API_PORT:-8000}:8000"
+    volumes:
+      - ./backend/app:/srv/app:ro
+    environment:
+      AUTH_ALLOWED_ORIGINS: http://127.0.0.1:5173,http://localhost:5173,http://127.0.0.1:${APP_PORT:-8080},http://localhost:${APP_PORT:-8080},http://127.0.0.1:${DEV_API_PORT:-8000},http://localhost:${DEV_API_PORT:-8000}
+    command: ["python", "-m", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-proxy-headers", "--reload", "--reload-dir", "/srv/app"]
+
+  worker:
+    volumes:
+      - ./backend/app:/srv/app:ro

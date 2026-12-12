@@ -72,6 +72,25 @@ def create_new_bucket(target_bucket: str | None = None) -> None:
     s3.create_bucket(Bucket=name)
 
 
+def ensure_bucket(target_bucket: str | None = None) -> bool:
+    """Create the target bucket if missing; return True when created."""
+    s3 = _s3_client(3, 5, retries={"max_attempts": 1})
+    name = os.environ["S3_BUCKET"] if target_bucket is None else target_bucket
+    try:
+        s3.head_bucket(Bucket=name)
+        return False
+    except ClientError as exc:
+        if str(exc.response["Error"]["Code"]) not in ("404", "NoSuchBucket", "NotFound"):
+            raise
+    try:
+        s3.create_bucket(Bucket=name)
+    except ClientError as create_exc:
+        if str(create_exc.response["Error"]["Code"]) not in ("BucketAlreadyOwnedByYou", "BucketAlreadyExists"):
+            raise
+        return False
+    return True
+
+
 def put_original(path, key, *, deadline=None, cancelled=None):
     maintenance.ensure_open()
     s3 = client(bounded=True) if deadline is not None else client()

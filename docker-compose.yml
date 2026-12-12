@@ -1,0 +1,237 @@
+x-app-build: &app-build
+  context: ./backend
+  target: runtime
+
+x-app-env: &runtime-env
+  DATABASE_URL: postgresql://vsa_runtime:${VSA_DB_RUNTIME_PASSWORD:-vsa-local-runtime-secret-change-me}@db:5432/${VSA_DB_NAME:-video_summary}
+  S3_ENDPOINT_URL: http://object-store:9000
+  S3_BUCKET: video-summary-private
+  S3_ACCESS_KEY: ${VSA_OBJECT_ACCESS_KEY:-vsalocalobjectaccess}
+  S3_SECRET_KEY: ${VSA_OBJECT_SECRET_KEY:-vsa-local-object-secret-change-me}
+  DELETION_JOURNAL_DIR: /control/journal
+  IMPORT_STAGING_DIR: /control/staging
+  PROCESSING_WORK_DIR: /control/processing
+  MAINTENANCE_GATE_REQUIRED: "true"
+  CLEANUP_ENABLED: "true"
+  CLEANUP_POLL_SECONDS: "5"
+  QUEUE_GLOBAL_CONCURRENCY: "2"
+  WORKER_HEARTBEAT_SECONDS: "2"
+  WORKER_LEASE_SECONDS: "30"
+  AUTH_COOKIE_SECURE: "false"
+  SUPPORT_EMAIL: ${SUPPORT_EMAIL:-}
+
+x-app-volumes: &app-volumes
+  - deletion-control:/control/journal
+  - input-staging:/control/staging
+  - processing-work:/control/processing
+
+x-bilibili-base: &bilibili-base
+  image: ${VSA_BILIBILI_IMAGE:-video-summary-app-bilibili:local}
+  build:
+    context: .
+    dockerfile: deploy/Dockerfile.bilibili-standalone
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  user: "10001:10001"
+  pids_limit: 48
+  mem_limit: 512m
+  cpus: 1.0
+  init: true
+
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: vsa_init
+      POSTGRES_PASSWORD: ${VSA_DB_INIT_PASSWORD:-vsa-local-init-secret-change-me}
+      POSTGRES_DB: ${VSA_DB_NAME:-video_summary}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    networks: [private]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U vsa_init -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  object-store:
+    image: rustfs/rustfs:1.0.4
+    environment:
+      RUSTFS_ACCESS_KEY: ${VSA_OBJECT_ACCESS_KEY:-vsalocalobjectaccess}
+      RUSTFS_SECRET_KEY: ${VSA_OBJECT_SECRET_KEY:-vsa-local-object-secret-change-me}
+      RUSTFS_VOLUMES: /data
+    volumes:
+      - object-data:/data
+    networks: [private]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9000/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  volume-init:
+    image: ${VSA_APP_IMAGE:-video-summary-app-backend:local}
+    build: *app-build
+    user: "0:0"
+    networks: [private]
+    volumes: *app-volumes
+    command: ["sh", "-c", "chown 10001:10001 /control/journal /control/staging /control/processing && chmod 700 /control/journal /control/staging /control/processing"]
+    restart: "no"
+
+  bootstrap:
+    image: ${VSA_APP_IMAGE:-video-summary-app-backend:local}
+    build: *app-build
+    user: "10001:10001"
+    networks: [private]
+    volumes: *app-volumes
+    environment:
+      <<: *runtime-env
+      MODEL_CALLS_ENABLED: "false"
+      INITIAL_DATABASE_URL: postgresql://vsa_init:${VSA_DB_INIT_PASSWORD:-vsa-local-init-secret-change-me}@db:5432/${VSA_DB_NAME:-video_summary}
+      MAINTENANCE_DATABASE_URL: postgresql://vsa_maint:${VSA_DB_MAINT_PASSWORD:-vsa-local-maint-secret-change-me}@db:5432/${VSA_DB_NAME:-video_summary}
+      RUNTIME_DATABASE_URL: postgresql://vsa_runtime:${VSA_DB_RUNTIME_PASSWORD:-vsa-local-runtime-secret-change-me}@db:5432/${VSA_DB_NAME:-video_summary}
+    command: ["python", "-m", "app.deployment", "bootstrap"]
+    depends_on:
+      db:
+        condition: service_healthy
+      object-store:
+        condition: service_healthy
+      volume-init:
+        condition: service_completed_successfully
+    restart: "no"
+
+  maintenance:
+    image: ${VSA_APP_IMAGE:-video-summary-app-backend:local}
+    build: *app-build
+    profiles: ["maintenance"]
+    user: "10001:10001"
+    networks: [private]
+    volumes: *app-volumes
+    environment:
+      <<: *runtime-env
+      MAINTENANCE_DATABASE_URL: postgresql://vsa_maint:${VSA_DB_MAINT_PASSWORD:-vsa-local-maint-secret-change-me}@db:5432/${VSA_DB_NAME:-video_summary}
+    command: ["python", "-m", "app.maintenance", "status"]
+    depends_on:
+      db:
+        condition: service_healthy
+
+  bilibili-sockets:
+    <<: *bilibili-base
+    user: "0:0"
+    cap_add: [CHOWN, FOWNER]
+    entrypoint: ["/bin/sh", "-ec"]
+    command: ["chmod 770 /run/bilibili-api /run/bilibili-egress && chmod 700 /work && chown 10001:10001 /run/bilibili-api /run/bilibili-egress /work"]
+    network_mode: none
+    volumes:
+      - bilibili-api:/run/bilibili-api
+      - bilibili-egress:/run/bilibili-egress
+      - bilibili-work:/work
+    restart: "no"
+
+  bilibili-egress:
+    <<: *bilibili-base
+    command: ["/opt/bilibili/egress.py"]
+    networks: [bilibili-public]
+    volumes:
+      - bilibili-egress:/run/bilibili-egress
+    depends_on:
+      bilibili-sockets:
+        condition: service_completed_successfully
+
+  bilibili-downloader:
+    <<: *bilibili-base
+    network_mode: none
+    volumes:
+      - bilibili-work:/work
+      - bilibili-api:/run/bilibili-api
+      - bilibili-egress:/run/bilibili-egress:ro
+    depends_on:
+      bilibili-sockets:
+        condition: service_completed_successfully
+      bilibili-egress:
+        condition: service_started
+
+  api:
+    image: ${VSA_APP_IMAGE:-video-summary-app-backend:local}
+    build: *app-build
+    user: "10001:10001"
+    networks: [private]
+    volumes:
+      - deletion-control:/control/journal
+      - input-staging:/control/staging
+      - processing-work:/control/processing
+      - bilibili-api:/run/bilibili-api:ro
+    environment:
+      <<: *runtime-env
+      DASHSCOPE_API_KEY_CONFIGURED: ${DASHSCOPE_API_KEY:+true}
+      DEEPSEEK_ENABLED: ${DEEPSEEK_ENABLED:-auto}
+      BILIBILI_IMPORT_ENABLED: ${BILIBILI_IMPORT_ENABLED:-true}
+      AUTH_ALLOWED_ORIGINS: http://127.0.0.1:${APP_PORT:-8080},http://localhost:${APP_PORT:-8080}
+    command: ["python", "-m", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-proxy-headers"]
+    depends_on:
+      bootstrap:
+        condition: service_completed_successfully
+      bilibili-sockets:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8000/health/live',timeout=3)"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  worker:
+    image: ${VSA_APP_IMAGE:-video-summary-app-backend:local}
+    build: *app-build
+    user: "10001:10001"
+    networks: [private]
+    volumes: *app-volumes
+    environment:
+      <<: *runtime-env
+      WORKER_PROCESSOR_MODE: ${WORKER_PROCESSOR_MODE:-auto}
+      MODEL_CALLS_ENABLED: ${MODEL_CALLS_ENABLED:-auto}
+      DEEPSEEK_ENABLED: ${DEEPSEEK_ENABLED:-auto}
+      DEEPSEEK_SUMMARY_TIMEOUT_SECONDS: ${DEEPSEEK_SUMMARY_TIMEOUT_SECONDS:-3600}
+      MODEL_ADAPTER_TIMEOUT_SECONDS: ${MODEL_ADAPTER_TIMEOUT_SECONDS:-120}
+      DASHSCOPE_API_KEY: ${DASHSCOPE_API_KEY:-}
+      DASHSCOPE_BASE_URL: ${DASHSCOPE_BASE_URL:-https://maas.qianwenaiapi.com/compatible-mode/v1}
+      QWEN_MODEL: ${QWEN_MODEL:-qwen3.8-omni-flash}
+    command: ["python", "-m", "app.worker"]
+    depends_on:
+      bootstrap:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-m", "app.worker", "--healthcheck"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+
+  web:
+    image: ${VSA_WEB_IMAGE:-video-summary-app-web:local}
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile.web-standalone
+    user: "10001:10001"
+    networks: [private]
+    ports:
+      - "127.0.0.1:${APP_PORT:-8080}:8080"
+    environment:
+      WP07_API_UPSTREAM: http://api:8000
+    depends_on:
+      api:
+        condition: service_healthy
+
+volumes:
+  postgres-data:
+  object-data:
+  deletion-control:
+  input-staging:
+  processing-work:
+  bilibili-api:
+  bilibili-egress:
+  bilibili-work:
+
+networks:
+  private:
+  bilibili-public:
+    driver: bridge
