@@ -22,4 +22,4 @@ DASHSCOPE_BASE_URL=https://maas.qianwenaiapi.com/compatible-mode/v1
 QWEN_MODEL=qwen3.8-omni-flash
 ~~~
 
-一键部署操作见[从这里开始](../GETTING_STARTED.md)，正式实例入口和就绪检查见[本机运维](../../deploy/README.md)。
+一键部署操作见[从这里开始](../GETTING_STARTED.md)。

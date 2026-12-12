@@ -11,6 +11,13 @@
 **/.vite/
 *.py[cod]
 /release/
-/docs/archive/
+# 仅公开新用户启动与使用须知文档，其余内部文档与归档留在本机
+/docs/*
+!/docs/GETTING_STARTED.md
+!/docs/DEPENDENCIES.md
+!/docs/guides/
+/docs/guides/*
+!/docs/guides/QWEN_OSS.md
+/deploy/README.md
 /.runtime/
 /AGENTS.md

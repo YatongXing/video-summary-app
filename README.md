@@ -118,17 +118,14 @@ SUPPORT_EMAIL=
 
 ---
 
-## 📚 进阶指南、正式运维与文档
+## 📚 进阶指南与自检
 
 - **新手详解与常见问题**：[从这里开始](docs/GETTING_STARTED.md) · [依赖安装与自检](docs/DEPENDENCIES.md) · [千问模型与临时音频配置](docs/guides/QWEN_OSS.md)
-- **已有正式实例 `vsa-local` 运维**：[本机部署与运维](deploy/README.md)（严格叠加配置、门禁切换与版本回退）
 - **开发者源码隔离端到端验收**：
 
 ```powershell
 py -3.11 backend/tools/verify_source_build.py
 ```
-
-- **项目文档**：[文档索引](docs/README.md) · [产品需求](docs/PRD.md) · [架构与安全](docs/ARCHITECTURE.md) · [验收标准](docs/AC.md) · [端到端测试计划](docs/E2E_TEST_PLAN.md)
 
 ## 授权说明
 

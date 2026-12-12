@@ -1,6 +1,6 @@
 # 从这里开始
 
-本指南说明根目录 `docker-compose.yml` 一键部署背后的初始化机制、首启验证、离线/真实模型切换、日常停启与排障方法。快速命令见 [README](../README.md)；已有正式实例 `vsa-local` 的严格运维与版本升级见 [本机部署与运维](../deploy/README.md)。
+本指南说明根目录 `docker-compose.yml` 一键部署背后的初始化机制、首启验证、离线/真实模型切换、日常停启与排障方法。快速命令见 [README](../README.md)。
 
 ---
 
