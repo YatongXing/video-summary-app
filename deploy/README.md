@@ -12,10 +12,9 @@
   - `web`：`vsa-main-c120-web:unified-compose-20261212`（`sha256:6778efc8…`，基于 [Dockerfile.web](Dockerfile.web) 与 [web_proxy.py](web_proxy.py)）
   - `bilibili-downloader` / `bilibili-egress` / `bilibili-sockets`：`vsa-stage-c-014-downloader:fix-20261202`（自动提升合规 443 `backupUrl`）
 - **保留回退基线**：
-  - `vsa-main-c120-api:startup-refactor-20261212`（`sha256:3f54faa8…`）、`vsa-main-c120-worker:startup-refactor-20261212`（`sha256:3509cba5…`）、`vsa-main-c120-api:lang-018-20261211`（`sha256:e1954463…`）、`vsa-main-c120-web:lang-018-20261211`（`sha256:c1fd9f55…`）及 `multi-account-20261210`（与 `001`～`018` 数据库账本兼容）
-  - `vsa-main-c120-worker:qwen-align-20261202-r2`
+  - `vsa-main-c120-api:startup-refactor-20261212`（`sha256:3f54faa8…`）、`vsa-main-c120-worker:startup-refactor-20261212`（`sha256:3509cba5…`）、`vsa-main-c120-web:lang-018-20261211`（`sha256:c1fd9f55…`）（与 `001`～`018` 数据库账本及统一 `docker-compose.yml` 兼容；回退只需在 `vsa-local.env` 修改对应镜像标签）
   - `vsa-stage-c-014-downloader:fix-20261202` / `fix-20261201`
-  - 历史 `release/` 目录及旧 `compose.env` 暂保留作为迁移后回退安全网，后续单独审批退役；仅保留当前正式版本与最近一个可用回滚版本所需镜像及配置，清理历史资源前须先只读盘点引用并确认回滚兼容性。
+  - 仅保留当前正式版本与最近一个可用回滚版本所需镜像及配置，清理历史资源前须先只读盘点引用并确认回滚兼容性。
 - **超时与预算边界**：Qwen 与 DeepSeek 共用 `DEEPSEEK_SUMMARY_TIMEOUT_SECONDS`（默认 `3600` 秒，Worker 与 HTTP 读取共用），大摘要请求体按字节放宽写入超时；ASR 时限 `600` 秒；Bilibili 轻量导入 `240` 秒、视觉导入 `900` 秒（Web `915` 秒兜底）、视觉汇总单批 `300` 秒/总计 `1,200` 秒。断流或超时保留 `SUMMARY_SUBMITTING` 未知提交状态，须先对账后再决定重试。具体传输规则见[千问模型与临时音频配置](../docs/guides/QWEN_OSS.md)。
 - **持久卷**：保留 5 个应用卷（`postgres-data`、`object-data`、`deletion-control`、`input-staging`、`processing-work`）及 3 个 Bilibili 卷（`bilibili-api`、`bilibili-egress`、`bilibili-work`）。
 
