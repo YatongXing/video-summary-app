@@ -2,8 +2,10 @@ import { useEffect, useRef, useState } from 'react'
 import { Check, ChevronDown, ChevronUp, Copy, Download } from 'lucide-react'
 import MarkdownNote from './MarkdownNote'
 import { apiFetch } from './api'
-import { NOTE_LANGUAGE_LABELS, NOTE_STYLE_LABELS, formatTimestampHMS } from './format'
+import { NOTE_STYLE_LABELS, formatTimestampHMS } from './format'
 import type { NoteLanguage, NoteStyle } from './format'
+import { MESSAGES, useI18n } from './i18n'
+import type { UILanguage } from './i18n'
 
 type SubtitleCue = {
   start_seconds: number
@@ -58,6 +60,9 @@ export default function ResultPanel({
   taskId: string
   onExpired: () => void
 }) {
+  const { language, t } = useI18n()
+  const languageRef = useRef<UILanguage>(language)
+  languageRef.current = language
   const [result, setResult] = useState<Result | null>(null)
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
@@ -131,7 +136,7 @@ export default function ResultPanel({
       } catch {
         if (valid()) {
           setResult(null)
-          setError('暂时无法读取有效结果，请重新确认访问权限后打开。')
+          setError(MESSAGES[languageRef.current].result.readError)
         }
       } finally {
         if (valid()) setLoading(false)
@@ -162,7 +167,7 @@ export default function ResultPanel({
       if (copyTimer.current !== null) window.clearTimeout(copyTimer.current)
       copyTimer.current = window.setTimeout(() => setCopied(false), 1800)
     } catch {
-      setError('无法写入剪贴板，请手动复制或导出 .md 文件。')
+      setError(t.result.copyError)
     }
   }
 
@@ -201,7 +206,7 @@ export default function ResultPanel({
         urls.current.delete(url)
       }, 1000)
     } catch {
-      if (valid()) setError('无法下载 Markdown，请刷新状态后再试。')
+      if (valid()) setError(MESSAGES[languageRef.current].result.downloadError)
     } finally {
       downloads.current.delete(controller)
       if (valid()) setDownloading(false)
@@ -212,14 +217,14 @@ export default function ResultPanel({
   const hasSubtitles = subtitles.length > 0
 
   return (
-    <section className="result-panel" aria-label="视频笔记结果">
+    <section className="result-panel" aria-label={t.result.sectionAria}>
       <div className="result-toolbar">
         <span className="result-meta">
           {!result
-            ? 'MARKDOWN 笔记'
+            ? t.result.defaultMeta
             : result.format === 'markdown'
-              ? `MARKDOWN · ${NOTE_LANGUAGE_LABELS[result.language]} · ${NOTE_STYLE_LABELS[result.note_style]}`
-              : `旧版只读摘要 · ${NOTE_LANGUAGE_LABELS[result.language]}`}
+              ? `MARKDOWN · ${t.format.noteLanguages[result.language]} · ${t.format.noteStyles[result.note_style]}`
+              : `${t.result.legacyMetaPrefix} · ${t.format.noteLanguages[result.language]}`}
         </span>
         <div className="result-actions">
           <button
@@ -229,7 +234,7 @@ export default function ResultPanel({
             onClick={() => void copyNote()}
           >
             {copied ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
-            {copied ? '已复制' : '复制全文'}
+            {copied ? t.result.copied : t.result.copyFull}
           </button>
           <button
             type="button"
@@ -238,7 +243,7 @@ export default function ResultPanel({
             onClick={() => void download()}
           >
             <Download size={14} aria-hidden="true" />
-            导出 .md
+            {t.result.exportMd}
           </button>
         </div>
       </div>
@@ -247,7 +252,7 @@ export default function ResultPanel({
           {error}
         </p>
       )}
-      {loading && <p role="status">正在读取结果…</p>}
+      {loading && <p role="status">{t.result.loading}</p>}
       {result && (
         <div lang={result.language === 'zh' ? 'zh-CN' : 'en'}>
           {result.evidence && <p className="result-evidence">{result.evidence}</p>}
@@ -258,7 +263,7 @@ export default function ResultPanel({
           )}
           <div className="subtitle-section">
             <div className="subtitle-header">
-              <h3>字幕</h3>
+              <h3>{t.result.subtitlesHeading}</h3>
               {hasSubtitles && (
                 <button
                   type="button"
@@ -267,15 +272,15 @@ export default function ResultPanel({
                   onClick={() => setSubtitlesOpen((open) => !open)}
                 >
                   {subtitlesOpen ? <ChevronUp size={14} aria-hidden="true" /> : <ChevronDown size={14} aria-hidden="true" />}
-                  {subtitlesOpen ? '收起字幕' : `展开字幕（共 ${subtitles.length} 条）`}
+                  {subtitlesOpen ? t.result.collapseSubtitles : t.result.expandSubtitles(subtitles.length)}
                 </button>
               )}
             </div>
             {!hasSubtitles ? (
-              <p className="subtitle-empty">无</p>
+              <p className="subtitle-empty">{t.result.noSubtitles}</p>
             ) : (
               subtitlesOpen && (
-                <ol className="subtitle-list" aria-label="视频字幕">
+                <ol className="subtitle-list" aria-label={t.result.subtitlesAria}>
                   {subtitles.map((cue, index) => (
                     <li key={index} className="subtitle-item">
                       <span className="subtitle-time">{formatTimestampHMS(cue.start_seconds)}</span>{' '}

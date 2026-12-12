@@ -14,6 +14,8 @@ import type { SignedInAccount, SignedOutAccount } from './accounts'
 import { DEEPSEEK_MODEL } from './format'
 import { applyTheme, isThemePreference, readStoredTheme, subscribeSystemTheme } from './theme'
 import type { ThemePreference } from './theme'
+import { I18nProvider, MESSAGES, applyLanguage, isUILanguage, readStoredLanguage } from './i18n'
+import type { UILanguage } from './i18n'
 
 type Session = { user: AccountUser; csrf_token: string }
 type PendingAction = 'none' | 'tasks'
@@ -26,7 +28,8 @@ function isAccountUser(value: unknown): value is AccountUser {
     && typeof user.email === 'string'
     && typeof user.username === 'string'
     && typeof user.role === 'string'
-    && isThemePreference(user.theme_preference),
+    && isThemePreference(user.theme_preference)
+    && isUILanguage(user.language_preference),
   )
 }
 
@@ -36,13 +39,14 @@ function isSession(value: unknown): value is Session {
   return Boolean(isAccountUser(candidate.user) && typeof candidate.csrf_token === 'string' && candidate.csrf_token)
 }
 
-function requestError(status: number, mode: AuthMode, code = ''): string {
-  if (status === 409 && code === 'MAX_ACCOUNTS_REACHED') return '最多同时登录 3 个账户，请先退出其中一个账户。'
-  if (status === 429) return '尝试过于频繁，请稍后再试。'
-  if (status === 401) return '邮箱或密码不正确，或账户当前不可用。'
-  if (status === 400 || status === 422) return '请检查输入格式后重试。'
-  if (status === 409 && mode === 'register') return '无法使用此邮箱注册，请尝试登录或使用其他邮箱。'
-  return '暂时无法完成操作，请稍后重试。'
+function requestError(status: number, mode: AuthMode, language: UILanguage, code = ''): string {
+  const m = MESSAGES[language].app
+  if (status === 409 && code === 'MAX_ACCOUNTS_REACHED') return m.maxAccountsReached
+  if (status === 429) return m.rateLimited
+  if (status === 401) return m.invalidCredentials
+  if (status === 400 || status === 422) return m.invalidInputFormat
+  if (status === 409 && mode === 'register') return m.emailInUseRegister
+  return m.genericAuthError
 }
 
 export default function App() {
@@ -68,6 +72,13 @@ export default function App() {
     applyTheme(themePreference, false)
     return subscribeSystemTheme(themePreference, () => applyTheme('system', false))
   }, [themePreference])
+
+  const [languagePreference, setLanguagePreference] = useState<UILanguage>(() => readStoredLanguage())
+  const languageRef = useRef<UILanguage>(languagePreference)
+  languageRef.current = languagePreference
+  useEffect(() => {
+    applyLanguage(languagePreference, false)
+  }, [languagePreference])
 
   const [session, setSession] = useState<Session | null>(null)
   const [signedInAccounts, setSignedInAccounts] = useState<SignedInAccount[]>([])
@@ -121,6 +132,8 @@ export default function App() {
     if (next) {
       setThemePreference(next.user.theme_preference)
       applyTheme(next.user.theme_preference, true)
+      setLanguagePreference(next.user.language_preference)
+      applyLanguage(next.user.language_preference, true)
       setSignedOutAccounts(current => forgetSignedOutAccount(forgetSignedOutAccount(current, next.user.id), next.user.email))
     }
     setSession(next)
@@ -159,7 +172,7 @@ export default function App() {
     installSession(null)
     void refreshAccounts()
     setAuthPrefillEmail('')
-    setAuthError('登录已失效，请重新登录。')
+    setAuthError(MESSAGES[languageRef.current].app.sessionExpired)
     setAuthNotice('')
     setAuthModalOpen(true)
   }, [boundary, installSession, refreshAccounts])
@@ -214,7 +227,7 @@ export default function App() {
     } catch {
       if (n !== authGeneration.current) return
       installSession(null)
-      setError('暂时无法确认登录状态，请检查服务连接后重试。')
+      setError(MESSAGES[languageRef.current].app.sessionCheckFailed)
     } finally {
       if (n === authGeneration.current) setCheckingSession(false)
     }
@@ -242,6 +255,7 @@ export default function App() {
           email: email.trim(),
           password,
           add_account: true,
+          language_preference: languageRef.current,
           ...(username.trim() ? { username: username.trim() } : {}),
         }
       : { email: email.trim(), password, add_account: true }
@@ -255,7 +269,7 @@ export default function App() {
       if (!response.ok) {
         const body = await response.json().catch(() => null) as { code?: unknown } | null
         const code = body && typeof body.code === 'string' ? body.code : ''
-        setAuthError(requestError(response.status, mode, code))
+        setAuthError(requestError(response.status, mode, languageRef.current, code))
         if (response.status === 401) installSession(null)
         return
       }
@@ -272,7 +286,7 @@ export default function App() {
       }
       setPendingAction('none')
     } catch {
-      setAuthError('无法连接服务，请确认本地服务已启动后重试。')
+      setAuthError(MESSAGES[languageRef.current].app.connectFailedLocal)
     } finally {
       authBusy.current = false
       setBusy(false)
@@ -298,11 +312,11 @@ export default function App() {
       if (n !== authGeneration.current) return
       if (response.status === 401) {
         await refreshAccounts()
-        setError('目标账户会话已失效，请重新登录。')
+        setError(MESSAGES[languageRef.current].app.targetSessionExpired)
         return
       }
       if (!response.ok) {
-        setError('暂时无法切换账户，请重试。')
+        setError(MESSAGES[languageRef.current].app.switchAccountFailed)
         return
       }
       const result: unknown = await response.json()
@@ -311,7 +325,7 @@ export default function App() {
       installSession(result, { forceImportReset: true })
       await refreshAccounts()
     } catch {
-      setError('无法连接服务，切换账户失败，请重试。')
+      setError(MESSAGES[languageRef.current].app.switchAccountNetworkFailed)
     } finally {
       authBusy.current = false
       setBusy(false)
@@ -337,7 +351,7 @@ export default function App() {
       })
       if (n !== authGeneration.current) return
       if (!response.ok && response.status !== 401) {
-        setError('暂时无法退出该账户，请重试。')
+        setError(MESSAGES[languageRef.current].app.logoutAccountFailed)
         return
       }
       if (target) {
@@ -350,11 +364,11 @@ export default function App() {
       }
       if (session?.user.id === userId) {
         installSession(null)
-        setNotice('已退出登录。')
+        setNotice(MESSAGES[languageRef.current].app.loggedOut)
       }
       await refreshAccounts()
     } catch {
-      setError('无法连接服务，尚未确认退出，请重试。')
+      setError(MESSAGES[languageRef.current].app.logoutConfirmFailed)
     } finally {
       authBusy.current = false
       setBusy(false)
@@ -376,7 +390,7 @@ export default function App() {
       })
       if (n !== authGeneration.current) return
       if (!response.ok && response.status !== 401) {
-        setError('暂时无法退出，请重试。')
+        setError(MESSAGES[languageRef.current].app.logoutFailed)
         return
       }
       setSignedOutAccounts(current => rememberSignedOutAccount(current, {
@@ -387,9 +401,9 @@ export default function App() {
       }))
       installSession(null)
       await refreshAccounts()
-      setNotice('已退出登录。')
+      setNotice(MESSAGES[languageRef.current].app.loggedOut)
     } catch {
-      setError('无法连接服务，尚未确认退出，请重试。')
+      setError(MESSAGES[languageRef.current].app.logoutConfirmFailed)
     } finally {
       authBusy.current = false
       setBusy(false)
@@ -409,6 +423,15 @@ export default function App() {
     setSession(current => (current ? { ...current, user: { ...current.user, theme_preference: nextTheme } } : null))
   }
 
+  function handleLanguageChange(nextLanguage: UILanguage) {
+    setLanguagePreference(nextLanguage)
+    applyLanguage(nextLanguage, true)
+    setSession(current => (current ? { ...current, user: { ...current.user, language_preference: nextLanguage } } : null))
+    setSignedInAccounts(current => current.map(account => (
+      account.id === session?.user.id ? { ...account, language_preference: nextLanguage } : account
+    )))
+  }
+
   function handleAccountDeleted() {
     const deletedId = session?.user.id ?? ''
     const deletedEmail = session?.user.email ?? ''
@@ -418,7 +441,7 @@ export default function App() {
     }
     installSession(null)
     void refreshAccounts()
-    setNotice('账户已永久删除。')
+    setNotice(MESSAGES[languageRef.current].app.accountDeleted)
   }
 
   const recheck = () => { void checkHealth(); void checkSession() }
@@ -426,7 +449,7 @@ export default function App() {
   const view: WorkspaceView = session ? (admin || workspaceView !== 'metadata' ? workspaceView : 'tasks') : 'import'
 
   return (
-    <>
+    <I18nProvider language={languagePreference}>
       <AppShell
         user={session ? session.user : null}
         checkingSession={checkingSession}
@@ -440,6 +463,7 @@ export default function App() {
         onRecheck={recheck}
         onOpenAuth={() => openAuthModal('none')}
         onOpenSettings={() => { if (session) setSettingsOpen(true) }}
+        onToggleGuestLanguage={() => handleLanguageChange(languagePreference === 'zh' ? 'en' : 'zh')}
         onSwitchAccount={(userId) => void switchAccount(userId)}
         onLogoutAccount={(userId) => void logoutAccount(userId)}
         onAddAccount={() => openAuthModal('none')}
@@ -448,7 +472,7 @@ export default function App() {
         onLogout={() => void logout()}
         supportEmail={config.support_email}
       >
-        <h1 id="app-title" className="sr-only">Video Summary 工作区</h1>
+        <h1 id="app-title" className="sr-only">{MESSAGES[languagePreference].appTitleSrOnly}</h1>
         {error && <p className="message error" role="alert">{error}</p>}
         {notice && <p className="message notice" role="status">{notice}</p>}
         {session && view === 'metadata' ? (
@@ -500,13 +524,15 @@ export default function App() {
           user={session.user}
           csrfToken={session.csrf_token}
           themePreference={themePreference}
+          languagePreference={languagePreference}
           onClose={() => setSettingsOpen(false)}
           onUserUpdated={handleUserUpdated}
           onThemeChange={handleThemeChange}
+          onLanguageChange={handleLanguageChange}
           onAccountDeleted={handleAccountDeleted}
           onExpired={() => { setSettingsOpen(false); expireSession() }}
         />
       )}
-    </>
+    </I18nProvider>
   )
 }

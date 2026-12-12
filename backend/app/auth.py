@@ -36,6 +36,7 @@ def setting(name: str, default: int) -> int:
 
 
 VALID_THEMES = ("system", "light", "gray", "black")
+VALID_LANGUAGES = ("zh", "en")
 
 
 def normalize_email(value: str) -> str:
@@ -63,6 +64,13 @@ def normalize_theme(value: str) -> str:
     cleaned = value.strip().lower()
     if cleaned not in VALID_THEMES:
         raise ValueError("Invalid theme")
+    return cleaned
+
+
+def normalize_language(value: str) -> str:
+    cleaned = value.strip().lower()
+    if cleaned not in VALID_LANGUAGES:
+        raise ValueError("Invalid language")
     return cleaned
 
 
@@ -146,7 +154,7 @@ def load_valid_account_sessions(connection, tokens: list[str]) -> list[tuple[str
         return []
     hashes = [digest(token) for token in tokens]
     rows = connection.execute(
-        """SELECT s.id AS session_id, s.token_hash, u.id, u.email_normalized, u.username, u.role, u.theme_preference
+        """SELECT s.id AS session_id, s.token_hash, u.id, u.email_normalized, u.username, u.role, u.theme_preference, u.language_preference
         FROM sessions s JOIN users u ON u.id=s.user_id
         WHERE s.token_hash = ANY(%s) AND s.revoked_at IS NULL
         AND s.expires_at > clock_timestamp() AND u.disabled_at IS NULL""",
@@ -179,6 +187,7 @@ class Credentials(BaseModel):
 class Registration(Credentials):
     password: str = Field(min_length=8, max_length=128)
     username: str | None = Field(default=None, max_length=64)
+    language_preference: str | None = Field(default=None, max_length=16)
 
     @field_validator("username")
     @classmethod
@@ -186,6 +195,13 @@ class Registration(Credentials):
         if value is None or not value.strip():
             return None
         return normalize_username(value)
+
+    @field_validator("language_preference")
+    @classmethod
+    def valid_language(cls, value):
+        if value is None or not value.strip():
+            return None
+        return normalize_language(value)
 
 
 @dataclass(frozen=True)
@@ -195,6 +211,7 @@ class Principal:
     username: str
     role: str
     theme_preference: str
+    language_preference: str
     session_id: UUID
 
 
@@ -205,6 +222,7 @@ def user_json(user):
         "username": user["username"],
         "role": user["role"],
         "theme_preference": user["theme_preference"],
+        "language_preference": user["language_preference"],
     }
 
 
@@ -225,7 +243,7 @@ def current_user(request: Request) -> Principal:
         raise HTTPException(401, "Login required")
     with connect() as connection:
         row = connection.execute(
-            """SELECT u.id, u.email_normalized, u.username, u.role, u.theme_preference, s.id AS session_id
+            """SELECT u.id, u.email_normalized, u.username, u.role, u.theme_preference, u.language_preference, s.id AS session_id
             FROM sessions s JOIN users u ON u.id=s.user_id
             WHERE s.token_hash=%s AND s.revoked_at IS NULL
             AND s.expires_at>clock_timestamp() AND u.disabled_at IS NULL""",
@@ -240,6 +258,7 @@ def current_user(request: Request) -> Principal:
         row["username"],
         row["role"],
         row["theme_preference"],
+        row["language_preference"],
         row["session_id"],
     )
 
@@ -334,10 +353,11 @@ def register(data: Registration, request: Request, response: Response):
             return JSONResponse({"detail": "Please try again later"}, status_code=429)
         record_limit(connection, keys)
         hashed = password_hash(data.password)
+        language_preference = data.language_preference or "zh"
         row = connection.execute(
-            """INSERT INTO users(email_normalized,username,password_hash,credits_available) VALUES (%s,%s,%s,%s)
-            ON CONFLICT (email_normalized) DO NOTHING RETURNING id,email_normalized,username,role,theme_preference""",
-            (data.email, username, hashed, USER_CREDIT_LIMIT),
+            """INSERT INTO users(email_normalized,username,password_hash,credits_available,language_preference) VALUES (%s,%s,%s,%s,%s)
+            ON CONFLICT (email_normalized) DO NOTHING RETURNING id,email_normalized,username,role,theme_preference,language_preference""",
+            (data.email, username, hashed, USER_CREDIT_LIMIT, language_preference),
         ).fetchone()
         if row is None:
             maintenance.ensure_open()
@@ -441,6 +461,7 @@ def me(request: Request, response: Response, user: Principal = Depends(current_u
             "username": user.username,
             "role": user.role,
             "theme_preference": user.theme_preference,
+            "language_preference": user.language_preference,
         },
         "csrf_token": csrf_token(request.cookies[COOKIE_NAME]),
     }

@@ -9,7 +9,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Request, Response
 from fastapi.responses import JSONResponse
 import psycopg
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app import auth, database, deletion_control, maintenance, object_store
 
@@ -49,7 +49,14 @@ class PasswordUpdate(BaseModel):
 
 class PreferencesUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    theme_preference: Literal["system", "light", "gray", "black"]
+    theme_preference: Literal["system", "light", "gray", "black"] | None = None
+    language_preference: Literal["zh", "en"] | None = None
+
+    @model_validator(mode="after")
+    def require_at_least_one_preference(self):
+        if self.theme_preference is None and self.language_preference is None:
+            raise ValueError("At least one preference must be provided")
+        return self
 
 
 class AccountDeleteRequest(BaseModel):
@@ -69,7 +76,7 @@ def update_username(
             """UPDATE users
             SET username=%s, updated_at=now()
             WHERE id=%s AND disabled_at IS NULL
-            RETURNING id, email_normalized, username, role, theme_preference""",
+            RETURNING id, email_normalized, username, role, theme_preference, language_preference""",
             (data.username, user.id),
         ).fetchone()
         maintenance.ensure_open()
@@ -115,7 +122,7 @@ def update_email(
                     """UPDATE users
                     SET email_normalized=%s, updated_at=now()
                     WHERE id=%s AND disabled_at IS NULL
-                    RETURNING id, email_normalized, username, role, theme_preference""",
+                    RETURNING id, email_normalized, username, role, theme_preference, language_preference""",
                     (data.email, user.id),
                 ).fetchone()
         except psycopg.errors.UniqueViolation:
@@ -180,10 +187,12 @@ def update_preferences(
     with connect() as connection:
         row = connection.execute(
             """UPDATE users
-            SET theme_preference=%s, updated_at=now()
+            SET theme_preference=COALESCE(%s, theme_preference),
+                language_preference=COALESCE(%s, language_preference),
+                updated_at=now()
             WHERE id=%s AND disabled_at IS NULL
-            RETURNING id, email_normalized, username, role, theme_preference""",
-            (data.theme_preference, user.id),
+            RETURNING id, email_normalized, username, role, theme_preference, language_preference""",
+            (data.theme_preference, data.language_preference, user.id),
         ).fetchone()
         maintenance.ensure_open()
     if row is None:

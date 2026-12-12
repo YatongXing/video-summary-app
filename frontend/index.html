@@ -15,8 +15,11 @@
             theme = 'gray';
           }
           document.documentElement.dataset.theme = theme;
+          var lang = window.localStorage.getItem('vsa_language_preference');
+          document.documentElement.lang = lang === 'en' ? 'en' : 'zh-CN';
         } catch (e) {
           document.documentElement.dataset.theme = 'light';
+          document.documentElement.lang = 'zh-CN';
         }
       })();
     </script>

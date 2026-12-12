@@ -1,31 +1,32 @@
 import { useEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
-import { ChevronDown, ChevronUp, Database, ListChecks, LogIn, LogOut, Plus, RefreshCw, Settings, Upload, User } from 'lucide-react'
+import { ChevronDown, ChevronUp, Database, Languages, ListChecks, LogIn, LogOut, Plus, RefreshCw, Settings, Upload, User } from 'lucide-react'
 import FeedbackFooter from './FeedbackFooter'
 import { MAX_SIGNED_IN_ACCOUNTS } from './accounts'
 import type { SignedInAccount, SignedOutAccount } from './accounts'
+import { useI18n } from './i18n'
 
 export type WorkspaceView = 'import' | 'tasks' | 'metadata'
 export type Health = 'checking' | 'healthy' | 'unavailable'
 export type ShellUser = { id: string; email: string; username: string; role: string }
-
-const healthLabels: Record<Health, string> = {
-  checking: '正在检查连接',
-  healthy: '服务连接正常',
-  unavailable: '服务暂时不可用',
-}
 
 export function BrandMark() {
   return <span className="brand-mark" aria-hidden="true">V</span>
 }
 
 export function HealthStatus({ health, busy, onRecheck }: { health: Health; busy: boolean; onRecheck: () => void }) {
+  const { t } = useI18n()
+  const healthLabels: Record<Health, string> = {
+    checking: t.shell.healthChecking,
+    healthy: t.shell.healthHealthy,
+    unavailable: t.shell.healthUnavailable,
+  }
   return (
     <div className="status-row">
       <span className={`status-dot ${health}`} aria-hidden="true" />
       <span role="status">{healthLabels[health]}</span>
       <button className="text-button" type="button" onClick={onRecheck} disabled={health === 'checking' || busy}>
-        <RefreshCw size={12} aria-hidden="true" />重新检查
+        <RefreshCw size={12} aria-hidden="true" />{t.shell.recheck}
       </button>
     </div>
   )
@@ -44,6 +45,7 @@ export default function AppShell({
   onRecheck,
   onOpenAuth,
   onOpenSettings,
+  onToggleGuestLanguage,
   onSwitchAccount,
   onLogoutAccount,
   onAddAccount,
@@ -65,6 +67,7 @@ export default function AppShell({
   onRecheck: () => void
   onOpenAuth: () => void
   onOpenSettings: () => void
+  onToggleGuestLanguage: () => void
   onSwitchAccount: (userId: string) => void
   onLogoutAccount: (userId: string) => void
   onAddAccount: () => void
@@ -74,6 +77,7 @@ export default function AppShell({
   supportEmail: unknown
   children: ReactNode
 }) {
+  const { t } = useI18n()
   const [menuOpen, setMenuOpen] = useState(false)
   const [listExpanded, setListExpanded] = useState(true)
   const [menuNotice, setMenuNotice] = useState('')
@@ -123,7 +127,7 @@ export default function AppShell({
 
   function handleLimitAction(action: () => void) {
     if (atAccountLimit) {
-      setMenuNotice(`最多同时登录 ${MAX_SIGNED_IN_ACCOUNTS} 个账户，请先退出其中一个账户。`)
+      setMenuNotice(t.shell.maxAccountsNotice(MAX_SIGNED_IN_ACCOUNTS))
       return
     }
     setMenuNotice('')
@@ -135,18 +139,18 @@ export default function AppShell({
     <div className="app-shell">
       <aside className="sidebar">
         <div className="brand"><BrandMark /><span>Video Summary</span></div>
-        <nav className="side-nav" aria-label="工作区导航">
-          <span className="side-nav-label">工作区</span>
+        <nav className="side-nav" aria-label={t.shell.navAria}>
+          <span className="side-nav-label">{t.shell.workspaceLabel}</span>
           <button type="button" className="nav-item" aria-current={view === 'import' ? 'page' : undefined} onClick={() => onView('import')}>
-            <Upload size={16} aria-hidden="true" />导入视频
+            <Upload size={16} aria-hidden="true" />{t.shell.navImport}
           </button>
-          <button type="button" className="nav-item" aria-current={view === 'tasks' ? 'page' : undefined} onClick={() => onView('tasks')} title={newTasks ? '有新创建的任务' : undefined}>
-            <ListChecks size={16} aria-hidden="true" />我的任务{newTasks && <span className="nav-badge" aria-hidden="true" />}
+          <button type="button" className="nav-item" aria-current={view === 'tasks' ? 'page' : undefined} onClick={() => onView('tasks')} title={newTasks ? t.shell.newTasksTitle : undefined}>
+            <ListChecks size={16} aria-hidden="true" />{t.shell.navTasks}{newTasks && <span className="nav-badge" aria-hidden="true" />}
           </button>
           {admin && <>
-            <span className="side-nav-label">管理</span>
+            <span className="side-nav-label">{t.shell.adminLabel}</span>
             <button type="button" className="nav-item" aria-current={view === 'metadata' ? 'page' : undefined} onClick={() => onView('metadata')}>
-              <Database size={16} aria-hidden="true" />任务元数据
+              <Database size={16} aria-hidden="true" />{t.shell.navMetadata}
             </button>
           </>}
         </nav>
@@ -155,7 +159,7 @@ export default function AppShell({
           <FeedbackFooter configured={supportEmail} />
           <div className="account-wrap" ref={accountWrapRef}>
             {menuOpen && (user || hasKnownAccounts) && (
-              <div className="account-popover" role="dialog" aria-label="账户菜单">
+              <div className="account-popover" role="dialog" aria-label={t.shell.accountMenuAria}>
                 <div className="account-popover-current">
                   {user ? (
                     <>
@@ -165,7 +169,7 @@ export default function AppShell({
                       <div className="account-popover-head">
                         <strong title={displayName}>{displayName}</strong>
                         <span title={user.email}>{user.email}</span>
-                        <span className="account-role-pill">{admin ? '管理员账户' : '个人账户'}</span>
+                        <span className="account-role-pill">{admin ? t.shell.roleAdmin : t.shell.roleUser}</span>
                       </div>
                     </>
                   ) : (
@@ -174,8 +178,8 @@ export default function AppShell({
                         <User size={16} aria-hidden="true" />
                       </div>
                       <div className="account-popover-head">
-                        <strong>未登录（访客）</strong>
-                        <span>可切入已登录账户或重新登录</span>
+                        <strong>{t.shell.guestTitle}</strong>
+                        <span>{t.shell.guestSubtitle}</span>
                       </div>
                     </>
                   )}
@@ -183,7 +187,7 @@ export default function AppShell({
                     type="button"
                     className="account-collapse-btn"
                     aria-expanded={listExpanded}
-                    aria-label={listExpanded ? '折叠账户列表' : '展开账户列表'}
+                    aria-label={listExpanded ? t.shell.collapseAccounts : t.shell.expandAccounts}
                     onClick={() => setListExpanded(value => !value)}
                   >
                     {listExpanded ? <ChevronUp size={16} aria-hidden="true" /> : <ChevronDown size={16} aria-hidden="true" />}
@@ -216,10 +220,10 @@ export default function AppShell({
                             type="button"
                             className="account-row-action"
                             disabled={busy}
-                            aria-label={`退出 ${accountName}`}
+                            aria-label={t.shell.logoutAccountAria(accountName)}
                             onClick={() => { setMenuNotice(''); onLogoutAccount(account.id) }}
                           >
-                            退出
+                            {t.shell.logoutBtn}
                           </button>
                         </div>
                       )
@@ -235,7 +239,7 @@ export default function AppShell({
                               <strong title={accountName}>{accountName}</strong>
                               <span title={account.email}>{account.email}</span>
                             </span>
-                            <span className="account-status-pill">已退出</span>
+                            <span className="account-status-pill">{t.shell.signedOutPill}</span>
                           </div>
                           <div className="account-signedout-actions">
                             <button
@@ -244,7 +248,7 @@ export default function AppShell({
                               disabled={busy}
                               onClick={() => handleLimitAction(() => onSignInKnownAccount(account.email))}
                             >
-                              登录
+                              {t.shell.signInBtn}
                             </button>
                             <button
                               type="button"
@@ -252,7 +256,7 @@ export default function AppShell({
                               disabled={busy}
                               onClick={() => { setMenuNotice(''); onRemoveSignedOutAccount(account.id) }}
                             >
-                              移除
+                              {t.shell.removeBtn}
                             </button>
                           </div>
                         </div>
@@ -269,7 +273,7 @@ export default function AppShell({
                     onClick={() => handleLimitAction(onAddAccount)}
                   >
                     <Plus size={15} aria-hidden="true" />
-                    <span>添加其他账户</span>
+                    <span>{t.shell.addOtherAccount}</span>
                   </button>
                   {user && (
                     <button
@@ -279,7 +283,7 @@ export default function AppShell({
                       disabled={busy}
                     >
                       <LogOut size={15} aria-hidden="true" />
-                      <span>{busy ? '正在退出…' : '退出登录'}</span>
+                      <span>{busy ? t.shell.loggingOut : t.shell.logOut}</span>
                     </button>
                   )}
                 </div>
@@ -298,7 +302,7 @@ export default function AppShell({
                   <div className="account-avatar" aria-hidden="true">{displayName.slice(0, 1).toUpperCase()}</div>
                   <div className="account-details">
                     <strong title={displayName}>{displayName}</strong>
-                    <span>{admin ? '管理员账户' : '个人账户'}</span>
+                    <span>{admin ? t.shell.roleAdmin : t.shell.roleUser}</span>
                   </div>
                 </button>
                 <button
@@ -306,31 +310,44 @@ export default function AppShell({
                   className="icon-button"
                   onClick={() => { setMenuOpen(false); onOpenSettings() }}
                   disabled={busy}
-                  aria-label="设置"
-                  title="设置"
+                  aria-label={t.shell.settings}
+                  title={t.shell.settings}
                 >
                   <Settings size={16} aria-hidden="true" />
-                  <span className="logout-text">设置</span>
+                  <span className="logout-text">{t.shell.settings}</span>
                 </button>
               </div>
             ) : (
-              <button
-                type="button"
-                className="account-guest-button"
-                aria-expanded={hasKnownAccounts ? menuOpen : undefined}
-                aria-haspopup={hasKnownAccounts ? 'dialog' : undefined}
-                onClick={() => {
-                  if (hasKnownAccounts) {
-                    setMenuOpen(value => !value)
-                  } else {
-                    onOpenAuth()
-                  }
-                }}
-                disabled={busy}
-              >
-                <LogIn size={16} aria-hidden="true" />
-                <span>{checkingSession ? '正在确认登录状态…' : '登录 / 注册'}</span>
-              </button>
+              <div className="account-guest-row">
+                <button
+                  type="button"
+                  className="account-guest-button"
+                  aria-expanded={hasKnownAccounts ? menuOpen : undefined}
+                  aria-haspopup={hasKnownAccounts ? 'dialog' : undefined}
+                  onClick={() => {
+                    if (hasKnownAccounts) {
+                      setMenuOpen(value => !value)
+                    } else {
+                      onOpenAuth()
+                    }
+                  }}
+                  disabled={busy}
+                >
+                  <LogIn size={16} aria-hidden="true" />
+                  <span>{checkingSession ? t.shell.checkingSession : t.shell.signInOrRegister}</span>
+                </button>
+                <button
+                  type="button"
+                  className="guest-lang-button"
+                  onClick={onToggleGuestLanguage}
+                  disabled={busy}
+                  aria-label={t.shell.guestLangAria}
+                  title={t.shell.guestLangTitle}
+                >
+                  <Languages size={15} aria-hidden="true" />
+                  <span>{t.shell.guestLangLabel}</span>
+                </button>
+              </div>
             )}
           </div>
         </div>

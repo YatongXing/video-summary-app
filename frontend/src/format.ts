@@ -1,3 +1,5 @@
+import type { UILanguage } from './i18n'
+
 export const QWEN_MODEL = 'qwen3.8-omni-flash'
 export const DEEPSEEK_MODEL = 'deepseek-v4.1-flash'
 
@@ -27,6 +29,17 @@ export const TASK_STATUS_LABELS: Record<string, string> = {
 export function formatDurationZh(value: number): string {
   const total = Math.max(0, Math.ceil(value))
   return `${Math.floor(total / 3600)} 小时 ${Math.floor((total % 3600) / 60)} 分 ${total % 60} 秒`
+}
+
+export function formatDuration(value: number, language: UILanguage = 'zh'): string {
+  const total = Math.max(0, Math.ceil(value))
+  const h = Math.floor(total / 3600)
+  const m = Math.floor((total % 3600) / 60)
+  const s = total % 60
+  if (language === 'en') {
+    return `${h}h ${m}m ${s}s`
+  }
+  return `${h} 小时 ${m} 分 ${s} 秒`
 }
 
 export function formatChapterStamp(seconds: number): string {

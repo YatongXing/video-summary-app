@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import type { FormEvent } from 'react'
 import { X } from 'lucide-react'
+import { useI18n } from './i18n'
 
 export type AuthMode = 'login' | 'register'
 
@@ -25,6 +26,7 @@ export default function AuthModal({
   onSubmitLogin: (email: string, password: string) => Promise<void>
   onSubmitRegister: (email: string, password: string, username: string) => Promise<void>
 }) {
+  const { t } = useI18n()
   const [mode, setMode] = useState<AuthMode>('login')
   const [email, setEmail] = useState('')
   const [username, setUsername] = useState('')
@@ -82,33 +84,33 @@ export default function AuthModal({
         aria-labelledby="auth-modal-title"
       >
         <div className="modal-header">
-          <h2 id="auth-modal-title">{mode === 'register' ? '创建你的账户' : '登录你的工作区'}</h2>
+          <h2 id="auth-modal-title">{mode === 'register' ? t.auth.titleRegister : t.auth.titleLogin}</h2>
           <button
             type="button"
             className="modal-close"
             onClick={onClose}
             disabled={busy}
-            aria-label="关闭登录窗口"
+            aria-label={t.auth.closeAria}
           >
             <X size={18} aria-hidden="true" />
           </button>
         </div>
         <p className="intro">
-          {mode === 'register' ? '用邮箱注册，即可私密地管理你的视频与笔记。' : '用邮箱和密码登录，继续整理你的视频笔记。'}
+          {mode === 'register' ? t.auth.introRegister : t.auth.introLogin}
         </p>
         {error && <p className="message error" role="alert">{error}</p>}
         {notice && <p className="message notice" role="status">{notice}</p>}
-        <div className="mode-switch" aria-label="账户操作">
+        <div className="mode-switch" aria-label={t.auth.modeAria}>
           <button type="button" aria-pressed={mode === 'login'} onClick={() => switchMode('login')} disabled={busy}>
-            登录
+            {t.auth.tabLogin}
           </button>
           <button type="button" aria-pressed={mode === 'register'} onClick={() => switchMode('register')} disabled={busy}>
-            注册账户
+            {t.auth.tabRegister}
           </button>
         </div>
         <form onSubmit={(event) => void handleSubmit(event)} aria-busy={busy}>
           <div className="field">
-            <label htmlFor="auth-email">邮箱</label>
+            <label htmlFor="auth-email">{t.auth.emailLabel}</label>
             <input
               id="auth-email"
               name="email"
@@ -124,7 +126,7 @@ export default function AuthModal({
           </div>
           {mode === 'register' && (
             <div className="field">
-              <label htmlFor="auth-username">用户名（选填）</label>
+              <label htmlFor="auth-username">{t.auth.usernameOptional}</label>
               <input
                 id="auth-username"
                 name="username"
@@ -138,7 +140,7 @@ export default function AuthModal({
             </div>
           )}
           <div className="field">
-            <label htmlFor="auth-password">密码</label>
+            <label htmlFor="auth-password">{t.auth.passwordLabel}</label>
             <input
               id="auth-password"
               name="password"
@@ -153,7 +155,7 @@ export default function AuthModal({
             />
           </div>
           <button className="primary" type="submit" disabled={busy}>
-            {busy ? '正在处理…' : mode === 'register' ? '创建个人账户' : '登录'}
+            {busy ? t.auth.submitting : mode === 'register' ? t.auth.submitRegister : t.auth.submitLogin}
           </button>
         </form>
       </section>

@@ -32,7 +32,7 @@ export async function fixture(root){
  }
  const task=(id,status)=>({id,input_kind:'LOCAL',filename:id===tid?'synthetic.mp4':'state-'+status+'.mp4',status,submitted_at:new Date().toISOString(),started_at:status==='QUEUED'?null:new Date().toISOString(),finished_at:['QUEUED','PROCESSING'].includes(status)?null:new Date().toISOString(),retry_count:0,retry_allowed:status==='FAILED',cooldown_seconds:0,failure_category:status==='FAILED'?'INTERNAL':null,refund_status:status==='QUEUED'?'NOT_CHARGED':'CHARGED',api_fee_warning:false,processing_seconds:1,output_language:'zh',note_style:'detailed'})
  state.tasks=[task(tid,'SUCCEEDED'),task(uuid(2),'QUEUED'),task(uuid(3),'PROCESSING'),task(uuid(4),'FAILED'),task(uuid(5),'CANCELLED')]
- const publicUser=acc=>({id:acc.id,email:acc.email,username:acc.username,role:acc.role,theme_preference:acc.theme_preference})
+ const publicUser=acc=>({id:acc.id,email:acc.email,username:acc.username,role:acc.role,theme_preference:acc.theme_preference,language_preference:acc.language_preference})
  const sessionFor=acc=>({user:publicUser(acc),csrf_token:'synthetic-csrf-only'})
  const activeAcc=()=>state.activeUserId?signedIn.get(state.activeUserId)||null:null
  const findKnownByEmail=email=>[...knownUsers.values()].find(u=>u.email===email)||null
@@ -59,7 +59,7 @@ export async function fixture(root){
     if(!acc){
      const role=targetEmail.startsWith('admin')?'ADMIN':'USER'
      const id=targetEmail.startsWith('second')?uuid(12):role==='ADMIN'?aid:uid
-     acc={id,email:targetEmail,username:targetEmail.split('@')[0].slice(0,32),role,theme_preference:'system',password:body.password||'synthetic-only-password'}
+     acc={id,email:targetEmail,username:targetEmail.split('@')[0].slice(0,32),role,theme_preference:'system',language_preference:'zh',password:body.password||'synthetic-only-password'}
     }
     const others=[...signedIn.values()].filter(u=>u.id!==acc.id)
     if(body.add_account&&others.length>=3)return json({code:'MAX_ACCOUNTS_REACHED',detail:'Maximum 3 signed-in accounts reached'},409)
@@ -82,6 +82,7 @@ export async function fixture(root){
      username:typeof body.username==='string'&&body.username.trim()?body.username.trim().slice(0,32):targetEmail.split('@')[0].slice(0,32),
      role:'USER',
      theme_preference:'system',
+     language_preference:['zh','en'].includes(body.language_preference)?body.language_preference:'zh',
      password:body.password||'synthetic-only-password',
     }
     if(!body.add_account)signedIn.clear()
@@ -131,8 +132,11 @@ export async function fixture(root){
     return json({},204)
    }
    if(path==='/api/account/preferences'&&req.method==='PATCH'){
-    if(!['system','light','gray','black'].includes(body.theme_preference))return json({detail:'Invalid request'},422)
-    acc.theme_preference=body.theme_preference
+    const hasTheme=body.theme_preference!==undefined
+    const hasLang=body.language_preference!==undefined
+    if((!hasTheme&&!hasLang)||(hasTheme&&!['system','light','gray','black'].includes(body.theme_preference))||(hasLang&&!['zh','en'].includes(body.language_preference)))return json({detail:'Invalid request'},422)
+    if(hasTheme)acc.theme_preference=body.theme_preference
+    if(hasLang)acc.language_preference=body.language_preference
     return json({user:publicUser(acc)})
    }
    if(path==='/api/account'&&req.method==='DELETE'){
@@ -216,8 +220,8 @@ export async function fixture(root){
    async logout(){
     await wait("Boolean(document.querySelector('.account-trigger'))")
     await run("document.querySelector('.account-trigger').click()")
-    await wait("Boolean(document.querySelector('.account-popover'))")
-    await click('退出登录',"document.querySelector('.account-popover')")
+    await wait("Boolean(document.querySelector('.account-popover .account-footer-logout'))")
+    await run("document.querySelector('.account-popover .account-footer-logout').click()")
     await wait("Boolean(document.querySelector('.account-guest-button'))")
    },
   }

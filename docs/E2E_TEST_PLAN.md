@@ -7,7 +7,7 @@
 | 场景 | 验证要点 |
 | --- | --- |
 | E2E-01 账户与角色 | 首次进入展示「导入视频」页面，触发受保护功能或左下角入口弹出登录/注册窗口；注册支持选填用户名（留空默认取邮箱 `@` 前缀）并自动建立会话；每次新登录需密码、普通注册仅创建 USER 角色、管理员仅手动创建、密码哈希存储、认证限速。 |
-| E2E-01A 账户设置、多账户与外观 | 左下角账户弹出菜单默认展开多账户列表（可折叠/展开），最多同时保持 3 个已登录账户（超限提示并服务端 `409` 拦截），支持免密一键切换（回「导入视频」页并重置表单、同步主题）、单独登出其他账户、移除已退出记录及底部退出当前账户至访客态；右侧「设置」弹窗为 Master-Detail 布局（仅「账户」「外观」两项）；「账户」支持改用户名、验密改邮箱、验密改密码（保留当前会话并吊销其他会话）及验密硬删账户（拦截 `PROCESSING` 任务与最后一名活跃管理员，否则清除全部 DB 记录与私有存储媒体）；「外观」支持跟随系统及白/灰/黑主题切换与偏好同步。 |
+| E2E-01A 账户设置、多账户与体验偏好 | 左下角账户弹出菜单默认展开多账户列表（可折叠/展开），最多同时保持 3 个已登录账户（超限提示并服务端 `409` 拦截），支持免密一键切换（回「导入视频」页并重置表单、同步主题与语言）、单独登出其他账户、移除已退出记录及底部退出当前账户至访客态（保留本地语言）；未登录时左下角提供轻量语言切换按钮且注册新账号继承当前语言；右侧「设置」弹窗为 Master-Detail 布局（顶部「账户」，下方「体验 / Experience」包含「外观」「语言」两项）；「账户」支持改用户名、验密改邮箱、验密改密码（保留当前会话并吊销其他会话）及验密硬删账户（拦截 `PROCESSING` 任务与最后一名活跃管理员，否则清除全部 DB 记录与私有存储媒体）；「外观」支持跟随系统及白/灰/黑主题切换与偏好同步；「语言」下拉支持 `简体中文` / `English`（无国旗与时间格式），双端持久化并联动「导入视频」默认输出语言。 |
 | E2E-02 授权与内容隔离 | 未登录受拒；未勾选授权不建任务；USER/ADMIN 跨用户读取笔记、字幕、导出及删除均 404 拒绝；实时角色变更阻断在途读取。 |
 | E2E-03 输入与媒体校验 | 本地 MP4/MOV（2 GB/2 小时，H.264 + AAC/MP3/无音轨）与 Bilibili（字幕优先 / ≤64 MiB AAC / ≤256 MiB 结合画面 MP4）实际属性与可解码性校验，拒绝伪装/损坏/超限输入，无静默截断。 |
 | E2E-04 扣额与自然恢复 | 上传/排队不扣、开始处理扣 1 次；普通用户余额上限 1 且 6 小时恢复，零余额维持计时；退款不重置恢复计时。 |
@@ -22,7 +22,7 @@
 
 ## 2. 本机部署与门禁回归
 
-- **迁移与最小权限**：新空库按序应用 `001`～`017` 迁移（`001`～`016` 保持发布指纹不变）；隔离 `init`、非 superuser `maintenance` 与无 DDL/切角色/开关门权限的 `runtime` 身份。
+- **迁移与最小权限**：新空库按序应用 `001`～`018` 迁移（`001`～`017` 保持原有校验与字节不变）；隔离 `init`、非 superuser `maintenance` 与无 DDL/切角色/开关门权限的 `runtime` 身份。
 - **维护门禁与容器隔离**：默认 `CLOSED` 并跨重启保持，失信 fail-closed；`CLOSED` 时 `/api/health/live` 返回 `200`、`/api/health/ready` 及业务接口返回 `503`；`maintenance open` 后恢复。Web 仅绑定 IPv4 回环端口，应用服务以 UID `10001` 运行；隔离验收资源按项目标签完整回收。
 
 ## 3. 自动化与验证入口
@@ -42,8 +42,9 @@
 | --- | --- |
 | Qwen 与 DeepSeek 对齐自动化回归 | 隔离测试容器（`backend/Dockerfile --target test` + 临时 PostgreSQL 17 容器）执行 20 个后端测试文件共 **`360 passed, 38 subtests passed`**；随后在修复大摘要写超时、`ImportForm` 重置「结合画面」与下载器 `backupUrl` 提升后，复测 `test_deepseek_adapter.py` + `test_qwen_adapter.py` **`33 passed, 38 subtests passed`**，下载器镜像 `vsa-stage-c-014-downloader:fix-20261202` 内执行 `test_bilibili_downloader.py` **`9 passed`**；前端 `npm run build`、`ui-smoke.mjs` 与 `import-wait-smoke.mjs`（Mock API + Chrome 无头浏览器）全部通过。 |
 | 隔离真实 `qwen3.8-omni-flash` 冒烟 | 一次性隔离容器（6 秒合成 H.264+AAC MP4）：验证 `upload_audio` + `qwen-audio-3.1-asr-flash-filetrans` ASR（`ASR_SUBMITTING`→`ASR_WAITING`→`ASR_COMPLETE`）、`enable_thinking=True` 纯画面笔记（`request_id=chatcmpl-e29a2c15-2961-991e-a926-470bfce897e8`，`in=793/out=503`）、`visual_facts_only=True`（`enable_thinking=False` + `json_object`，`request_id=chatcmpl-ceadb334-fc4d-9e96-9cd0-60f32dc508fe`，`in=470/out=47`，1 条事实通过校验）及含文稿与画面的笔记生成（`request_id=chatcmpl-d299b9dd-4e96-9a6a-8365-52099270aa7f`，`in=808/out=357`）。 |
-| 正式实例 `vsa-local` 当前上线状态 | 已通过维护门禁切换 `api` 至 `multi-account-20261210`（`sha256:ce69a98d…`）、`web` 至 `multi-account-20261210`（`sha256:87686252…`），按 `CLOSED`→重建 `api`/`web`（`live=200`/`ready=503`）→`OPEN` 流程上线；`worker` 保持 `qwen-align-20261202-r2`，`bilibili-downloader`/`bilibili-egress` 保持 `fix-20261202`，DB 迁移 `001`～`017`，`ready=200`、`config/public=200`、`/api/auth/accounts=200`、静态首页 `200`。 |
+| 正式实例 `vsa-local` 当前上线状态 | 已通过维护门禁切换 `api` 至 `lang-018-20261211`（`sha256:e1954463…`）、`web` 至 `lang-018-20261211`（`sha256:c1fd9f55…`），按 `CLOSED`→应用 `018_user_language_preference.sql`→重建 `api`/`web`（`live=200`/`ready=503`）→`OPEN` 流程上线；`worker` 保持 `qwen-align-20261202-r2`，`bilibili-downloader`/`bilibili-egress` 保持 `fix-20261202`，DB 迁移 `001`～`018`，`ready=200`、`config/public=200`、`/api/auth/accounts=200`、静态首页 `200`。 |
 | 桌面端 SaaS UI 重设计及任务搜索/按需轮询回归（2026-12-04） | `frontend/` 执行 `npm run build`（`tsc --noEmit` + `vite build`）、`tests/ui-smoke.mjs`（21 项检查，含视频名 300ms 防抖搜索、清空复位、迟到响应拦截及终态零轮询）与 `tests/import-wait-smoke.mjs`（Mock API + Chrome 无头浏览器）全部通过；后端修改已通过 `py_compile` 语法检查、镜像导入校验与补充 `test_list_tasks_filename_search_literal_pagination_and_isolation` 单测（跳过隔离 PG 17 `pytest`）。桌面端视口截图已归档于 `docs/archive/ui-redesign-desktop/`；未运行真实模型测试及 `verify_source_build.py`。 |
 | SaaS 账户菜单、设置弹窗与主题切换回归（2026-12-10） | 隔离测试容器（`vsa-saas-account-test:tmp` + 临时 PostgreSQL 17 容器 `postgres:17-alpine`）执行 `tests/test_auth.py`、`tests/test_account.py`、`tests/test_tasks.py` 与 `tests/test_migrations.py` 共 **`62 passed`**（覆盖迁移 `017` 回填/触发器、注册自动登录及默认用户名、改用户名/邮箱/密码/主题与验密硬删账户全表及存储清理）；前端 `npm run build`、`tests/ui-smoke.mjs`（24 项检查，Mock API + Chrome 无头浏览器）与 `tests/import-wait-smoke.mjs` 全部通过；临时测试容器、网络与镜像已清理。随后已获准完成正式库 `017` 迁移与 `vsa-local` `api`/`web` 升级上线。 |
 | 多账户并发登录与一键切换回归（2026-12-10） | 隔离测试容器（`vsa-saas-account-test:tmp` + 临时 PostgreSQL 17 容器 `postgres:17-alpine`）执行 `tests/test_auth.py`、`tests/test_account.py`、`tests/test_tasks.py` 与 `tests/test_migrations.py` 共 **`63 passed`**（新增覆盖 3 账户并发会话、第 4 账户 `409 MAX_ACCOUNTS_REACHED`、免密 `/auth/switch`、单独登出其他账户、访客态切入及删除账户清理 `vsa_accounts`）；前端 `npm run build`、`tests/ui-smoke.mjs`（25 项检查，Mock API + Chrome 无头浏览器）与 `tests/import-wait-smoke.mjs` 全部通过；临时测试容器、网络与镜像已清理，随后已获准上线至正式实例 `vsa-local`。 |
+| 应用语言设置、体验分组与 `018` 迁移回归（2026-12-11） | 宿主机虚拟环境（`pytest 9.2.0` + 临时隔离 PostgreSQL 17 容器 `postgres:17-alpine`）执行本次改动相关的 `tests/test_auth.py`、`tests/test_account.py` 与 `tests/test_migrations.py` 共 **`27 passed`**（覆盖迁移 `018`、`language_preference` 注册继承、`/account/preferences` 单独/联合更新与 422 校验及跨 `/auth/me`、`/auth/accounts`、`/auth/switch` 保持）；前端 `npm run build`、`tests/ui-smoke.mjs`（25 项检查，Mock API + Chrome 无头浏览器，覆盖「体验 / Experience」分组、「语言 / Language」下拉、访客快捷切换与注册继承、输出语言联动及登出保留）与 `tests/import-wait-smoke.mjs` 全部通过；临时测试容器已清理。随后已完成正式库 `018` 迁移与 `vsa-local` `api`/`web` 升级上线。 |
 | 仍待实测项 | `fix-20261202` + `qwen-align-20261202-r2` 正式上线后的有人声 Bilibili 视频独立音轨导入、结合画面多批 `qwen3.8-omni-flash` 真实端到端导入，以及 `verify_source_build.py` 完整源码编排重跑尚未执行。 |

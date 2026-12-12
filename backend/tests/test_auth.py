@@ -71,6 +71,7 @@ def test_registration_persists_hash_and_login_logout(auth_db):
             assert registered["role"] == "USER"
             assert registered["username"] == "owner"
             assert registered["theme_preference"] == "system"
+            assert registered["language_preference"] == "zh"
             reg_cookie = reg_response.headers["set-cookie"].lower()
             assert "httponly" in reg_cookie and "samesite=strict" in reg_cookie
             row = auth_db.execute("SELECT password_hash FROM users").fetchone()

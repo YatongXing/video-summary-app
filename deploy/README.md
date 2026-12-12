@@ -1,6 +1,6 @@
 # 本机部署与运维
 
-本机正式实例 `vsa-local` 当前运行 `2.0` 单语纯 Markdown 笔记版本（数据库迁移至 `001`～`017`，含 `017_user_profile_and_theme.sql`），默认模型 `Qwen3.8-Omni-Flash`，常驻可选 `DeepSeek-V4.1-Flash`（两条路径共用抽帧 + 千问临时 OSS 音频异步 ASR 管线），开启 Bilibili 导入。部署基于 Docker Desktop `desktop-linux` 上下文，Web 仅绑定回环地址 `127.0.0.1:18080`。
+本机正式实例 `vsa-local` 当前运行 `2.0` 单语纯 Markdown 笔记版本（数据库迁移至 `001`～`018`，含 `018_user_language_preference.sql`），默认模型 `Qwen3.8-Omni-Flash`，常驻可选 `DeepSeek-V4.1-Flash`（两条路径共用抽帧 + 千问临时 OSS 音频异步 ASR 管线），开启 Bilibili 导入。部署基于 Docker Desktop `desktop-linux` 上下文，Web 仅绑定回环地址 `127.0.0.1:18080`。
 
 首次搭建新实例请参考[从这里开始](../docs/GETTING_STARTED.md)；已执行的验证与待测范围见[实测验证记录](../docs/E2E_TEST_PLAN.md#实测验证记录)。
 
@@ -8,11 +8,11 @@
 
 - **Compose 与环境**：显式指定 `--context desktop-linux`、项目 `vsa-local`、`COMPOSE_DISABLE_ENV_FILE=1` 与仓库外私密配置，按顺序加载 `compose.wp07.yaml`、`compose.s3-12.yaml`、`compose.stage-c.yaml` 及发布叠加配置。`DASHSCOPE_API_KEY` 仅传给 Worker；`SUPPORT_EMAIL`（留空则隐藏页脚链接）与 `DEEPSEEK_ENABLED` 注入 API/Worker。
 - **当前上线版本**：
-  - `api`：`vsa-main-c120-api:multi-account-20261210`（`sha256:ce69a98d…`）、`web`：`vsa-main-c120-web:multi-account-20261210`（`sha256:87686252…`）（叠加 `release/multi-account-2026-12-10/compose.multi-account.yaml`，含 Google 风格可折叠多账户并发登录菜单、最多 3 账户上限与免密一键切换，及前述 SaaS 账户/设置/主题与迁移 `017`）
+  - `api`：`vsa-main-c120-api:lang-018-20261211`（`sha256:e1954463…`）、`web`：`vsa-main-c120-web:lang-018-20261211`（`sha256:c1fd9f55…`）（叠加 `release/lang-018-2026-12-11/compose.lang-018.yaml`，含设置「体验 / Experience」分组与「语言 / Language」全界面中英切换、访客快捷语言切换、注册语言继承、导入输出语言联动与迁移 `018`）
   - `worker`：`vsa-main-c120-worker:qwen-align-20261202-r2`
   - `bilibili-downloader` / `bilibili-egress` / `bilibili-sockets`：`vsa-stage-c-014-downloader:fix-20261202`（自动提升合规 443 `backupUrl`）
 - **保留回退基线**：
-  - `vsa-main-c120-api:saas-account-017-20261210`、`vsa-main-c120-web:saas-account-017-20261210`（`api` / `web` 最近可用回退版，与 `001`～`017` 数据库账本完全兼容）
+  - `vsa-main-c120-api:multi-account-20261210`（`sha256:ce69a98d…`）、`vsa-main-c120-web:multi-account-20261210`（`sha256:87686252…`）（`api` / `web` 最近可用回退版，与 `001`～`018` 数据库账本兼容；`018` 仅新增带默认 `'zh'` 的 `language_preference` 列）
   - `vsa-main-c120-worker:qwen-align-20261202-r2` / `notes-016-20261202`
   - `vsa-stage-c-014-downloader:fix-20261202` / `fix-20261201`
   - 资源淘汰与清理审批遵循[本机部署资源保留与退役](../AGENTS.md#本机部署资源保留与退役)。
@@ -39,4 +39,4 @@ Invoke-WebRequest -UseBasicParsing http://127.0.0.1:18080/api/health/ready
 - 受信维护入口仅通过一次性 `maintenance` 服务运行，禁止将维护或初始化凭据挂载至 API/Worker：
   - `python -m app.maintenance status|close|open`：核对部署身份并切换严格门禁。
   - `python -m app.cleanup_ops status|health|retry`：只读巡检清理作业队列、检查 `cleanup_alerts` 持续告警与活性，并在核实存储恢复后受控重排阻塞作业（细节见[删除、清理与维护设计](../docs/design/DELETION_OPERATIONS.md)）。
-- 故障或回退时：先置 `CLOSED` 停止外部入口，排空在途处理并保留全部持久卷（**禁止 `down --volumes`**）。可回退至与当前 `001`～`017` 账本及独立删除控制兼容的镜像（`017` 包含 `BEFORE INSERT` 默认用户名触发器，向后兼容 `ui-redesign-20261204-r2` / `ui-redesign-20261204-r3`）；任何获准恢复必须在恢复后重放删除控制并撤销旧会话。
+- 故障或回退时：先置 `CLOSED` 停止外部入口，排空在途处理并保留全部持久卷（**禁止 `down --volumes`**）。可回退至与当前 `001`～`018` 账本及独立删除控制兼容的镜像（`018` 为 `language_preference` 提供默认值 `'zh'`，`017` 包含 `BEFORE INSERT` 默认用户名触发器，向后兼容 `multi-account-20261210` 与 `saas-account-017-20261210`）；任何获准恢复必须在恢复后重放删除控制并撤销旧会话。

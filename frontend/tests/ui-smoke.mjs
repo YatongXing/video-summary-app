@@ -15,8 +15,21 @@ try{
  await f.navigate()
  assert.equal(await run('Boolean(document.querySelector(".feedback-footer"))'),false)
  assert.equal(await run('Boolean(document.querySelector("[aria-label=设置]"))'),false)
+ assert.equal(await run('document.documentElement.lang'),'zh-CN')
  assert(await run('document.querySelector("#import-title")?.textContent.includes("导入视频")'))
- mark('guest lands on import page without settings button and hidden unconfigured footer')
+ assert.equal(await run('document.querySelector("#note-language").value'),'zh')
+ assert.equal(await run('document.querySelector(".guest-lang-button")?.textContent.trim()'),'EN')
+ await run('document.querySelector(".guest-lang-button").click()')
+ await wait("document.documentElement.lang==='en'")
+ assert.equal(await run('localStorage.getItem("vsa_language_preference")'),'en')
+ assert.equal(await run('document.querySelector("#import-title")?.textContent.trim()'),'Import Video')
+ assert.equal(await run('document.querySelector("#note-language").value'),'en')
+ assert.equal(await run('document.querySelector(".guest-lang-button")?.textContent.trim()'),'中')
+ await run('document.querySelector(".guest-lang-button").click()')
+ await wait("document.documentElement.lang==='zh-CN'")
+ assert.equal(await run('localStorage.getItem("vsa_language_preference")'),'zh')
+ assert.equal(await run('document.querySelector("#note-language").value'),'zh')
+ mark('guest lands on import page without settings button, hidden footer, and guest language toggle syncs UI and note language')
 
  // Guest can fill import form; submitting or clicking My Tasks opens AuthModal without losing form state
  await input('#extra-prompt','保留公式推导')
@@ -59,10 +72,11 @@ try{
  assert.equal(await run('document.querySelector(".account-details strong").textContent'),'defaultprefix')
  mark('blank username registration defaults to email prefix')
 
- // Settings Master-Detail modal: Account (4 ops) + Appearance (system / light / gray / black)
+ // Settings Master-Detail modal: Account (4 ops) + Experience (Appearance + Language)
  await run("document.querySelector('[aria-label=设置]').click()")
  await wait("Boolean(document.querySelector('.settings-modal'))")
- assert.deepEqual(await run("Array.from(document.querySelectorAll('.settings-nav-item')).map(b=>b.textContent.trim())"),['账户','外观'])
+ assert.deepEqual(await run("Array.from(document.querySelectorAll('.settings-nav-item')).map(b=>b.textContent.trim())"),['账户','外观','语言'])
+ assert.equal(await run("document.querySelector('.settings-nav-group-label')?.textContent.trim()"),'体验')
  assert.equal(await run("document.querySelector('.settings-modal').textContent.includes('退出登录')"),false)
 
  // 1) Edit username
@@ -109,6 +123,26 @@ try{
  await run("document.querySelector('[aria-label=跟随系统]').click()")
  await wait("localStorage.getItem('vsa_theme_preference')==='system'")
 
+ // 4B) Experience -> Language switcher (简体中文 / English, no flag icons)
+ await click('语言',"document.querySelector('.settings-nav')")
+ await wait("Boolean(document.querySelector('#settings-language'))")
+ assert.deepEqual(await run("Array.from(document.querySelector('#settings-language').options, o => ({v: o.value, t: o.textContent.trim()}))"),[
+  {v:'zh',t:'简体中文'},
+  {v:'en',t:'English'},
+ ])
+ assert.equal(await run("Boolean(document.querySelector('#settings-language-time-format'))"),false)
+ await input('#settings-language','en')
+ await wait("document.documentElement.lang==='en'")
+ assert.equal(await run("localStorage.getItem('vsa_language_preference')"),'en')
+ assert.equal(await run("document.querySelector('#settings-modal-title').textContent.trim()"),'Language')
+ assert.equal(await run("document.querySelector('.settings-nav-group-label')?.textContent.trim()"),'Experience')
+ assert.equal(await run("document.querySelector('#note-language').value"),'en')
+ assert(calls.some(c=>c.path==='/api/account/preferences'&&c.body.language_preference==='en'))
+ await input('#settings-language','zh')
+ await wait("document.documentElement.lang==='zh-CN'")
+ assert.equal(await run("localStorage.getItem('vsa_language_preference')"),'zh')
+ assert.equal(await run("document.querySelector('#note-language').value"),'zh')
+
  // 5) Delete account permanently with password confirmation
  await click('账户',"document.querySelector('.settings-nav')")
  await click('删除账户',"document.querySelector('.settings-modal')")
@@ -129,7 +163,7 @@ try{
  await click('登录',"document.querySelector('.auth-modal form')")
  await wait("document.querySelector('.account-details strong')?.textContent==='林小华'")
 
- // Add 2nd account (with black theme) and 3rd account
+ // Add 2nd account (with black theme and English language) and 3rd account
  await run("document.querySelector('.account-trigger').click()")
  await wait("Boolean(document.querySelector('.account-popover'))")
  await click('添加其他账户',"document.querySelector('.account-popover')")
@@ -146,8 +180,19 @@ try{
  await click('外观',"document.querySelector('.settings-nav')")
  await run("document.querySelector('[aria-label=\"深色（黑）\"]').click()")
  await wait("document.documentElement.dataset.theme==='black'")
+ await click('语言',"document.querySelector('.settings-nav')")
+ await wait("Boolean(document.querySelector('#settings-language'))")
+ await input('#settings-language','en')
+ await wait("document.documentElement.lang==='en'")
  await run("document.querySelector('.settings-modal .modal-close').click()")
  await wait("!document.querySelector('.settings-modal')")
+
+ // Switch back to 林小华 (zh) before adding 3rd account, then verify guest-en registration inheritance separately
+ await run("document.querySelector('.account-trigger').click()")
+ await wait("Boolean(document.querySelector('.account-popover'))")
+ await run("Array.from(document.querySelectorAll('.account-switch-btn')).find(b=>b.textContent.includes('林小华')).click()")
+ await wait("document.querySelector('.account-details strong')?.textContent==='林小华'")
+ await wait("document.documentElement.lang==='zh-CN'")
 
  await run("document.querySelector('.account-trigger').click()")
  await wait("Boolean(document.querySelector('.account-popover'))")
@@ -176,29 +221,34 @@ try{
  await wait("document.querySelector('.account-popover-notice')?.textContent.includes('最多同时登录 3 个账户')")
  assert.equal(await run("Boolean(document.querySelector('.auth-modal'))"),false)
 
- // One-click switch to 账号二: returns to 导入视频, resets form, and applies black theme
+ // One-click switch to 账号二: returns to 导入视频, resets form, and applies black theme + English language
  await input('#extra-prompt','切换后应被清空')
  await run("Array.from(document.querySelectorAll('.account-switch-btn')).find(b=>b.textContent.includes('账号二')).click()")
  await wait("document.querySelector('.account-details strong')?.textContent==='账号二'")
  await wait("document.documentElement.dataset.theme==='black'")
+ await wait("document.documentElement.lang==='en'")
  assert.equal(await run("Boolean(document.querySelector('.import-section'))"),true)
  assert.equal(await run("document.querySelector('#extra-prompt').value"),'')
+ assert.equal(await run("document.querySelector('#note-language').value"),'en')
 
- // Quick logout 账号三 from list -> becomes 已退出, then remove it; logout current -> guest switches into 林小华
+ // Quick logout 账号三 from list -> becomes Signed out, then remove it; logout current -> guest keeps English language
  await run("document.querySelector('.account-trigger').click()")
  await wait("Boolean(document.querySelector('.account-popover'))")
- await run("document.querySelector('[aria-label=\"退出 账号三\"]').click()")
+ await run("document.querySelector('[aria-label=\"Sign out 账号三\"]').click()")
  await wait("Array.from(document.querySelectorAll('.account-signedout-card')).some(c=>c.textContent.includes('账号三'))")
- await click('移除',"document.querySelector('.account-signedout-card')")
+ await click('Remove',"document.querySelector('.account-signedout-card')")
  await wait("!Array.from(document.querySelectorAll('.account-signedout-card')).some(c=>c.textContent.includes('账号三'))")
- await click('退出登录',"document.querySelector('.account-popover')")
+ await run("document.querySelector('.account-popover .account-footer-logout').click()")
  await wait("Boolean(document.querySelector('.account-guest-button'))")
+ assert.equal(await run("document.documentElement.lang"),'en')
+ assert.equal(await run("localStorage.getItem('vsa_language_preference')"),'en')
 
- // From guest state, open popover and switch back to 林小华 without password, then log out remaining accounts
- await click('登录 / 注册')
+ // From guest state (currently English), open popover and switch back to 林小华 (zh) without password, then log out
+ await click('Sign in / Register')
  await wait("Boolean(document.querySelector('.account-popover'))")
  await run("Array.from(document.querySelectorAll('.account-switch-btn')).find(b=>b.textContent.includes('林小华')).click()")
  await wait("document.querySelector('.account-details strong')?.textContent==='林小华'")
+ await wait("document.documentElement.lang==='zh-CN'")
  await run("document.querySelector('.account-trigger').click()")
  await wait("Boolean(document.querySelector('.account-popover'))")
  assert.equal(await run("Boolean(document.querySelector('.account-switch-btn'))"),false)
@@ -208,7 +258,25 @@ try{
  await f.logout()
  await run("localStorage.removeItem('vsa_signed_out_accounts')")
  await f.navigate()
- mark('multi-account switcher: 3-account limit, collapse/expand, switch, quick logout, guest switch, and remove')
+
+ // Guest switches to English and registers a new account -> new account inherits English preference
+ await run("document.querySelector('.guest-lang-button').click()")
+ await wait("document.documentElement.lang==='en'")
+ await click('Sign in / Register')
+ await wait("Boolean(document.querySelector('.auth-modal'))")
+ await click('Register',"document.querySelector('.auth-modal .mode-switch')")
+ await wait("Boolean(document.querySelector('#auth-username'))")
+ await input('#auth-email','guest-en@example.invalid')
+ await input('#auth-password','synthetic-only-password')
+ await click('Create Account',"document.querySelector('.auth-modal form')")
+ await wait("document.querySelector('.account-details strong')?.textContent==='guest-en'")
+ assert.equal(await run("document.documentElement.lang"),'en')
+ assert.equal(await run("document.querySelector('#note-language').value"),'en')
+ await f.logout()
+ await run("localStorage.removeItem('vsa_signed_out_accounts'); localStorage.setItem('vsa_language_preference','zh')")
+ await f.navigate()
+ await wait("document.documentElement.lang==='zh-CN'")
+ mark('multi-account switcher & language: Experience group, guest inheritance, per-account sync, and logout retention')
 
  // Continue standard task & admin smoke checks
  await f.login()

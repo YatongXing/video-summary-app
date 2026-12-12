@@ -62,17 +62,30 @@ def test_registration_username_defaults_and_custom(account_db):
             user1, _ = await register_and_auth(c1, "Alice.Smith@example.invalid")
             assert user1["username"] == "alice.smith"
             assert user1["theme_preference"] == "system"
+            assert user1["language_preference"] == "zh"
             me1 = await c1.get("/auth/me")
             assert me1.status_code == 200
             assert me1.json()["user"]["username"] == "alice.smith"
+            assert me1.json()["user"]["language_preference"] == "zh"
 
             user2, _ = await register_and_auth(c2, "bob@example.invalid", username="  林小华  ")
             assert user2["username"] == "林小华"
 
-            # Blank whitespace falls back to email prefix; overlong username is rejected.
+            # Blank whitespace falls back to email prefix; overlong username is rejected; language preference can be inherited on registration.
             async with client("127.0.0.13") as c3:
                 user3, _ = await register_and_auth(c3, "charlie@example.invalid", username="   ")
                 assert user3["username"] == "charlie"
+                reg_en = await c3.post(
+                    "/auth/register",
+                    json={"email": "erin@example.invalid", "password": PASSWORD, "language_preference": "en"},
+                )
+                assert reg_en.status_code == 201, reg_en.text
+                assert reg_en.json()["user"]["language_preference"] == "en"
+                bad_lang = await c3.post(
+                    "/auth/register",
+                    json={"email": "frank@example.invalid", "password": PASSWORD, "language_preference": "fr"},
+                )
+                assert bad_lang.status_code == 422
                 bad = await c3.post(
                     "/auth/register",
                     json={"email": "dave@example.invalid", "password": PASSWORD, "username": "x" * 33},
@@ -86,8 +99,8 @@ def test_017_backfills_existing_users(account_db):
         "INSERT INTO users(email_normalized, password_hash) VALUES (%s, %s) RETURNING id",
         ("legacy_user@example.invalid", "synthetic-hash"),
     ).fetchone()[0]
-    row = account_db.execute("SELECT username, theme_preference FROM users WHERE id=%s", (uid,)).fetchone()
-    assert row == ("legacy_user", "system")
+    row = account_db.execute("SELECT username, theme_preference, language_preference FROM users WHERE id=%s", (uid,)).fetchone()
+    assert row == ("legacy_user", "system", "zh")
 
 
 def test_account_username_email_password_and_theme_updates(account_db):
@@ -134,7 +147,19 @@ def test_account_username_email_password_and_theme_updates(account_db):
             assert (await c1.get("/auth/me")).status_code == 200
             assert (await c1.post("/auth/login", json={"email": "user@example.invalid", "password": PASSWORD})).status_code == 401
 
-            # 3. Update theme preference
+            # 3. Update theme and language preferences (individually, together, and validation)
+            r_empty_pref = await c1.patch(
+                "/account/preferences",
+                json={},
+                headers={"X-CSRF-Token": csrf1},
+            )
+            assert r_empty_pref.status_code == 422
+            r_bad_lang = await c1.patch(
+                "/account/preferences",
+                json={"language_preference": "jp"},
+                headers={"X-CSRF-Token": csrf1},
+            )
+            assert r_bad_lang.status_code == 422
             r_theme = await c1.patch(
                 "/account/preferences",
                 json={"theme_preference": "black"},
@@ -142,6 +167,23 @@ def test_account_username_email_password_and_theme_updates(account_db):
             )
             assert r_theme.status_code == 200
             assert r_theme.json()["user"]["theme_preference"] == "black"
+            assert r_theme.json()["user"]["language_preference"] == "zh"
+            r_lang = await c1.patch(
+                "/account/preferences",
+                json={"language_preference": "en"},
+                headers={"X-CSRF-Token": csrf1},
+            )
+            assert r_lang.status_code == 200
+            assert r_lang.json()["user"]["theme_preference"] == "black"
+            assert r_lang.json()["user"]["language_preference"] == "en"
+            r_both = await c1.patch(
+                "/account/preferences",
+                json={"theme_preference": "gray", "language_preference": "en"},
+                headers={"X-CSRF-Token": csrf1},
+            )
+            assert r_both.status_code == 200
+            assert r_both.json()["user"]["theme_preference"] == "gray"
+            assert r_both.json()["user"]["language_preference"] == "en"
 
             # 4. Update password keeps c1 session alive and revokes c2 session
             r_pw_bad = await c1.patch(
@@ -166,7 +208,8 @@ def test_account_username_email_password_and_theme_updates(account_db):
                 assert ok.status_code == 200
                 logged_user = ok.json()["user"]
                 assert logged_user["username"] == "新昵称"
-                assert logged_user["theme_preference"] == "black"
+                assert logged_user["theme_preference"] == "gray"
+                assert logged_user["language_preference"] == "en"
                 assert logged_user["id"] == user["id"]
     asyncio.run(scenario())
 
@@ -334,7 +377,7 @@ def test_multi_account_switch_limit_and_logout(account_db):
             assert r1_relogin.status_code == 200
             assert len((await c.get("/auth/accounts")).json()["accounts"]) == 3
 
-            # 3. Switch to multi2 without password (requires valid CSRF)
+            # 3. Switch to multi2 without password (requires valid CSRF) and preserve language_preference
             assert (await c.post("/auth/switch", json={"user_id": users[1]["id"]})).status_code == 403
             acc_csrf = (await c.get("/auth/accounts")).json()["accounts_csrf_token"]
             sw = await c.post(
@@ -344,6 +387,11 @@ def test_multi_account_switch_limit_and_logout(account_db):
             )
             assert sw.status_code == 200, sw.text
             assert sw.json()["user"]["email"] == "multi2@example.invalid"
+            assert sw.json()["user"]["language_preference"] == "zh"
+            csrf2 = sw.json()["csrf_token"]
+            assert (await c.patch("/account/preferences", json={"language_preference": "en"}, headers={"X-CSRF-Token": csrf2})).status_code == 200
+            assert (await c.get("/auth/me")).json()["user"]["language_preference"] == "en"
+            assert any(a["email"] == "multi2@example.invalid" and a["language_preference"] == "en" for a in (await c.get("/auth/accounts")).json()["accounts"])
             assert (await c.get("/auth/me")).json()["user"]["email"] == "multi2@example.invalid"
 
             # 4. Log out multi3 specifically; multi2 remains active and count drops to 2

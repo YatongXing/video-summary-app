@@ -1,11 +1,13 @@
 import { useEffect, useState } from 'react'
 import type { FormEvent } from 'react'
-import { Check, Palette, User, X } from 'lucide-react'
+import { Check, Languages, Palette, User, X } from 'lucide-react'
 import { apiFetch } from './api'
+import { useI18n } from './i18n'
+import type { UILanguage } from './i18n'
 import type { ThemePreference } from './theme'
 import { systemDarkPreferred } from './theme'
 
-export type SettingsTab = 'account' | 'appearance'
+export type SettingsTab = 'account' | 'appearance' | 'language'
 
 export type AccountUser = {
   id: string
@@ -13,6 +15,7 @@ export type AccountUser = {
   username: string
   role: string
   theme_preference: ThemePreference
+  language_preference: UILanguage
 }
 
 function maskEmail(email: string): string {
@@ -45,9 +48,11 @@ export default function SettingsModal({
   user,
   csrfToken,
   themePreference,
+  languagePreference,
   onClose,
   onUserUpdated,
   onThemeChange,
+  onLanguageChange,
   onAccountDeleted,
   onExpired,
 }: {
@@ -55,12 +60,15 @@ export default function SettingsModal({
   user: AccountUser
   csrfToken: string
   themePreference: ThemePreference
+  languagePreference: UILanguage
   onClose: () => void
   onUserUpdated: (next: AccountUser) => void
   onThemeChange: (next: ThemePreference) => void
+  onLanguageChange: (next: UILanguage) => void
   onAccountDeleted: () => void
   onExpired: () => void
 }) {
+  const { t } = useI18n()
   const [tab, setTab] = useState<SettingsTab>('account')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -120,7 +128,7 @@ export default function SettingsModal({
     if (busy) return
     const cleaned = usernameInput.trim()
     if (!cleaned || cleaned.length > 32) {
-      setError('用户名长度需在 1 到 32 个字符之间。')
+      setError(t.settings.usernameLengthError)
       return
     }
     setBusy(true)
@@ -135,15 +143,15 @@ export default function SettingsModal({
       })
       if (response.status === 401) { onExpired(); return }
       if (!response.ok) {
-        setError(response.status === 422 ? '用户名格式无效，请检查后重试。' : '暂时无法更新用户名，请稍后重试。')
+        setError(response.status === 422 ? t.settings.usernameInvalidError : t.settings.usernameUpdateFailed)
         return
       }
       const data = await response.json() as { user: AccountUser }
       onUserUpdated(data.user)
       closeEditor()
-      setNotice('用户名已更新。')
+      setNotice(t.settings.usernameUpdatedNotice)
     } catch {
-      setError('无法连接服务，请稍后重试。')
+      setError(t.settings.connectServiceFailed)
     } finally {
       setBusy(false)
     }
@@ -165,27 +173,27 @@ export default function SettingsModal({
       const body = response.ok ? {} : await readErrorBody(response)
       if (response.status === 401) {
         if (body.detail === 'Login required') { onExpired(); return }
-        setError('当前密码不正确。')
+        setError(t.settings.currentPasswordIncorrect)
         return
       }
       if (response.status === 409) {
-        setError('该邮箱已被其他账户使用。')
+        setError(t.settings.emailInUse)
         return
       }
       if (response.status === 429) {
-        setError('尝试过于频繁，请稍后再试。')
+        setError(t.settings.rateLimited)
         return
       }
       if (!response.ok) {
-        setError('请检查邮箱格式后重试。')
+        setError(t.settings.emailInvalidError)
         return
       }
       const data = await response.json() as { user: AccountUser }
       onUserUpdated(data.user)
       closeEditor()
-      setNotice('邮箱已更新，下次登录请使用新邮箱。')
+      setNotice(t.settings.emailUpdatedNotice)
     } catch {
-      setError('无法连接服务，请稍后重试。')
+      setError(t.settings.connectServiceFailed)
     } finally {
       setCurrentPassword('')
       setBusy(false)
@@ -196,11 +204,11 @@ export default function SettingsModal({
     event.preventDefault()
     if (busy) return
     if (newPassword.length < 8 || newPassword.length > 128) {
-      setError('新密码长度需在 8 到 128 个字符之间。')
+      setError(t.settings.passwordLengthError)
       return
     }
     if (newPassword !== confirmPassword) {
-      setError('两次输入的新密码不一致。')
+      setError(t.settings.passwordMismatchError)
       return
     }
     setBusy(true)
@@ -216,21 +224,21 @@ export default function SettingsModal({
       const body = response.ok ? {} : await readErrorBody(response)
       if (response.status === 401) {
         if (body.detail === 'Login required') { onExpired(); return }
-        setError('当前密码不正确。')
+        setError(t.settings.currentPasswordIncorrect)
         return
       }
       if (response.status === 429) {
-        setError('尝试过于频繁，请稍后再试。')
+        setError(t.settings.rateLimited)
         return
       }
       if (!response.ok) {
-        setError('无法修改密码，请检查密码长度后重试。')
+        setError(t.settings.passwordUpdateFailed)
         return
       }
       closeEditor()
-      setNotice('密码已修改，其他设备上的旧会话已退出，下次登录请使用新密码。')
+      setNotice(t.settings.passwordUpdatedNotice)
     } catch {
-      setError('无法连接服务，请稍后重试。')
+      setError(t.settings.connectServiceFailed)
     } finally {
       setCurrentPassword('')
       setNewPassword('')
@@ -255,30 +263,30 @@ export default function SettingsModal({
       const body = response.ok ? {} : await readErrorBody(response)
       if (response.status === 401) {
         if (body.detail === 'Login required') { onExpired(); return }
-        setError('当前密码不正确，无法删除账户。')
+        setError(t.settings.deletePasswordIncorrect)
         return
       }
       if (response.status === 409) {
         if (body.code === 'LAST_ADMIN_PROTECTED') {
-          setError('无法删除最后一个管理员账户。')
+          setError(t.settings.lastAdminError)
         } else if (body.code === 'ACTIVE_TASKS_EXIST') {
-          setError('存在正在处理中的任务，请先取消或等待完成后再删除账户。')
+          setError(t.settings.activeTasksDeleteError)
         } else {
-          setError('当前账户状态暂不允许删除。')
+          setError(t.settings.accountDeleteBlocked)
         }
         return
       }
       if (response.status === 429) {
-        setError('尝试过于频繁，请稍后再试。')
+        setError(t.settings.rateLimited)
         return
       }
       if (!response.ok) {
-        setError('暂时无法删除账户，请稍后重试。')
+        setError(t.settings.accountDeleteFailed)
         return
       }
       onAccountDeleted()
     } catch {
-      setError('无法连接服务，请稍后重试。')
+      setError(t.settings.connectServiceFailed)
     } finally {
       setCurrentPassword('')
       setBusy(false)
@@ -306,11 +314,38 @@ export default function SettingsModal({
     }
   }
 
+  async function selectLanguage(next: UILanguage) {
+    setError('')
+    setNotice('')
+    onLanguageChange(next)
+    try {
+      const response = await apiFetch('/api/account/preferences', {
+        method: 'PATCH',
+        csrfToken,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ language_preference: next }),
+      })
+      if (response.status === 401) { onExpired(); return }
+      if (response.ok) {
+        const data = await response.json() as { user: AccountUser }
+        onUserUpdated(data.user)
+      }
+    } catch {
+      /* Local preference already applied; ignore transient network errors. */
+    }
+  }
+
   const swatches: Array<{ id: 'light' | 'gray' | 'black'; label: string; className: string }> = [
-    { id: 'light', label: '浅色（白）', className: 'theme-swatch-light' },
-    { id: 'gray', label: '灰色', className: 'theme-swatch-gray' },
-    { id: 'black', label: '深色（黑）', className: 'theme-swatch-black' },
+    { id: 'light', label: t.settings.swatchLight, className: 'theme-swatch-light' },
+    { id: 'gray', label: t.settings.swatchGray, className: 'theme-swatch-gray' },
+    { id: 'black', label: t.settings.swatchBlack, className: 'theme-swatch-black' },
   ]
+
+  const headerTitle = tab === 'account'
+    ? t.settings.tabAccount
+    : tab === 'appearance'
+      ? t.settings.tabAppearance
+      : t.settings.tabLanguage
 
   return (
     <div
@@ -326,36 +361,47 @@ export default function SettingsModal({
         aria-labelledby="settings-modal-title"
       >
         <aside className="settings-sidebar">
-          <span className="settings-sidebar-label">设置</span>
-          <nav className="settings-nav" aria-label="设置目录">
+          <span className="settings-sidebar-label">{t.settings.sidebarTitle}</span>
+          <nav className="settings-nav" aria-label={t.settings.navAria}>
             <button
               type="button"
               className="settings-nav-item"
               aria-current={tab === 'account' ? 'page' : undefined}
               onClick={() => { setTab('account'); setError(''); setNotice('') }}
             >
-              <User size={16} aria-hidden="true" />账户
+              <User size={16} aria-hidden="true" />{t.settings.tabAccount}
             </button>
-            <button
-              type="button"
-              className="settings-nav-item"
-              aria-current={tab === 'appearance' ? 'page' : undefined}
-              onClick={() => { setTab('appearance'); setError(''); setNotice('') }}
-            >
-              <Palette size={16} aria-hidden="true" />外观
-            </button>
+            <div className="settings-nav-group" role="group" aria-labelledby="settings-group-experience">
+              <span id="settings-group-experience" className="settings-nav-group-label">{t.settings.groupExperience}</span>
+              <button
+                type="button"
+                className="settings-nav-item"
+                aria-current={tab === 'appearance' ? 'page' : undefined}
+                onClick={() => { setTab('appearance'); setError(''); setNotice('') }}
+              >
+                <Palette size={16} aria-hidden="true" />{t.settings.tabAppearance}
+              </button>
+              <button
+                type="button"
+                className="settings-nav-item"
+                aria-current={tab === 'language' ? 'page' : undefined}
+                onClick={() => { setTab('language'); setError(''); setNotice('') }}
+              >
+                <Languages size={16} aria-hidden="true" />{t.settings.tabLanguage}
+              </button>
+            </div>
           </nav>
         </aside>
 
         <div className="settings-detail">
           <header className="settings-detail-header">
-            <h2 id="settings-modal-title">{tab === 'account' ? '账户' : '外观'}</h2>
+            <h2 id="settings-modal-title">{headerTitle}</h2>
             <button
               type="button"
               className="modal-close"
               onClick={onClose}
               disabled={busy}
-              aria-label="关闭设置"
+              aria-label={t.settings.closeAria}
             >
               <X size={18} aria-hidden="true" />
             </button>
@@ -368,11 +414,11 @@ export default function SettingsModal({
             {tab === 'account' ? (
               <>
                 <section className="settings-section" aria-labelledby="account-info-heading">
-                  <h3 id="account-info-heading" className="settings-section-title">账户信息</h3>
+                  <h3 id="account-info-heading" className="settings-section-title">{t.settings.accountInfoHeading}</h3>
                   <div className="settings-card">
                     <div className="settings-row">
                       <div className="settings-row-meta">
-                        <span className="settings-row-label">用户名</span>
+                        <span className="settings-row-label">{t.settings.usernameLabel}</span>
                         <span className="settings-row-value">{user.username}</span>
                       </div>
                       <div className="settings-row-actions">
@@ -381,16 +427,16 @@ export default function SettingsModal({
                           className="secondary"
                           onClick={() => openEditor('username')}
                           disabled={busy}
-                          aria-label="编辑用户名"
+                          aria-label={t.settings.editUsernameAria}
                         >
-                          编辑
+                          {t.settings.edit}
                         </button>
                       </div>
                     </div>
                     {editingField === 'username' && (
                       <form className="settings-inline-form" onSubmit={(event) => void saveUsername(event)}>
                         <div className="field field-last">
-                          <label htmlFor="settings-username">新用户名</label>
+                          <label htmlFor="settings-username">{t.settings.newUsernameLabel}</label>
                           <input
                             id="settings-username"
                             type="text"
@@ -402,15 +448,15 @@ export default function SettingsModal({
                           />
                         </div>
                         <div className="settings-form-actions">
-                          <button type="button" className="secondary" onClick={closeEditor} disabled={busy}>取消</button>
-                          <button type="submit" className="primary" disabled={busy}>{busy ? '正在保存…' : '保存'}</button>
+                          <button type="button" className="secondary" onClick={closeEditor} disabled={busy}>{t.settings.cancel}</button>
+                          <button type="submit" className="primary" disabled={busy}>{busy ? t.settings.saving : t.settings.save}</button>
                         </div>
                       </form>
                     )}
 
                     <div className="settings-row">
                       <div className="settings-row-meta">
-                        <span className="settings-row-label">邮箱</span>
+                        <span className="settings-row-label">{t.settings.emailLabel}</span>
                         <span className="settings-row-value">
                           <span>{revealEmail ? user.email : maskEmail(user.email)}</span>
                           <button
@@ -418,7 +464,7 @@ export default function SettingsModal({
                             className="text-button"
                             onClick={() => setRevealEmail(value => !value)}
                           >
-                            {revealEmail ? '隐藏' : '显示'}
+                            {revealEmail ? t.settings.hide : t.settings.show}
                           </button>
                         </span>
                       </div>
@@ -428,16 +474,16 @@ export default function SettingsModal({
                           className="secondary"
                           onClick={() => openEditor('email')}
                           disabled={busy}
-                          aria-label="编辑邮箱"
+                          aria-label={t.settings.editEmailAria}
                         >
-                          编辑
+                          {t.settings.edit}
                         </button>
                       </div>
                     </div>
                     {editingField === 'email' && (
                       <form className="settings-inline-form" onSubmit={(event) => void saveEmail(event)}>
                         <div className="field">
-                          <label htmlFor="settings-email">新邮箱</label>
+                          <label htmlFor="settings-email">{t.settings.newEmailLabel}</label>
                           <input
                             id="settings-email"
                             type="email"
@@ -449,7 +495,7 @@ export default function SettingsModal({
                           />
                         </div>
                         <div className="field field-last">
-                          <label htmlFor="settings-email-password">当前密码</label>
+                          <label htmlFor="settings-email-password">{t.settings.currentPasswordLabel}</label>
                           <input
                             id="settings-email-password"
                             type="password"
@@ -461,8 +507,8 @@ export default function SettingsModal({
                           />
                         </div>
                         <div className="settings-form-actions">
-                          <button type="button" className="secondary" onClick={closeEditor} disabled={busy}>取消</button>
-                          <button type="submit" className="primary" disabled={busy}>{busy ? '正在保存…' : '保存'}</button>
+                          <button type="button" className="secondary" onClick={closeEditor} disabled={busy}>{t.settings.cancel}</button>
+                          <button type="submit" className="primary" disabled={busy}>{busy ? t.settings.saving : t.settings.save}</button>
                         </div>
                       </form>
                     )}
@@ -472,12 +518,12 @@ export default function SettingsModal({
                 <hr className="settings-divider" />
 
                 <section className="settings-section" aria-labelledby="password-security-heading">
-                  <h3 id="password-security-heading" className="settings-section-title">密码与安全</h3>
+                  <h3 id="password-security-heading" className="settings-section-title">{t.settings.securityHeading}</h3>
                   <div className="settings-card">
                     <div className="settings-row">
                       <div className="settings-row-meta">
-                        <span className="settings-row-label">账户密码</span>
-                        <span className="settings-row-desc">修改密码后当前页面保持登录，其他设备上的旧会话将立即失效。</span>
+                        <span className="settings-row-label">{t.settings.accountPasswordLabel}</span>
+                        <span className="settings-row-desc">{t.settings.passwordDesc}</span>
                       </div>
                       <div className="settings-row-actions">
                         <button
@@ -486,14 +532,14 @@ export default function SettingsModal({
                           onClick={() => openEditor('password')}
                           disabled={busy}
                         >
-                          修改密码
+                          {t.settings.changePasswordBtn}
                         </button>
                       </div>
                     </div>
                     {editingField === 'password' && (
                       <form className="settings-inline-form" onSubmit={(event) => void savePassword(event)}>
                         <div className="field">
-                          <label htmlFor="settings-current-password">当前密码</label>
+                          <label htmlFor="settings-current-password">{t.settings.currentPasswordLabel}</label>
                           <input
                             id="settings-current-password"
                             type="password"
@@ -505,7 +551,7 @@ export default function SettingsModal({
                           />
                         </div>
                         <div className="field">
-                          <label htmlFor="settings-new-password">新密码（至少 8 位）</label>
+                          <label htmlFor="settings-new-password">{t.settings.newPasswordLabel}</label>
                           <input
                             id="settings-new-password"
                             type="password"
@@ -518,7 +564,7 @@ export default function SettingsModal({
                           />
                         </div>
                         <div className="field field-last">
-                          <label htmlFor="settings-confirm-password">确认新密码</label>
+                          <label htmlFor="settings-confirm-password">{t.settings.confirmPasswordLabel}</label>
                           <input
                             id="settings-confirm-password"
                             type="password"
@@ -531,8 +577,8 @@ export default function SettingsModal({
                           />
                         </div>
                         <div className="settings-form-actions">
-                          <button type="button" className="secondary" onClick={closeEditor} disabled={busy}>取消</button>
-                          <button type="submit" className="primary" disabled={busy}>{busy ? '正在保存…' : '保存新密码'}</button>
+                          <button type="button" className="secondary" onClick={closeEditor} disabled={busy}>{t.settings.cancel}</button>
+                          <button type="submit" className="primary" disabled={busy}>{busy ? t.settings.saving : t.settings.saveNewPassword}</button>
                         </div>
                       </form>
                     )}
@@ -544,8 +590,8 @@ export default function SettingsModal({
                 <section className="settings-section" aria-labelledby="delete-account-heading">
                   <div className="settings-row" style={{ padding: 0, borderBottom: 0 }}>
                     <div className="settings-row-meta">
-                      <h3 id="delete-account-heading" className="settings-section-title">删除账户</h3>
-                      <span className="settings-row-desc">永久删除账户及所有任务、笔记和媒体文件，数据库不保留任何记录。</span>
+                      <h3 id="delete-account-heading" className="settings-section-title">{t.settings.deleteHeading}</h3>
+                      <span className="settings-row-desc">{t.settings.deleteDesc}</span>
                     </div>
                     <div className="settings-row-actions">
                       <button
@@ -554,15 +600,15 @@ export default function SettingsModal({
                         onClick={() => openEditor('delete')}
                         disabled={busy}
                       >
-                        删除账户
+                        {t.settings.deleteBtn}
                       </button>
                     </div>
                   </div>
                   {editingField === 'delete' && (
                     <form className="danger-confirm-box" onSubmit={(event) => void confirmDelete(event)}>
-                      <p>此操作不可恢复。请输入当前密码确认永久删除该账户。</p>
+                      <p>{t.settings.deleteConfirmText}</p>
                       <div className="field field-last">
-                        <label htmlFor="settings-delete-password">当前密码</label>
+                        <label htmlFor="settings-delete-password">{t.settings.currentPasswordLabel}</label>
                         <input
                           id="settings-delete-password"
                           type="password"
@@ -574,28 +620,28 @@ export default function SettingsModal({
                         />
                       </div>
                       <div className="settings-form-actions">
-                        <button type="button" className="secondary" onClick={closeEditor} disabled={busy}>取消</button>
+                        <button type="button" className="secondary" onClick={closeEditor} disabled={busy}>{t.settings.cancel}</button>
                         <button type="submit" className="danger-button" disabled={busy}>
-                          {busy ? '正在删除…' : '确认永久删除'}
+                          {busy ? t.settings.deleting : t.settings.confirmDeleteBtn}
                         </button>
                       </div>
                     </form>
                   )}
                 </section>
               </>
-            ) : (
+            ) : tab === 'appearance' ? (
               <section className="settings-section" aria-labelledby="appearance-theme-heading">
-                <h3 id="appearance-theme-heading" className="settings-section-title">主题</h3>
+                <h3 id="appearance-theme-heading" className="settings-section-title">{t.settings.themeHeading}</h3>
                 <div className="settings-card">
                   <div className="settings-row">
                     <div className="settings-row-meta">
-                      <span className="settings-row-label">跟随系统</span>
-                      <span className="settings-row-desc">自动匹配设备的浅色或深色模式（系统深色默认使用灰色主题）。</span>
+                      <span className="settings-row-label">{t.settings.followSystemLabel}</span>
+                      <span className="settings-row-desc">{t.settings.followSystemDesc}</span>
                     </div>
                     <button
                       type="button"
                       role="switch"
-                      aria-label="跟随系统"
+                      aria-label={t.settings.followSystemLabel}
                       aria-checked={themePreference === 'system'}
                       className="theme-switch"
                       onClick={() => {
@@ -609,8 +655,8 @@ export default function SettingsModal({
                     </button>
                   </div>
                   <div className="settings-row" style={{ display: 'grid', justifyContent: 'stretch', gap: 12 }}>
-                    <span className="settings-row-label">默认主题</span>
-                    <div className="theme-swatches" role="group" aria-label="默认主题">
+                    <span className="settings-row-label">{t.settings.defaultThemeLabel}</span>
+                    <div className="theme-swatches" role="group" aria-label={t.settings.defaultThemeLabel}>
                       {swatches.map(item => {
                         const selected = themePreference === item.id
                         return (
@@ -633,6 +679,28 @@ export default function SettingsModal({
                         )
                       })}
                     </div>
+                  </div>
+                </div>
+              </section>
+            ) : (
+              <section className="settings-section" aria-labelledby="language-select-heading">
+                <h3 id="language-select-heading" className="settings-section-title">{t.settings.languageHeading}</h3>
+                <div className="settings-card">
+                  <div className="settings-row settings-row-stack">
+                    <div className="settings-row-meta">
+                      <label htmlFor="settings-language" className="settings-row-label">{t.settings.languageLabel}</label>
+                      <span className="settings-row-desc">{t.settings.languageDesc}</span>
+                    </div>
+                    <select
+                      id="settings-language"
+                      className="settings-language-select"
+                      value={languagePreference}
+                      disabled={busy}
+                      onChange={(event) => void selectLanguage(event.target.value === 'en' ? 'en' : 'zh')}
+                    >
+                      <option value="zh">简体中文</option>
+                      <option value="en">English</option>
+                    </select>
                   </div>
                 </div>
               </section>
