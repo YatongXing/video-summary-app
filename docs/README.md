@@ -8,7 +8,7 @@
 | 产品与验收 | [产品需求（PRD）](PRD.md) · [验收标准（AC）](AC.md) |
 | 架构与安全 | [架构与详细设计](ARCHITECTURE.md) · [删除、清理与维护设计](design/DELETION_OPERATIONS.md) |
 | 测试与验证 | [端到端测试计划](E2E_TEST_PLAN.md) · [实测验证记录](E2E_TEST_PLAN.md#实测验证记录) |
-| 运维与模型 | [本机部署与运维](../deploy/README.md) · [千问模型与临时音频配置](guides/QWEN_OSS.md) · [资源保留与退役规则](../AGENTS.md#本机部署资源保留与退役) |
+| 运维与模型 | [本机部署与运维](../deploy/README.md) · [千问模型与临时音频配置](guides/QWEN_OSS.md) |
 
 ## 架构决策记录（ADR）
 

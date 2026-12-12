@@ -15,7 +15,7 @@
   - `vsa-main-c120-api:lang-018-20261211`（`sha256:e1954463…`）、`vsa-main-c120-web:lang-018-20261211`（`sha256:c1fd9f55…`）及 `multi-account-20261210`（与 `001`～`018` 数据库账本兼容）
   - `vsa-main-c120-worker:qwen-align-20261202-r2` / `notes-016-20261202`
   - `vsa-stage-c-014-downloader:fix-20261202` / `fix-20261201`
-  - 资源淘汰与清理审批遵循[本机部署资源保留与退役](../AGENTS.md#本机部署资源保留与退役)。
+  - 仅保留当前正式版本与最近一个可用回滚版本所需镜像及配置，清理历史资源前须先只读盘点引用并确认回滚兼容性。
 - **超时与预算边界**：Qwen 与 DeepSeek 共用 `DEEPSEEK_SUMMARY_TIMEOUT_SECONDS`（默认 `3600` 秒，Worker 与 HTTP 读取共用），大摘要请求体按字节放宽写入超时；ASR 时限 `600` 秒；Bilibili 轻量导入 `240` 秒、视觉导入 `900` 秒（Web `915` 秒兜底）、视觉汇总单批 `300` 秒/总计 `1,200` 秒。断流或超时保留 `SUMMARY_SUBMITTING` 未知提交状态，须先对账后再决定重试。具体传输规则见[千问模型与临时音频配置](../docs/guides/QWEN_OSS.md)。
 - **持久卷**：保留 5 个应用卷（`postgres-data`、`object-data`、`deletion-control`、`input-staging`、`processing-work`）及 3 个 Bilibili 卷（`bilibili-api`、`bilibili-egress`、`bilibili-work`）。
 
