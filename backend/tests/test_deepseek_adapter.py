@@ -476,7 +476,7 @@ class DeepSeekTests(unittest.TestCase):
                     if diagnostic:
                         payload = json.loads(log.call_args.args[1])
                         self.assertEqual(payload['reason'], diagnostic)
-                        self.assertEqual(set(payload), {'reason', 'language', 'visual_only', 'request_id_digest'})
+                        self.assertEqual(set(payload), {'model', 'reason', 'language', 'visual_only', 'request_id_digest'})
                     else:
                         log.assert_not_called()
                 http.assert_called_once()
@@ -678,3 +678,39 @@ class DeepSeekTests(unittest.TestCase):
         self.assertEqual(result, {'ok': True})
         self.assertTrue(observed_timeouts)
         self.assertGreater(observed_timeouts[0], 30.0)
+
+    def test_visual_facts_normalization_and_preserved_grounding(self):
+        sheet = VisualEvidence(0, b'JPEG', sampled_seconds=(0.0, 6.0, 12.0, 18.0, 886.066688))
+        cues = (TranscriptSegment(12.34, 15.82, 'first'), TranscriptSegment(16.18, 20.05, 'second'))
+        request = ModelRequest(900.0, (sheet,), transcript=cues, visual_facts_only=True)
+
+        accepted = adapter._validated_facts({
+            'notes': 'ignored top-level key',
+            'facts': [
+                {'cell_id': 1, 'timestamp_seconds': 999.0, 'source': 'visual', 'text': '  Slide A  ', 'confidence': 0.9},
+                {'cell_id': '2', 'timestamp_seconds': None, 'source': 'VISUAL', 'text': 'Slide B'},
+                {'cell_id': 3.0, 'source': 'visual', 'text': 'x' * (adapter.FACT_MAX_CHARS + 50)},
+                {'timestamp_seconds': 886.1, 'source': 'visual', 'text': 'Rounded timestamp'},
+                {'cell_id': None, 'timestamp_seconds': '16.5', 'source': 'speech', 'text': 'Spoken point', 'extra': True},
+            ],
+        }, request)
+        self.assertEqual([item['timestamp_seconds'] for item in accepted], [0.0, 6.0, 12.0, 16.5, 886.066688])
+        self.assertEqual(accepted[0], {'timestamp_seconds': 0.0, 'source': 'visual', 'text': 'Slide A'})
+        self.assertEqual(accepted[1]['source'], 'visual')
+        self.assertEqual(len(accepted[2]['text']), adapter.FACT_MAX_CHARS)
+        self.assertEqual(accepted[3], {'timestamp_seconds': 16.5, 'source': 'speech', 'text': 'Spoken point'})
+        self.assertEqual(accepted[4]['timestamp_seconds'], 886.066688)
+
+        invalid_cases = [
+            ('^cell_reference$', [{'cell_id': 99, 'source': 'visual', 'text': 'bad cell'}]),
+            ('^visual_timestamp$', [{'timestamp_seconds': 100.0, 'source': 'visual', 'text': 'far timestamp'}]),
+            ('^speech_timestamp$', [
+                {'cell_id': 1, 'source': 'visual', 'text': 'ok'},
+                {'timestamp_seconds': 50.0, 'source': 'speech', 'text': 'far speech'},
+            ]),
+            ('^missing_visual$', [{'timestamp_seconds': 16.0, 'source': 'speech', 'text': 'speech only'}]),
+            ('^fields$', [{'source': 'visual', 'text': 'missing location'}]),
+        ]
+        for pattern, facts in invalid_cases:
+            with self.subTest(pattern=pattern), self.assertRaisesRegex(ValueError, pattern):
+                adapter._validated_facts({'facts': facts}, request)

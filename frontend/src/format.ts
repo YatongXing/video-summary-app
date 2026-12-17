@@ -3,6 +3,18 @@ import type { UILanguage } from './i18n'
 export const QWEN_MODEL = 'qwen3.8-omni-flash'
 export const DEEPSEEK_MODEL = 'deepseek-v4.1-flash'
 
+export const MODEL_DISPLAY_NAMES: Record<string, string> = {
+  [QWEN_MODEL]: 'Qwen3.8-Omni-Flash',
+  [DEEPSEEK_MODEL]: 'DeepSeek-V4.1-Flash',
+}
+
+export function formatModelName(modelId: string | null | undefined, language: UILanguage = 'zh'): string {
+  if (!modelId) {
+    return language === 'en' ? 'The model' : '所选模型'
+  }
+  return MODEL_DISPLAY_NAMES[modelId] ?? modelId
+}
+
 export type NoteLanguage = 'zh' | 'en'
 export type NoteStyle = 'detailed' | 'minimal' | 'tutorial' | 'meeting_minutes'
 

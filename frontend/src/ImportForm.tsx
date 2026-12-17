@@ -3,7 +3,7 @@ import type { FormEvent } from 'react'
 import { ArrowRight, CheckCircle2, FileVideo, Link2, UploadCloud } from 'lucide-react'
 import { validTaskId } from './TaskIdentifier'
 import { apiFetch } from './api'
-import { DEEPSEEK_MODEL, QWEN_MODEL } from './format'
+import { DEEPSEEK_MODEL, QWEN_MODEL, formatModelName } from './format'
 import type { NoteLanguage, NoteStyle } from './format'
 import { MESSAGES, useI18n } from './i18n'
 import type { UILanguage } from './i18n'
@@ -201,7 +201,7 @@ export default function ImportForm({ csrfToken, authenticated = true, deepseekAv
     }
   }
 
-  const modelLabel = (deepseekAvailable ? model : QWEN_MODEL) === DEEPSEEK_MODEL ? 'DeepSeek-V4.1-Flash' : 'Qwen3.8-Omni-Flash'
+  const modelLabel = formatModelName(deepseekAvailable ? model : QWEN_MODEL, language)
 
   return (
     <section className="import-section" aria-labelledby="import-title">
