@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { ChangeEvent, FormEvent } from 'react'
-import { FileText, FolderOpen, RefreshCw, RotateCcw, Search, Trash2, Upload, X, XCircle } from 'lucide-react'
+import { ChevronsUp, FileText, FolderOpen, RefreshCw, RotateCcw, Search, Trash2, Upload, X, XCircle } from 'lucide-react'
 import ResultPanel from './ResultPanel'
 import TaskIdentifier from './TaskIdentifier'
 import { apiFetch } from './api'
+import { readExpandedTaskIds, writeExpandedTaskIds } from './expandedTasks'
 import { TASK_STATUS_LABELS, formatDuration, formatModelName } from './format'
 import type { NoteLanguage, NoteStyle } from './format'
 import { MESSAGES, useI18n } from './i18n'
@@ -31,13 +32,13 @@ function validQuota(value: unknown): value is Quota {
   return typeof q.unlimited === 'boolean' && (q.credits === null || typeof q.credits === 'number')
     && (q.recovery_seconds === null || typeof q.recovery_seconds === 'number' && Number.isFinite(q.recovery_seconds))
 }
-export default function TaskPanel({ csrfToken, refreshVersion, visible = true, onExpired, onImport }: {
-  csrfToken: string; refreshVersion: number; visible?: boolean; onExpired: () => void; onImport?: () => void
+export default function TaskPanel({ userId, csrfToken, refreshVersion, visible = true, onExpired, onImport }: {
+  userId: string; csrfToken: string; refreshVersion: number; visible?: boolean; onExpired: () => void; onImport?: () => void
 }) {
   const { language, locale, t } = useI18n()
   const languageRef = useRef<UILanguage>(language)
   languageRef.current = language
-  const [selectedTask, setSelectedTask] = useState<string | null>(null)
+  const [expandedTaskIds, setExpandedTaskIds] = useState<string[]>(() => readExpandedTaskIds(userId))
   const [activeTaskId, setActiveTaskId] = useState<string | null>(null)
   const [searchInput, setSearchInput] = useState('')
   const [searchQuery, setSearchQuery] = useState('')
@@ -78,7 +79,12 @@ export default function TaskPanel({ csrfToken, refreshVersion, visible = true, o
       if (!validQuota(quotaValue) || !Array.isArray(taskValue) || !taskValue.every(validTask)) throw new Error('Invalid response')
       if (!mounted.current || requestVersion !== version.current) return
       setQuota(quotaValue); setTasks(taskValue); setError('')
-      setSelectedTask(current => current && taskValue.some(task => task.id === current && task.status === 'SUCCEEDED') ? current : null)
+      setExpandedTaskIds(current => {
+        const nonSucceeded = new Set(taskValue.filter(task => task.status !== 'SUCCEEDED').map(task => task.id))
+        if (nonSucceeded.size === 0) return current
+        const next = current.filter(id => !nonSucceeded.has(id))
+        return next.length === current.length ? current : next
+      })
       setActiveTaskId(current => current && taskValue.some(task => task.id === current) ? current : (taskValue[0]?.id ?? null))
       received.current = performance.now(); setElapsed(0)
     } catch (caught) {
@@ -131,6 +137,10 @@ export default function TaskPanel({ csrfToken, refreshVersion, visible = true, o
     const clock = window.setInterval(() => setElapsed((performance.now() - received.current) / 1000), 1000)
     return () => window.clearInterval(clock)
   }, [hasLocalCountdown])
+
+  useEffect(() => {
+    writeExpandedTaskIds(userId, expandedTaskIds)
+  }, [userId, expandedTaskIds])
 
   useEffect(() => setOffset(0), [refreshVersion])
 
@@ -221,7 +231,7 @@ export default function TaskPanel({ csrfToken, refreshVersion, visible = true, o
         const next = current.filter(row => row.id !== task.id)
         setActiveTaskId(active => active === task.id ? (next[0]?.id ?? null) : active)
         return next
-      }); setSelectedTask(null)
+      }); setExpandedTaskIds(current => current.filter(id => id !== task.id))
       setNotice(MESSAGES[languageRef.current].tasks.deleteAccepted)
     } catch { if (mounted.current) setActionError(MESSAGES[languageRef.current].tasks.deleteUnconfirmed) }
     finally { mutating.current = false; if (mounted.current) setPending(null) }
@@ -229,6 +239,7 @@ export default function TaskPanel({ csrfToken, refreshVersion, visible = true, o
 
   const recovery = quota?.recovery_seconds === null ? null : Math.max(0, (quota?.recovery_seconds ?? 0) - elapsed)
   const effectiveActiveId = activeTaskId && tasks.some(task => task.id === activeTaskId) ? activeTaskId : (tasks[0]?.id ?? null)
+  const expandedSet = new Set(expandedTaskIds)
 
   return (
     <section className="task-section" aria-labelledby="tasks-title">
@@ -263,6 +274,17 @@ export default function TaskPanel({ csrfToken, refreshVersion, visible = true, o
             )}
           </div>
           <button type="button" className="secondary" onClick={() => void refresh()} disabled={pending !== null}><RefreshCw size={14} aria-hidden="true" />{t.tasks.refreshBtn}</button>
+          {expandedTaskIds.length > 0 && (
+            <button
+              type="button"
+              className="secondary task-collapse-all-btn"
+              onClick={() => setExpandedTaskIds([])}
+              disabled={pending !== null}
+            >
+              <ChevronsUp size={14} aria-hidden="true" />
+              {t.tasks.collapseAllResultsBtn(expandedTaskIds.length)}
+            </button>
+          )}
         </form>
       </div>
       {loading ? <p className="loading-state" role="status">{t.tasks.loading}</p> : tasks.length === 0 ? (
@@ -285,6 +307,7 @@ export default function TaskPanel({ csrfToken, refreshVersion, visible = true, o
         <ul className="task-list">{tasks.map(task => {
           const cooldown = Math.max(0, task.cooldown_seconds - elapsed)
           const isActive = task.id === effectiveActiveId
+          const isExpanded = task.status === 'SUCCEEDED' && expandedSet.has(task.id)
           const statusClass = `task-state state-${task.status.toLowerCase()}`
           const statusLabel = t.format.taskStatuses[task.status] ?? task.status
           const noteLangLabel = t.format.noteLanguages[task.output_language ?? 'zh']
@@ -293,7 +316,7 @@ export default function TaskPanel({ csrfToken, refreshVersion, visible = true, o
           const failureMessage = (typeof modelFailure === 'function'
             ? modelFailure(formatModelName(task.requested_model, language))
             : modelFailure) || (task.failure_category ? t.tasks.failures[task.failure_category] : '') || t.tasks.failureFallback
-          return <li className={`task-card${isActive ? ' is-active' : ''}`} key={task.id}>
+          return <li className={`task-card${isActive ? ' is-active' : ''}${isExpanded ? ' is-expanded' : ''}`} key={task.id}>
             <div
               className="task-row-item"
               role="button"
@@ -313,6 +336,12 @@ export default function TaskPanel({ csrfToken, refreshVersion, visible = true, o
                     {noteLangLabel} · {noteStyleLabel}
                   </span>
                 )}
+                {isExpanded && (
+                  <span className="task-row-expanded">
+                    <FileText size={11} aria-hidden="true" />
+                    {t.tasks.resultExpandedBadge}
+                  </span>
+                )}
               </div>
             </div>
             <div className="task-detail-pane">
@@ -322,7 +351,24 @@ export default function TaskPanel({ csrfToken, refreshVersion, visible = true, o
                   <span className={statusClass}>{statusLabel}</span>
                 </div>
                 <div className="task-actions">
-                  {task.status === 'SUCCEEDED' && <button className={selectedTask === task.id ? 'secondary' : 'primary'} type="button" onClick={() => { setActiveTaskId(task.id); setSelectedTask(current => current === task.id ? null : task.id) }} aria-expanded={selectedTask === task.id}><FileText size={14} aria-hidden="true" />{selectedTask === task.id ? t.tasks.hideResultBtn : t.tasks.viewResultBtn}</button>}
+                  {task.status === 'SUCCEEDED' && (
+                    <button
+                      className={isExpanded ? 'secondary' : 'primary'}
+                      type="button"
+                      onClick={() => {
+                        setActiveTaskId(task.id)
+                        setExpandedTaskIds(current => (
+                          current.includes(task.id)
+                            ? current.filter(id => id !== task.id)
+                            : [...current, task.id]
+                        ))
+                      }}
+                      aria-expanded={isExpanded}
+                    >
+                      <FileText size={14} aria-hidden="true" />
+                      {isExpanded ? t.tasks.hideResultBtn : t.tasks.viewResultBtn}
+                    </button>
+                  )}
                   {(task.status === 'QUEUED' || task.status === 'PROCESSING') && <button type="button" className="secondary" disabled={pending !== null} onClick={() => void act(task, 'cancel')}><XCircle size={14} aria-hidden="true" />{pending === task.id ? t.tasks.processingBtn : t.tasks.cancelTaskBtn}</button>}
                   {task.status === 'FAILED' && <button type="button" className="secondary" disabled={pending !== null || !task.retry_allowed || cooldown > 0} onClick={() => void act(task, 'retry')}><RotateCcw size={14} aria-hidden="true" />{pending === task.id ? t.tasks.processingBtn : t.tasks.retryTaskBtn}</button>}
                   <button className="secondary danger-outline" type="button" disabled={pending !== null} onClick={() => void removeTask(task)}><Trash2 size={14} aria-hidden="true" />{t.tasks.deleteTaskBtn}</button>
@@ -350,7 +396,7 @@ export default function TaskPanel({ csrfToken, refreshVersion, visible = true, o
               {task.failure_code && <p className="task-failure-code">{t.tasks.errorCodePrefix}<code>{task.failure_code}</code></p>}
               {cooldown > 0 && <p className="task-wait tabular">{t.tasks.cooldownWait(formatDuration(cooldown, language))}</p>}
               {task.status === 'FAILED' && !task.retry_allowed && cooldown <= 0 && <p className="field-help">{task.retry_count >= 20 ? t.tasks.retryLimitReached : task.retry_reason === 'MODEL_DISABLED' ? t.tasks.retryModelDisabled : task.retry_reason === 'MODEL_REQUEST_UNCONFIRMED' ? t.tasks.retryModelUnconfirmed : t.tasks.retryUnavailable}</p>}
-              {selectedTask === task.id && task.status === 'SUCCEEDED' && <ResultPanel key={`result-${task.id}`} taskId={task.id} onExpired={onExpired} />}
+              {isExpanded && <ResultPanel key={`result-${task.id}`} taskId={task.id} onExpired={onExpired} />}
             </div>
           </li>
         })}</ul>

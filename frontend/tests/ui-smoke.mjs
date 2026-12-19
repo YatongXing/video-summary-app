@@ -382,6 +382,34 @@ try{
  assert(!await run('Boolean('+legacyCard+".querySelector('.markdown-note'))"))
  mark('legacy 1.0 task renders as read-only plain text fallback')
 
+ // Multiple results stay expanded simultaneously, persist across reload while signed in, collapse all, and reset on re-login
+ assert.equal(await run("document.querySelectorAll('.task-card .result-panel').length"),3)
+ assert.equal(await run("document.querySelectorAll('.task-card .task-row-expanded').length"),3)
+ assert.equal(await run("document.querySelector('.task-collapse-all-btn')?.textContent.trim()"),'全部收起 (3)')
+ await f.navigate()
+ await wait("Boolean(document.querySelector('.account-trigger'))")
+ await click('我的任务',"document.querySelector('.side-nav')")
+ await wait("document.querySelectorAll('.task-card .result-panel').length===3")
+ assert.equal(await run("document.querySelectorAll('.task-card .task-row-expanded').length"),3)
+ assert.equal(await run("document.querySelector('.task-collapse-all-btn')?.textContent.trim()"),'全部收起 (3)')
+ mark('multiple expanded task results persist across page reload during active session')
+
+ await run("document.querySelector('.task-collapse-all-btn').click()")
+ await wait("document.querySelectorAll('.task-card .result-panel').length===0")
+ assert.equal(await run("Boolean(document.querySelector('.task-collapse-all-btn'))"),false)
+ assert.equal(await run("document.querySelectorAll('.task-card .task-row-expanded').length"),0)
+ mark('collapse all button collapses every expanded result')
+
+ await click('查看结果',localCard)
+ await wait(localCard+".querySelector('.result-panel')")
+ assert.equal(await run("document.querySelectorAll('.task-card .result-panel').length"),1)
+ await f.logout()
+ await f.login()
+ await wait("document.querySelectorAll('.task-card').length===3")
+ assert.equal(await run("document.querySelectorAll('.task-card .result-panel').length"),0)
+ assert.equal(await run("Boolean(document.querySelector('.task-collapse-all-btn'))"),false)
+ mark('logging out and signing back in collapses all task results')
+
  // My Tasks filename debounced search, immediate clear, late-response guard & terminal zero-polling
  state.quota={credits:0,unlimited:false,recovery_seconds:180}
  const beforeSearch=calls.length

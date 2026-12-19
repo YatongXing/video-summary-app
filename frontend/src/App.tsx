@@ -11,6 +11,7 @@ import type { Health, WorkspaceView } from './AppShell'
 import { apiFetch } from './api'
 import { forgetSignedOutAccount, readSignedOutAccounts, rememberSignedOutAccount } from './accounts'
 import type { SignedInAccount, SignedOutAccount } from './accounts'
+import { clearExpandedTaskIds } from './expandedTasks'
 import { DEEPSEEK_MODEL, DEFAULT_ASR_MODEL, LEGACY_DEEPSEEK_MODEL, QWEN_MODEL } from './format'
 import { applyTheme, isThemePreference, readStoredTheme, subscribeSystemTheme } from './theme'
 import type { ThemePreference } from './theme'
@@ -182,7 +183,9 @@ export default function App() {
 
   const expireSession = useCallback(() => {
     if (boundary !== sessionGeneration.current) return
+    const expiredUserId = sessionUserId.current
     ++authGeneration.current
+    if (expiredUserId) clearExpandedTaskIds(expiredUserId)
     installSession(null)
     void refreshAccounts()
     setAuthPrefillEmail('')
@@ -290,6 +293,7 @@ export default function App() {
       const result: unknown = await response.json()
       if (n !== authGeneration.current) return
       if (!isSession(result)) throw new Error('Invalid session response')
+      clearExpandedTaskIds(result.user.id)
       installSession(result)
       await refreshAccounts()
       setAuthModalOpen(false)
@@ -376,6 +380,7 @@ export default function App() {
           role: target.role,
         }))
       }
+      clearExpandedTaskIds(userId)
       if (session?.user.id === userId) {
         installSession(null)
         setNotice(MESSAGES[languageRef.current].app.loggedOut)
@@ -413,6 +418,7 @@ export default function App() {
         username: currentUser.username,
         role: currentUser.role,
       }))
+      clearExpandedTaskIds(currentUser.id)
       installSession(null)
       await refreshAccounts()
       setNotice(MESSAGES[languageRef.current].app.loggedOut)
@@ -453,6 +459,7 @@ export default function App() {
     if (deletedId || deletedEmail) {
       setSignedOutAccounts(current => forgetSignedOutAccount(forgetSignedOutAccount(current, deletedId), deletedEmail))
     }
+    if (deletedId) clearExpandedTaskIds(deletedId)
     installSession(null)
     void refreshAccounts()
     setNotice(MESSAGES[languageRef.current].app.accountDeleted)
@@ -513,6 +520,7 @@ export default function App() {
             <div className="page-frame page-frame-fill" hidden={view !== 'tasks'}>
               <TaskPanel
                 key={`tasks-${session.user.id}-${boundary}`}
+                userId={session.user.id}
                 csrfToken={session.csrf_token}
                 refreshVersion={taskRefresh}
                 visible={view === 'tasks'}
