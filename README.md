@@ -1,6 +1,6 @@
 # Video Summary App
 
-导入本地 MP4/MOV 视频或 Bilibili BV 播放页（支持优先平台字幕、独立音轨或勾选「结合画面」），选择输出语言（中文 / English）、4 种笔记风格（详细解析 / 精简速览 / 教程步骤 / 会议纪要）及可选补充要求，由独立 Worker 调用千问 / DeepSeek 生成结构化单语纯 Markdown 笔记，支持纯阅读浏览、折叠原语种字幕、复制全文与导出 `.md`。
+导入本地 MP4/MOV 视频或 Bilibili BV 播放页（支持优先平台字幕、独立音轨或勾选「结合画面」），选择处理模型（`Qwen3.8-Omni-Flash` / `Qwen3.8-Flash` / `DeepSeek-V4.1-Flash-1214`）、模块化 ASR 语音转写模型、输出语言（中文 / English）、4 种笔记风格（详细解析 / 精简速览 / 教程步骤 / 会议纪要）及可选补充要求，由独立 Worker 生成结构化单语纯 Markdown 笔记，支持纯阅读浏览、折叠原语种字幕、复制全文与导出 `.md`。
 
 ---
 
@@ -16,7 +16,7 @@ cd video-summary-app
 cp .env.example .env
 ```
 
-> Windows PowerShell 可使用：`Copy-Item .env.example .env`。默认留空 `DASHSCOPE_API_KEY` 即以**离线演示模式**启动，完整跑通注册、上传、任务调度与导出；填入 `DASHSCOPE_API_KEY` 后自动启用真实模型（`Qwen3.8-Omni-Flash` 与可选 `DeepSeek-V4.1-Flash`）。
+> Windows PowerShell 可使用：`Copy-Item .env.example .env`。默认留空 `DASHSCOPE_API_KEY` 即以**离线演示模式**启动，完整跑通注册、上传、任务调度与导出；填入 `DASHSCOPE_API_KEY` 后自动启用真实模型（`Qwen3.8-Omni-Flash`、`Qwen3.8-Flash`、`DeepSeek-V4.1-Flash-1214` 及模块化 ASR 离线转写模型）。
 
 ### 2. 启动 Docker Compose
 
@@ -103,8 +103,19 @@ DASHSCOPE_API_KEY=
 DASHSCOPE_BASE_URL=https://maas.qianwenaiapi.com/compatible-mode/v1
 QWEN_MODEL=qwen3.8-omni-flash
 
-# 是否开放 DeepSeek-V4.1-Flash（auto=随 API Key 自动启用，true=强制启用，false=关闭）
+# 是否开放 DeepSeek-V4.1-Flash-1214（auto=随 API Key 自动启用，true=强制启用，false=关闭）
 DEEPSEEK_ENABLED=auto
+DEEPSEEK_MODEL=deepseek-v4.1-flash-1214
+
+# 是否开放 Qwen3.8-Flash（标准图文 Chat Completions，非 Omni）
+QWEN_FLASH_ENABLED=auto
+QWEN_FLASH_MODEL=qwen3.8-flash
+
+# 默认及可选的模块化 ASR 语音转写模型（逗号分隔，留空使用内置 4 个离线转写模型）
+ASR_MODEL=qwen-audio-3.1-asr-flash-filetrans
+AVAILABLE_ASR_MODELS=
+
+# 摘要请求等待上限（秒，1-3600）
 DEEPSEEK_SUMMARY_TIMEOUT_SECONDS=3600
 
 # 是否启用 Bilibili BV 链接导入（true/false）
