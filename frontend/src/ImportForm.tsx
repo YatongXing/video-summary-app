@@ -3,7 +3,7 @@ import type { FormEvent } from 'react'
 import { ArrowRight, CheckCircle2, FileVideo, Link2, UploadCloud } from 'lucide-react'
 import { validTaskId } from './TaskIdentifier'
 import { apiFetch } from './api'
-import { DEEPSEEK_MODEL, QWEN_MODEL, formatModelName } from './format'
+import { DEEPSEEK_MODEL, DEFAULT_ASR_MODEL, QWEN_MODEL, formatModelName } from './format'
 import type { NoteLanguage, NoteStyle } from './format'
 import { MESSAGES, useI18n } from './i18n'
 import type { UILanguage } from './i18n'
@@ -42,8 +42,8 @@ function parseBody(text: string): unknown {
   try { return JSON.parse(text) as unknown } catch { return null }
 }
 
-export default function ImportForm({ csrfToken, authenticated = true, deepseekAvailable = false, availableModels, defaultModel, bilibiliAvailable, onRequireAuth, onExpired, onImported, onViewTasks }: {
-  csrfToken: string; authenticated?: boolean; deepseekAvailable?: boolean; availableModels?: string[]; defaultModel?: string; bilibiliAvailable: boolean; onRequireAuth?: () => void; onExpired: () => void; onImported?: () => void; onViewTasks?: () => void
+export default function ImportForm({ csrfToken, authenticated = true, deepseekAvailable = false, availableModels, defaultModel, availableAsrModels, defaultAsrModel, bilibiliAvailable, onRequireAuth, onExpired, onImported, onViewTasks }: {
+  csrfToken: string; authenticated?: boolean; deepseekAvailable?: boolean; availableModels?: string[]; defaultModel?: string; availableAsrModels?: string[]; defaultAsrModel?: string; bilibiliAvailable: boolean; onRequireAuth?: () => void; onExpired: () => void; onImported?: () => void; onViewTasks?: () => void
 }) {
   const { language, t } = useI18n()
   const languageRef = useRef<UILanguage>(language)
@@ -54,8 +54,13 @@ export default function ImportForm({ csrfToken, authenticated = true, deepseekAv
       ? [QWEN_MODEL, DEEPSEEK_MODEL]
       : [QWEN_MODEL]
   const resolvedDefaultModel = defaultModel && models.includes(defaultModel) ? defaultModel : models[0]
+  const asrModels = availableAsrModels && availableAsrModels.length > 0
+    ? availableAsrModels
+    : [DEFAULT_ASR_MODEL]
+  const resolvedDefaultAsrModel = defaultAsrModel && asrModels.includes(defaultAsrModel) ? defaultAsrModel : asrModels[0]
   const [source, setSource] = useState<Source>('local')
   const [model, setModel] = useState<Model>(resolvedDefaultModel)
+  const [asrModel, setAsrModel] = useState<Model>(resolvedDefaultAsrModel)
   const [outputLanguage, setOutputLanguage] = useState<NoteLanguage>(() => language)
   const languageManuallySet = useRef(false)
   const [noteStyle, setNoteStyle] = useState<NoteStyle>('detailed')
@@ -97,6 +102,7 @@ export default function ImportForm({ csrfToken, authenticated = true, deepseekAv
   function upload(
     selected: File,
     selectedModel: Model,
+    selectedAsrModel: Model,
     selectedLanguage: NoteLanguage,
     selectedStyle: NoteStyle,
     extra: string,
@@ -113,6 +119,7 @@ export default function ImportForm({ csrfToken, authenticated = true, deepseekAv
       request.setRequestHeader('X-Note-Style', selectedStyle)
       if (extra) request.setRequestHeader('X-Note-Extra-Prompt', encodeURIComponent(extra))
       if (selectedModel !== resolvedDefaultModel) request.setRequestHeader('X-Video-Model', selectedModel)
+      if (selectedAsrModel !== resolvedDefaultAsrModel) request.setRequestHeader('X-ASR-Model', selectedAsrModel)
       request.setRequestHeader('X-CSRF-Token', csrfToken)
       request.upload.onprogress = (event) => {
         if (mounted.current && event.lengthComputable && event.total > 0) {
@@ -154,13 +161,14 @@ export default function ImportForm({ csrfToken, authenticated = true, deepseekAv
       return
     }
     const selectedModel = models.includes(model) ? model : resolvedDefaultModel
+    const selectedAsrModel = asrModels.includes(asrModel) ? asrModel : resolvedDefaultAsrModel
     running.current = true
     setBusy(true)
     setProgress(source === 'local' ? 0 : null)
     try {
       let response: TransferResult
       if (source === 'local' && file) {
-        response = await upload(file, selectedModel, outputLanguage, noteStyle, cleanedExtra)
+        response = await upload(file, selectedModel, selectedAsrModel, outputLanguage, noteStyle, cleanedExtra)
       } else {
         const controller = new AbortController()
         active.current = controller
@@ -177,6 +185,7 @@ export default function ImportForm({ csrfToken, authenticated = true, deepseekAv
             ...(cleanedExtra && { extra_prompt: cleanedExtra }),
             ...(combineVisual && { combine_visual: true }),
             ...(selectedModel !== resolvedDefaultModel && { model: selectedModel }),
+            ...(selectedAsrModel !== resolvedDefaultAsrModel && { asr_model: selectedAsrModel }),
           }),
         })
         response = { status: fetched.status, body: await fetched.json().catch(() => null) }
@@ -208,7 +217,9 @@ export default function ImportForm({ csrfToken, authenticated = true, deepseekAv
   }
 
   const selectedModel = models.includes(model) ? model : resolvedDefaultModel
+  const selectedAsrModel = asrModels.includes(asrModel) ? asrModel : resolvedDefaultAsrModel
   const modelLabel = formatModelName(selectedModel, language)
+  const asrModelLabel = formatModelName(selectedAsrModel, language)
 
   return (
     <section className="import-section" aria-labelledby="import-title">
@@ -267,6 +278,17 @@ export default function ImportForm({ csrfToken, authenticated = true, deepseekAv
               </select>
               <span className="field-help">{t.importForm.modelHelp}</span>
             </div>}
+            {asrModels.length > 1 && <div className="field">
+              <label htmlFor="asr-model">{t.importForm.asrModelLabel}</label>
+              <select id="asr-model" value={selectedAsrModel} disabled={busy} onChange={event => setAsrModel(event.target.value)}>
+                {asrModels.map(id => (
+                  <option key={id} value={id}>
+                    {formatModelName(id, language)}{id === resolvedDefaultAsrModel ? t.importForm.defaultSuffix : ''}
+                  </option>
+                ))}
+              </select>
+              <span className="field-help">{t.importForm.asrModelHelp}</span>
+            </div>}
             <div className="field-row">
               <div className="field">
                 <label htmlFor="note-language">{t.importForm.outputLanguageLabel}</label>
@@ -318,6 +340,7 @@ export default function ImportForm({ csrfToken, authenticated = true, deepseekAv
               <div><dt>{t.importForm.summaryLanguage}</dt><dd>{t.format.noteLanguages[outputLanguage]}</dd></div>
               <div><dt>{t.importForm.summaryStyle}</dt><dd>{t.format.noteStyles[noteStyle]}</dd></div>
               {models.length > 1 && <div><dt>{t.importForm.summaryModel}</dt><dd>{modelLabel}</dd></div>}
+              {asrModels.length > 1 && <div><dt>{t.importForm.summaryAsrModel}</dt><dd>{asrModelLabel}</dd></div>}
             </dl>
             <label className="rights-confirmation"><input type="checkbox" checked={rights} onChange={(event) => setRights(event.target.checked)} disabled={busy} required /><span>{t.importForm.rightsLabel}</span></label>
             {error && <p className="message error" role="alert">{error}</p>}

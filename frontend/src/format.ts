@@ -1,11 +1,20 @@
 import type { UILanguage } from './i18n'
 
 export const QWEN_MODEL = 'qwen3.8-omni-flash'
-export const DEEPSEEK_MODEL = 'deepseek-v4.1-flash'
+export const QWEN_FLASH_MODEL = 'qwen3.8-flash'
+export const DEEPSEEK_MODEL = 'deepseek-v4.1-flash-1214'
+export const LEGACY_DEEPSEEK_MODEL = 'deepseek-v4.1-flash'
+export const DEFAULT_ASR_MODEL = 'qwen-audio-3.1-asr-flash-filetrans'
 
 export const MODEL_DISPLAY_NAMES: Record<string, string> = {
   [QWEN_MODEL]: 'Qwen3.8-Omni-Flash',
-  [DEEPSEEK_MODEL]: 'DeepSeek-V4.1-Flash',
+  [QWEN_FLASH_MODEL]: 'Qwen3.8-Flash',
+  [DEEPSEEK_MODEL]: 'DeepSeek-V4.1-Flash-1214',
+  [LEGACY_DEEPSEEK_MODEL]: 'DeepSeek-V4.1-Flash',
+  'qwen-audio-3.1-asr-flash-filetrans': 'Qwen-Audio-3.1-ASR',
+  'qwen-audio-3.0-asr-flash-filetrans': 'Qwen-Audio-3.0-ASR',
+  'fun-asr': 'Fun-ASR',
+  'fun-asr-flash-2026-06-15': 'Fun-ASR-Flash',
 }
 
 export function formatModelName(modelId: string | null | undefined, language: UILanguage = 'zh'): string {

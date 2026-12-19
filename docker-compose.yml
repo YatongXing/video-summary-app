@@ -213,6 +213,11 @@ services:
       <<: *runtime-env
       DASHSCOPE_API_KEY_CONFIGURED: ${DASHSCOPE_API_KEY:+true}
       DEEPSEEK_ENABLED: ${DEEPSEEK_ENABLED:-auto}
+      DEEPSEEK_MODEL: ${DEEPSEEK_MODEL:-deepseek-v4.1-flash-1214}
+      QWEN_FLASH_ENABLED: ${QWEN_FLASH_ENABLED:-auto}
+      QWEN_FLASH_MODEL: ${QWEN_FLASH_MODEL:-qwen3.8-flash}
+      ASR_MODEL: ${ASR_MODEL:-qwen-audio-3.1-asr-flash-filetrans}
+      AVAILABLE_ASR_MODELS: ${AVAILABLE_ASR_MODELS:-}
       BILIBILI_IMPORT_ENABLED: ${BILIBILI_IMPORT_ENABLED:-true}
       AUTH_ALLOWED_ORIGINS: http://127.0.0.1:${APP_PORT:-8080},http://localhost:${APP_PORT:-8080}
     command: ["python", "-m", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-proxy-headers"]
@@ -241,6 +246,11 @@ services:
       WORKER_PROCESSOR_MODE: ${WORKER_PROCESSOR_MODE:-auto}
       MODEL_CALLS_ENABLED: ${MODEL_CALLS_ENABLED:-auto}
       DEEPSEEK_ENABLED: ${DEEPSEEK_ENABLED:-auto}
+      DEEPSEEK_MODEL: ${DEEPSEEK_MODEL:-deepseek-v4.1-flash-1214}
+      QWEN_FLASH_ENABLED: ${QWEN_FLASH_ENABLED:-auto}
+      QWEN_FLASH_MODEL: ${QWEN_FLASH_MODEL:-qwen3.8-flash}
+      ASR_MODEL: ${ASR_MODEL:-qwen-audio-3.1-asr-flash-filetrans}
+      AVAILABLE_ASR_MODELS: ${AVAILABLE_ASR_MODELS:-}
       DEEPSEEK_SUMMARY_TIMEOUT_SECONDS: ${DEEPSEEK_SUMMARY_TIMEOUT_SECONDS:-3600}
       MODEL_ADAPTER_TIMEOUT_SECONDS: ${MODEL_ADAPTER_TIMEOUT_SECONDS:-120}
       DASHSCOPE_API_KEY: ${DASHSCOPE_API_KEY:-}

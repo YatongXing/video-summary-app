@@ -428,7 +428,7 @@ def _map_visual_timestamps(candidate, frames):
 
 
 class DeepSeekModelAdapter:
-    model_version = 'deepseek-v4.1-flash'
+    model_version = 'deepseek-v4.1-flash-1214'
     adapter_version = 'deepseek-evidence-v4'
     prompt_version = 'deepseek-note-v5'
 
@@ -436,7 +436,9 @@ class DeepSeekModelAdapter:
     max_summary_images = MAX_FRAMES
     max_summary_bytes = MAX_REQUEST_BYTES
 
-    def __init__(self, api_key):
+    def __init__(self, api_key, *, model_version=None):
+        if model_version:
+            self.model_version = model_version
         self._headers = {'Authorization': 'Bearer ' + api_key, 'Content-Type': 'application/json'}
 
     def _api(self, method, path, checkpoint, body=None, *, temporary_audio=False):

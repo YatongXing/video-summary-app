@@ -280,7 +280,7 @@ def _configured_processor():
     if mode == 'disabled' and enabled == 'false':
         return None
     from app.pipeline import run_pipeline
-    from app.model_selection import available_models, build_adapter, deepseek_enabled, default_model_id
+    from app.model_selection import available_models, build_adapter, deepseek_enabled, default_model_id, resolve_model_alias
     default_id = default_model_id()
     if mode == 'offline' and enabled == 'false':
         if deepseek_enabled():
@@ -292,7 +292,7 @@ def _configured_processor():
         raise ValueError('Model mode and external-call setting do not match')
 
     def process(context):
-        model = context.task.get('requested_model', default_id)
+        model = resolve_model_alias(context.task.get('requested_model', default_id))
         if model in adapters:
             return run_pipeline(context, adapter=adapters[model])
         context.fail('EXTERNAL_UNAVAILABLE', 'MODEL_DISABLED')
