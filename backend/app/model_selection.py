@@ -5,7 +5,9 @@ import re
 from typing import Callable
 
 QWEN_MODEL = 'qwen3.8-omni-flash'
-DEEPSEEK_MODEL = 'deepseek-v4.1-flash'
+QWEN_FLASH_MODEL = 'qwen3.8-flash'
+DEEPSEEK_MODEL = 'deepseek-v4.1-flash-1214'
+LEGACY_DEEPSEEK_MODEL = 'deepseek-v4.1-flash'
 MODEL_ID_PATTERN = re.compile(r'^[A-Za-z0-9_.:-]{1,128}$')
 
 
@@ -33,9 +35,8 @@ def model_calls_enabled() -> bool:
     return raw == 'true'
 
 
-def deepseek_enabled() -> bool:
-    """Return whether DeepSeek summary generation is enabled."""
-    raw = os.getenv('DEEPSEEK_ENABLED', 'false').strip().lower()
+def _optional_model_enabled(env_name: str) -> bool:
+    raw = os.getenv(env_name, 'false').strip().lower()
     if raw == 'auto':
         if os.getenv('WORKER_PROCESSOR_MODE', '').strip().lower() == 'offline':
             return False
@@ -45,16 +46,70 @@ def deepseek_enabled() -> bool:
     return raw == 'true'
 
 
+def deepseek_enabled() -> bool:
+    """Return whether DeepSeek summary generation is enabled."""
+    return _optional_model_enabled('DEEPSEEK_ENABLED')
+
+
+def qwen_flash_enabled() -> bool:
+    """Return whether Qwen3.8-Flash summary generation is enabled."""
+    raw = os.getenv('QWEN_FLASH_ENABLED', 'auto').strip().lower()
+    if raw == 'auto':
+        if os.getenv('WORKER_PROCESSOR_MODE', '').strip().lower() == 'offline':
+            return False
+        if os.getenv('MODEL_CALLS_ENABLED', '').strip().lower() == 'false':
+            return False
+        return has_dashscope_key()
+    return raw == 'true'
+
+
+def deepseek_model_id() -> str:
+    """Return the active DeepSeek model ID (env DEEPSEEK_MODEL or default snapshot)."""
+    env_model = os.getenv('DEEPSEEK_MODEL', '').strip()
+    if env_model and MODEL_ID_PATTERN.fullmatch(env_model):
+        return env_model
+    return DEEPSEEK_MODEL
+
+
+def qwen_flash_model_id() -> str:
+    """Return the active Qwen Flash model ID (env QWEN_FLASH_MODEL or default)."""
+    env_model = os.getenv('QWEN_FLASH_MODEL', '').strip()
+    if env_model and MODEL_ID_PATTERN.fullmatch(env_model):
+        return env_model
+    return QWEN_FLASH_MODEL
+
+
+def resolve_model_alias(model_id: str) -> str:
+    """Map legacy or base model IDs to their active configured snapshot ID."""
+    if model_id in (LEGACY_DEEPSEEK_MODEL, DEEPSEEK_MODEL):
+        return deepseek_model_id()
+    if model_id == QWEN_FLASH_MODEL:
+        return qwen_flash_model_id()
+    return model_id
+
+
 def _build_qwen_adapter():
     from app.qwen_adapter import QwenModelAdapter
 
     return QwenModelAdapter.from_environment()
 
 
+def _build_qwen_flash_adapter():
+    from app.qwen_adapter import QwenFlashModelAdapter
+
+    return QwenFlashModelAdapter(
+        os.getenv('DASHSCOPE_API_KEY', '').strip(),
+        model_version=qwen_flash_model_id(),
+    )
+
+
 def _build_deepseek_adapter():
     from app.deepseek_adapter import DeepSeekModelAdapter
 
-    return DeepSeekModelAdapter(os.getenv('DASHSCOPE_API_KEY', '').strip())
+    return DeepSeekModelAdapter(
+        os.getenv('DASHSCOPE_API_KEY', '').strip(),
+        model_version=deepseek_model_id(),
+    )
 
 
 MODEL_REGISTRY: dict[str, ModelSpec] = {
@@ -65,9 +120,15 @@ MODEL_REGISTRY: dict[str, ModelSpec] = {
         adapter_factory=_build_qwen_adapter,
         is_default=True,
     ),
+    QWEN_FLASH_MODEL: ModelSpec(
+        id=QWEN_FLASH_MODEL,
+        display_name='Qwen3.8-Flash',
+        enabled=qwen_flash_enabled,
+        adapter_factory=_build_qwen_flash_adapter,
+    ),
     DEEPSEEK_MODEL: ModelSpec(
         id=DEEPSEEK_MODEL,
-        display_name='DeepSeek-V4.1-Flash',
+        display_name='DeepSeek-V4.1-Flash-1214',
         enabled=deepseek_enabled,
         adapter_factory=_build_deepseek_adapter,
     ),
@@ -92,22 +153,38 @@ def default_model_id() -> str:
 def available_models() -> list[str]:
     """Return enabled registered model IDs with the default model first."""
     default_id = default_model_id()
-    ordered = [default_id] if default_id in MODEL_REGISTRY and MODEL_REGISTRY[default_id].enabled() else []
+    ordered: list[str] = []
+    if default_id in MODEL_REGISTRY and MODEL_REGISTRY[default_id].enabled():
+        ordered.append(default_id)
     for model_id, spec in MODEL_REGISTRY.items():
-        if model_id != default_id and spec.enabled():
-            ordered.append(model_id)
+        if model_id == default_id:
+            continue
+        effective_id = resolve_model_alias(model_id)
+        if spec.enabled() and effective_id not in ordered:
+            ordered.append(effective_id)
     return ordered
 
 
+def _lookup_spec(model_id: str) -> ModelSpec | None:
+    if model_id in MODEL_REGISTRY:
+        return MODEL_REGISTRY[model_id]
+    if model_id == deepseek_model_id() or model_id == LEGACY_DEEPSEEK_MODEL:
+        return MODEL_REGISTRY.get(DEEPSEEK_MODEL)
+    if model_id == qwen_flash_model_id():
+        return MODEL_REGISTRY.get(QWEN_FLASH_MODEL)
+    return None
+
+
 def is_model_enabled(model_id: str) -> bool:
-    """Return whether a model ID is registered and currently enabled."""
-    spec = MODEL_REGISTRY.get(model_id)
+    """Return whether a model ID (or its legacy alias) is registered and currently enabled."""
+    spec = _lookup_spec(resolve_model_alias(model_id))
     return bool(spec and spec.enabled())
 
 
 def build_adapter(model_id: str):
-    """Instantiate the adapter for a registered model ID."""
-    spec = MODEL_REGISTRY.get(model_id)
+    """Instantiate the adapter for a registered model ID (or its legacy alias)."""
+    resolved = resolve_model_alias(model_id)
+    spec = _lookup_spec(resolved)
     if spec is None or spec.adapter_factory is None:
         raise ValueError(f'No adapter factory registered for model {model_id!r}')
     return spec.adapter_factory()
@@ -118,7 +195,9 @@ def validate_choice(choice: str | None) -> str:
 
     if choice is None:
         return default_model_id()
-    spec = MODEL_REGISTRY.get(choice)
+    if choice == LEGACY_DEEPSEEK_MODEL:
+        choice = deepseek_model_id()
+    spec = _lookup_spec(choice)
     if spec is None:
         raise InputError('INVALID_MODEL', '不支持所选处理模型。', 422)
     if not spec.enabled():

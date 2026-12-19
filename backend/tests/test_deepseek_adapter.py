@@ -145,7 +145,7 @@ class MockDeepSeekTransport:
         else:
             assert method == 'POST' and path == adapter.CHAT_PATH
             data = json.loads(body)
-            assert data['model'] == 'deepseek-v4.1-flash' and 'effort' not in json.dumps(data)
+            assert data['model'] == adapter.DeepSeekModelAdapter.model_version and 'effort' not in json.dumps(data)
             assert 'response_format' not in data
             assert data['stream'] is True and data['stream_options'] == {'include_usage': True}
             assert headers['Accept'] == 'text/event-stream'
@@ -236,7 +236,7 @@ class DelayedChatGateway:
                     size = int(line.split(b':', 1)[1])
             assert size
             self.payload = json.loads(reader.read(size))
-            assert self.payload['model'] == 'deepseek-v4.1-flash'
+            assert self.payload['model'] == adapter.DeepSeekModelAdapter.model_version
             self.submitted.set()
             if self.stream_parts is None:
                 if self.stop.wait(self.delay):

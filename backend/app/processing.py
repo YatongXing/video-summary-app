@@ -503,15 +503,21 @@ def _enrich_evidence(
     text_only,
     visual_audio,
     prepared,
+    requested_asr_model=None,
 ):
-    from app.deepseek_adapter import ASR_SECONDS, DeepSeekModelAdapter
+    from app.asr_adapter import ASR_SECONDS, build_asr_adapter
     from app.model_selection import model_calls_enabled
 
     if (kind == AUDIO or (visual_bilibili and visual_audio is not None)) and not request.transcript:
         if not model_calls_enabled():
             raise AdapterError("unavailable")
-        # Both summary models share the existing file-transcription service.
-        asr = adapter if evidence_adapter else DeepSeekModelAdapter(os.environ["DASHSCOPE_API_KEY"].strip())
+        # Use the modular ASR registry when a DashScope key is configured; preserve
+        # test-adapter fallback when unit tests inject a stub adapter without a key.
+        api_key = os.getenv("DASHSCOPE_API_KEY", "").strip()
+        if requested_asr_model and api_key:
+            asr = build_asr_adapter(requested_asr_model, api_key)
+        else:
+            asr = adapter if evidence_adapter else build_asr_adapter(requested_asr_model, api_key)
         audio = visual_audio if visual_bilibili else PreparedAudio(original, 0, request.duration_seconds, 0)
         url = asr.upload_audio(audio.path, lambda: _check(context))
         check = _deadline_checkpoint(context, time.monotonic() + ASR_SECONDS)
@@ -532,9 +538,11 @@ def _enrich_evidence(
                 )
             return replace(request, transcript=tuple(TranscriptSegment(*cue) for cue in cues))
     elif evidence_adapter and not text_only and not visual_bilibili and prepared.audio is not None:
-        url = adapter.upload_audio(prepared.audio.path, lambda: _check(context))
+        api_key = os.getenv("DASHSCOPE_API_KEY", "").strip()
+        asr = build_asr_adapter(requested_asr_model, api_key) if (requested_asr_model and api_key) else adapter
+        url = asr.upload_audio(prepared.audio.path, lambda: _check(context))
         asr_check = _deadline_checkpoint(context, time.monotonic() + ASR_SECONDS)
-        transcript = adapter.transcribe(url, prepared.audio, prepared.duration_seconds, asr_check, phase)
+        transcript = asr.transcribe(url, prepared.audio, prepared.duration_seconds, asr_check, phase)
         return replace(request, transcript=transcript)
     return request
 
@@ -710,6 +718,7 @@ def _prepare_and_analyze(context, adapter, language="zh") -> ModelResponse:
                     text_only=text_only,
                     visual_audio=visual_audio,
                     prepared=prepared,
+                    requested_asr_model=task.get("requested_asr_model"),
                 )
                 if evidence_adapter and not text_only and not visual_bilibili and not request.transcript and original.exists():
                     embedded_subtitles = extract_embedded_subtitles(
