@@ -93,7 +93,22 @@ def _fit_synthesis_request(base_request, summaries, adapter):
     raise AdapterError('evidence_budget')
 
 
-def summarize_visual(request, adapter, invoke, checkpoint, *, deadline):
+def visual_cache_key(request, adapter, batches):
+    """Build a deterministic cache key for checkpointed visual facts batches."""
+    material = {
+        'model': getattr(adapter, 'model_version', None),
+        'adapter': getattr(adapter, 'adapter_version', None),
+        'prompt': getattr(request, 'prompt_version', None),
+        'batch_count': len(batches),
+        'ranges': [
+            [batch.frames[0].sampled_seconds[0], batch.frames[-1].sampled_seconds[-1]]
+            for batch in batches
+        ],
+    }
+    return sha256(json.dumps(material, separators=(',', ':'), sort_keys=True).encode()).hexdigest()
+
+
+def summarize_visual(request, adapter, invoke, checkpoint, *, deadline, cached_batches=None, on_batch_complete=None):
     """Publish only after every batch and the optional synthesis have succeeded."""
     batches = plan_batches(request, adapter)
     if not batches:
@@ -101,6 +116,17 @@ def summarize_visual(request, adapter, invoke, checkpoint, *, deadline):
     usages = []
     summaries = []
     facts_mode = len(batches) > 1 and getattr(adapter, 'supports_visual_facts', False)
+    cache_key = visual_cache_key(request, adapter, batches) if facts_mode else None
+    cached_map = (
+        cached_batches.get('batches', {})
+        if (
+            facts_mode
+            and isinstance(cached_batches, dict)
+            and cached_batches.get('key') == cache_key
+            and isinstance(cached_batches.get('batches'), dict)
+        )
+        else {}
+    )
     inflight = None
 
     def run(item, number):
@@ -134,11 +160,40 @@ def summarize_visual(request, adapter, invoke, checkpoint, *, deadline):
 
     try:
         for number, item in enumerate(batches, 1):
+            first_sample = item.frames[0].sampled_seconds[0]
+            last_sample = item.frames[-1].sampled_seconds[-1]
+            cached_entry = cached_map.get(str(number)) if facts_mode else None
+            if (
+                isinstance(cached_entry, dict)
+                and cached_entry.get('first_sample') == first_sample
+                and cached_entry.get('last_sample') == last_sample
+                and isinstance(cached_entry.get('facts'), list)
+                and cached_entry['facts']
+            ):
+                summaries.append({
+                    'first_sample': first_sample,
+                    'last_sample': last_sample,
+                    'facts': tuple(cached_entry['facts']),
+                })
+                logger.info('Bilibili visual summary request %s', json.dumps({
+                    'model': adapter.model_version, 'call': number, 'images': len(item.frames),
+                    'phase': 'facts', 'cache_hit': True,
+                }))
+                continue
             response = run(replace(item, visual_facts_only=facts_mode), number)
             if facts_mode:
-                summaries.append({'first_sample': item.frames[0].sampled_seconds[0],
-                                  'last_sample': item.frames[-1].sampled_seconds[-1],
-                                  'facts': response.visual_facts})
+                entry = {
+                    'first_sample': first_sample,
+                    'last_sample': last_sample,
+                    'facts': list(response.visual_facts),
+                }
+                summaries.append({
+                    'first_sample': first_sample,
+                    'last_sample': last_sample,
+                    'facts': response.visual_facts,
+                })
+                if on_batch_complete is not None:
+                    on_batch_complete(cache_key, number, entry)
             elif len(batches) > 1:
                 summaries.append(_compact(item, response))
         if summaries:
@@ -149,6 +204,12 @@ def summarize_visual(request, adapter, invoke, checkpoint, *, deadline):
             response = run(final, len(batches) + 1)
     except AdapterError as error:
         known = _usage([*usages, error.usage], known_only=True)
+        detail = error.diagnostic_reason or error.kind
+        if inflight is not None:
+            phase_name = 'synthesis' if inflight > len(batches) else f'batch {inflight}/{len(batches)}'
+            diagnostic = f'{phase_name}: {detail}'
+        else:
+            diagnostic = detail
         logger.warning('Bilibili visual summary interrupted %s', json.dumps({
             'model': adapter.model_version, 'kind': error.kind, 'inflight_call': inflight,
             'request_fingerprint': sha256(error.request_id.encode()).hexdigest()[:12] if error.request_id else None,
@@ -156,7 +217,7 @@ def summarize_visual(request, adapter, invoke, checkpoint, *, deadline):
             'inflight_usage_unknown': inflight is not None and
                                       (error.usage.input_tokens is None or error.usage.output_tokens is None),
         }))
-        raise AdapterError(error.kind, request_id=error.request_id, usage=known) from None
+        raise AdapterError(error.kind, request_id=error.request_id, usage=known, diagnostic_reason=diagnostic) from None
     if not request.transcript:
         if isinstance(response.candidate, dict) and 'markdown' in response.candidate:
             response.candidate['markdown'] += '\n\n' + NO_SPEECH[request.language]

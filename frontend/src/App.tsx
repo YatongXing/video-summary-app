@@ -11,7 +11,7 @@ import type { Health, WorkspaceView } from './AppShell'
 import { apiFetch } from './api'
 import { forgetSignedOutAccount, readSignedOutAccounts, rememberSignedOutAccount } from './accounts'
 import type { SignedInAccount, SignedOutAccount } from './accounts'
-import { DEEPSEEK_MODEL } from './format'
+import { DEEPSEEK_MODEL, QWEN_MODEL } from './format'
 import { applyTheme, isThemePreference, readStoredTheme, subscribeSystemTheme } from './theme'
 import type { ThemePreference } from './theme'
 import { I18nProvider, MESSAGES, applyLanguage, isUILanguage, readStoredLanguage } from './i18n'
@@ -51,8 +51,15 @@ function requestError(status: number, mode: AuthMode, language: UILanguage, code
 
 export default function App() {
   const [health, setHealth] = useState<Health>('checking')
-  const [config, setConfig] = useState<{ support_email?: unknown; available_models?: unknown; bilibili_import_enabled?: unknown }>({})
-  const deepseekAvailable = Array.isArray(config.available_models) && config.available_models.includes(DEEPSEEK_MODEL)
+  const [config, setConfig] = useState<{ support_email?: unknown; default_model?: unknown; available_models?: unknown; bilibili_import_enabled?: unknown }>({})
+  const availableModels = Array.isArray(config.available_models)
+    ? config.available_models.filter((item): item is string => typeof item === 'string' && item.length > 0)
+    : [QWEN_MODEL]
+  const resolvedModels = availableModels.length > 0 ? availableModels : [QWEN_MODEL]
+  const defaultModel = typeof config.default_model === 'string' && resolvedModels.includes(config.default_model)
+    ? config.default_model
+    : resolvedModels[0]
+  const deepseekAvailable = resolvedModels.includes(DEEPSEEK_MODEL)
 
   useEffect(() => {
     const controller = new AbortController()
@@ -484,6 +491,8 @@ export default function App() {
               csrfToken={session?.csrf_token ?? ''}
               authenticated={Boolean(session)}
               deepseekAvailable={deepseekAvailable}
+              availableModels={resolvedModels}
+              defaultModel={defaultModel}
               bilibiliAvailable={config.bilibili_import_enabled === true}
               onRequireAuth={() => openAuthModal('none')}
               onExpired={expireSession}

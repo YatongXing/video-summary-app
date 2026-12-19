@@ -315,6 +315,57 @@ def _coerce_timestamp(value):
     raise ValueError('timestamp')
 
 
+def _fact_keys(fact):
+    if not isinstance(fact, dict):
+        return []
+    return sorted(re.sub(r'[^A-Za-z0-9_.-]', '', str(key))[:32] for key in fact.keys())[:10]
+
+
+def _normalize_fact(fact, cells, samples, request):
+    if not isinstance(fact, dict):
+        raise ValueError('fields')
+    source = fact.get('source')
+    if isinstance(source, str):
+        source = source.strip().lower()
+    if source not in ('visual', 'speech'):
+        raise ValueError('source')
+    text = fact.get('text')
+    if not isinstance(text, str) or not text.strip() or '\x00' in text:
+        raise ValueError('text')
+    text = text.strip()
+    if len(text) > FACT_MAX_CHARS:
+        text = text[:FACT_MAX_CHARS]
+    cell = _coerce_cell_id(fact.get('cell_id'))
+    raw_stamp = fact.get('timestamp_seconds')
+    if raw_stamp is None:
+        raw_stamp = fact.get('timestamp')
+    stamp = _coerce_timestamp(raw_stamp)
+    if source == 'visual':
+        if cell is not None:
+            if not 1 <= cell <= len(cells):
+                raise ValueError('cell_reference')
+            stamp = cells[cell - 1]
+        elif stamp is not None:
+            if not 0 <= stamp <= request.duration_seconds:
+                raise ValueError('timestamp')
+            if stamp not in samples:
+                nearest = min(samples, key=lambda candidate: abs(candidate - stamp), default=None)
+                if nearest is None or abs(nearest - stamp) > 0.5:
+                    raise ValueError('visual_timestamp')
+                stamp = nearest
+        else:
+            raise ValueError('fields')
+    else:
+        if stamp is None:
+            raise ValueError('fields')
+        if not 0 <= stamp <= request.duration_seconds:
+            raise ValueError('timestamp')
+        if not any(cue.start_seconds - SPEECH_FACT_TOLERANCE_SECONDS <= stamp <= cue.end_seconds + SPEECH_FACT_TOLERANCE_SECONDS
+                   for cue in request.transcript):
+            raise ValueError('speech_timestamp')
+    return {'timestamp_seconds': stamp, 'source': source, 'text': text}
+
+
 def _validated_facts(document, request):
     if not isinstance(document, dict) or 'facts' not in document:
         raise ValueError('document')
@@ -335,51 +386,28 @@ def _validated_facts(document, request):
     cells = [stamp for sheet in request.frames for stamp in sheet.sampled_seconds]
     normalized = []
     sources = set()
+    dropped = []
     for fact in facts:
-        if not isinstance(fact, dict):
-            raise ValueError('fields')
-        source = fact.get('source')
-        if isinstance(source, str):
-            source = source.strip().lower()
-        if source not in ('visual', 'speech'):
-            raise ValueError('source')
-        text = fact.get('text')
-        if not isinstance(text, str) or not text.strip() or '\x00' in text:
-            raise ValueError('text')
-        text = text.strip()
-        if len(text) > FACT_MAX_CHARS:
-            text = text[:FACT_MAX_CHARS]
-        cell = _coerce_cell_id(fact.get('cell_id'))
-        raw_stamp = fact.get('timestamp_seconds')
-        if raw_stamp is None:
-            raw_stamp = fact.get('timestamp')
-        stamp = _coerce_timestamp(raw_stamp)
-        if source == 'visual':
-            if cell is not None:
-                if not 1 <= cell <= len(cells):
-                    raise ValueError('cell_reference')
-                stamp = cells[cell - 1]
-            elif stamp is not None:
-                if not 0 <= stamp <= request.duration_seconds:
-                    raise ValueError('timestamp')
-                if stamp not in samples:
-                    nearest = min(samples, key=lambda candidate: abs(candidate - stamp), default=None)
-                    if nearest is None or abs(nearest - stamp) > 0.5:
-                        raise ValueError('visual_timestamp')
-                    stamp = nearest
-            else:
-                raise ValueError('fields')
-        else:
-            if stamp is None:
-                raise ValueError('fields')
-            if not 0 <= stamp <= request.duration_seconds:
-                raise ValueError('timestamp')
-            if not any(cue.start_seconds - SPEECH_FACT_TOLERANCE_SECONDS <= stamp <= cue.end_seconds + SPEECH_FACT_TOLERANCE_SECONDS
-                       for cue in request.transcript):
-                raise ValueError('speech_timestamp')
-        normalized.append({'timestamp_seconds': stamp, 'source': source, 'text': text})
-        sources.add(source)
+        try:
+            item = _normalize_fact(fact, cells, samples, request)
+        except ValueError as error:
+            dropped.append({'reason': str(error), 'keys': _fact_keys(fact)})
+            continue
+        normalized.append(item)
+        sources.add(item['source'])
+    if dropped and normalized:
+        reason_counts = {}
+        for entry in dropped:
+            reason_counts[entry['reason']] = reason_counts.get(entry['reason'], 0) + 1
+        logger.warning('Visual facts dropped invalid items %s', json.dumps({
+            'dropped_count': len(dropped),
+            'kept_count': len(normalized),
+            'reasons': reason_counts,
+            'sample_keys': [entry['keys'] for entry in dropped[:5] if entry['keys']],
+        }))
     if 'visual' not in sources:
+        if dropped and not normalized:
+            raise ValueError(dropped[0]['reason'])
         raise ValueError('missing_visual')
     return tuple(sorted(normalized, key=lambda item: item['timestamp_seconds']))
 
@@ -602,6 +630,7 @@ class DeepSeekModelAdapter:
         request_id = None
         language = None
         reason = 'envelope'
+        candidates = None
         try:
             request_id = _identifier(reply.get('id'))
             choice, = reply['choices']
@@ -635,9 +664,19 @@ class DeepSeekModelAdapter:
                 raise
             if reason != 'json' and isinstance(error, OutputError):
                 reason = error.reason
+            diagnostic_reason = reason
+            if reason == 'visual_facts_document' and isinstance(candidates, dict):
+                keys = _fact_keys(candidates)
+                if keys:
+                    diagnostic_reason = f'{reason} (keys={",".join(keys)})'
             request_digest = sha256(request_id.encode()).hexdigest()[:12] if request_id else None
             logger.warning('Model summary rejected %s', json.dumps({
                 'model': self.model_version, 'reason': reason, 'language': language, 'visual_only': visual_only,
                 'request_id_digest': request_digest,
             }))
-            raise AdapterError('invalid_response', request_id=request_id, usage=counts) from None
+            raise AdapterError(
+                'invalid_response',
+                request_id=request_id,
+                usage=counts,
+                diagnostic_reason=diagnostic_reason,
+            ) from None

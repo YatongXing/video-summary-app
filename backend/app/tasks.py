@@ -9,7 +9,7 @@ from uuid import UUID
 from fastapi import HTTPException
 
 from app import database, maintenance
-from app.model_selection import DEEPSEEK_MODEL, deepseek_enabled
+from app.model_selection import QWEN_MODEL, is_model_enabled
 
 
 def connect():
@@ -143,9 +143,10 @@ def record_task_audit(c, t, reason, result, now):
 
 
 def _deepseek_retry_reason(c, task):
-    if task["requested_model"] != DEEPSEEK_MODEL and task.get("bilibili_evidence") != "AUDIO_ONLY":
+    model = task["requested_model"]
+    if model == QWEN_MODEL and task.get("bilibili_evidence") != "AUDIO_ONLY":
         return None
-    if task["requested_model"] == DEEPSEEK_MODEL and not deepseek_enabled():
+    if model != QWEN_MODEL and not is_model_enabled(model):
         return "MODEL_DISABLED"
     pending = c.execute(
         """SELECT 1 FROM model_calls WHERE task_id=%s AND user_id=%s

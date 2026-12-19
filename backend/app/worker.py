@@ -280,27 +280,21 @@ def _configured_processor():
     if mode == 'disabled' and enabled == 'false':
         return None
     from app.pipeline import run_pipeline
-    from app.model_selection import DEEPSEEK_MODEL, QWEN_MODEL, deepseek_enabled
+    from app.model_selection import available_models, build_adapter, deepseek_enabled, default_model_id
+    default_id = default_model_id()
     if mode == 'offline' and enabled == 'false':
         if deepseek_enabled():
             raise ValueError('DeepSeek requires external model mode')
-        qwen = deepseek = None
+        adapters = {default_id: None}
     elif mode == 'qwen' and enabled == 'true':
-        from app.qwen_adapter import QwenModelAdapter
-        qwen = QwenModelAdapter.from_environment()
-        deepseek = None
-        if deepseek_enabled():
-            from app.deepseek_adapter import DeepSeekModelAdapter
-            deepseek = DeepSeekModelAdapter(os.getenv('DASHSCOPE_API_KEY', '').strip())
+        adapters = {model_id: build_adapter(model_id) for model_id in available_models()}
     else:
         raise ValueError('Model mode and external-call setting do not match')
 
     def process(context):
-        model = context.task.get('requested_model', QWEN_MODEL)
-        if model == QWEN_MODEL:
-            return run_pipeline(context, adapter=qwen)
-        if model == DEEPSEEK_MODEL and deepseek is not None:
-            return run_pipeline(context, adapter=deepseek)
+        model = context.task.get('requested_model', default_id)
+        if model in adapters:
+            return run_pipeline(context, adapter=adapters[model])
         context.fail('EXTERNAL_UNAVAILABLE', 'MODEL_DISABLED')
 
     return process
