@@ -33,8 +33,9 @@ class MockQwenTransport(MockDeepSeekTransport):
             assert 'X-DashScope-OssResourceResolve' not in headers
             data = json.loads(body)
             assert data['model'] == self.expected_model
-            assert data['modalities'] == ['text']
-            assert data['enable_search'] is False
+            assert 'modalities' not in data
+            assert 'enable_search' not in data
+            assert 'vl_high_resolution_images' not in data
             assert data['stream'] is True and data['stream_options'] == {'include_usage': True}
             assert 'reasoning_effort' not in data
             if data.get('response_format'):
@@ -42,10 +43,6 @@ class MockQwenTransport(MockDeepSeekTransport):
                 assert data['response_format'] == {'type': 'json_object'}
             else:
                 assert data['enable_thinking'] is True
-            if any(part.get('type') == 'image_url' for part in data['messages'][1]['content']):
-                assert data['vl_high_resolution_images'] is True
-            else:
-                assert 'vl_high_resolution_images' not in data
             self.reply = type(self)._stream_reply()
             return
         super().request(method, path, body, headers)
@@ -110,10 +107,10 @@ class QwenTests(unittest.TestCase):
         facts_request = ModelRequest(12.0, (sheet,), transcript=(), visual_facts_only=True)
         payload = json.loads(self.adapter.summary_payload(facts_request))
         self.assertEqual(payload['model'], MODEL)
-        self.assertEqual(payload['modalities'], ['text'])
+        self.assertNotIn('modalities', payload)
         self.assertIs(payload['enable_thinking'], False)
-        self.assertIs(payload['enable_search'], False)
-        self.assertIs(payload['vl_high_resolution_images'], True)
+        self.assertNotIn('enable_search', payload)
+        self.assertNotIn('vl_high_resolution_images', payload)
         self.assertEqual(payload['response_format'], {'type': 'json_object'})
         self.assertEqual(payload['max_tokens'], 4096)
         self.assertNotIn('reasoning_effort', payload)
@@ -224,8 +221,10 @@ class QwenTests(unittest.TestCase):
             )
             self.assertEqual(payload['max_tokens'], expected_tokens)
             self.assertNotIn('response_format', payload)
+            self.assertNotIn('modalities', payload)
+            self.assertNotIn('enable_search', payload)
+            self.assertNotIn('vl_high_resolution_images', payload)
             self.assertIs(payload['enable_thinking'], True)
-            self.assertIs(payload['vl_high_resolution_images'], True)
             self.assertNotIn('reasoning_effort', payload)
             prompt = payload['messages'][0]['content']
             self.assertIn('教程步骤', prompt)

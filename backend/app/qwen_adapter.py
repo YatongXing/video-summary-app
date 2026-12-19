@@ -31,16 +31,6 @@ class QwenModelAdapter(DeepSeekModelAdapter):
             raise ValueError('Unsupported Qianwen endpoint or model')
         return cls(os.getenv('DASHSCOPE_API_KEY', ''))
 
-    def _chat_payload_options(self, request):
-        options = {
-            'modalities': ['text'],
-            'enable_thinking': not request.visual_facts_only,
-            'enable_search': False,
-        }
-        if request.frames:
-            options['vl_high_resolution_images'] = True
-        return options
-
 
 class QwenFlashModelAdapter(DeepSeekModelAdapter):
     """Standard multimodal Chat Completions adapter for Qwen3.8-Flash (non-Omni)."""
@@ -57,9 +47,3 @@ class QwenFlashModelAdapter(DeepSeekModelAdapter):
         ):
             raise ValueError('A Qianwen pay-as-you-go API key is required')
         super().__init__(key, model_version=model_version)
-
-    def _chat_payload_options(self, request):
-        return {
-            'enable_thinking': not request.visual_facts_only,
-            'enable_search': False,
-        }

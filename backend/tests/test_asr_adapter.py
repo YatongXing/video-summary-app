@@ -89,18 +89,24 @@ class AsrAdapterAndModelRegistryTests(unittest.TestCase):
         omni = QwenModelAdapter(KEY)
         omni_payload = json.loads(omni.summary_payload(req))
         self.assertEqual(omni.model_version, 'qwen3.8-omni-flash')
-        self.assertEqual(omni_payload['modalities'], ['text'])
 
         flash = QwenFlashModelAdapter(KEY)
         flash_payload = json.loads(flash.summary_payload(req))
         self.assertEqual(flash.model_version, 'qwen3.8-flash')
-        self.assertNotIn('modalities', flash_payload)
-        self.assertNotIn('vl_high_resolution_images', flash_payload)
-        self.assertIs(flash_payload['enable_thinking'], True)
-        self.assertIs(flash_payload['enable_search'], False)
 
         ds = DeepSeekModelAdapter(KEY)
+        ds_payload = json.loads(ds.summary_payload(req))
         self.assertEqual(ds.model_version, 'deepseek-v4.1-flash-1214')
+
+        for name, payload in (('omni', omni_payload), ('flash', flash_payload), ('deepseek', ds_payload)):
+            with self.subTest(adapter=name):
+                self.assertNotIn('modalities', payload)
+                self.assertNotIn('vl_high_resolution_images', payload)
+                self.assertNotIn('enable_search', payload)
+                self.assertIs(payload['enable_thinking'], True)
+        self.assertEqual(set(omni_payload), set(flash_payload))
+        self.assertEqual(set(omni_payload), set(ds_payload))
+
         ds_custom = DeepSeekModelAdapter(KEY, model_version='deepseek-v4.1-flash-1017')
         self.assertEqual(ds_custom.model_version, 'deepseek-v4.1-flash-1017')
 
