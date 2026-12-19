@@ -476,7 +476,7 @@ class DeepSeekTests(unittest.TestCase):
                     if diagnostic:
                         payload = json.loads(log.call_args.args[1])
                         self.assertEqual(payload['reason'], diagnostic)
-                        self.assertEqual(set(payload), {'reason', 'language', 'visual_only', 'request_id_digest'})
+                        self.assertEqual(set(payload), {'model', 'reason', 'language', 'visual_only', 'request_id_digest'})
                     else:
                         log.assert_not_called()
                 http.assert_called_once()
@@ -536,17 +536,28 @@ class DeepSeekTests(unittest.TestCase):
             {'timestamp_seconds': 16, 'source': 'speech', 'text': 'inter-sentence gap'},
         ]}, request)
         self.assertEqual([item['timestamp_seconds'] for item in accepted], [0.0, 16])
-        with self.assertRaisesRegex(ValueError, '^speech_timestamp$'):
-            adapter._validated_facts({'facts': [
+        # Bad speech fact alongside a valid visual fact is dropped without keeping hallucinated speech.
+        with patch.object(adapter.logger, 'warning') as log:
+            filtered = adapter._validated_facts({'facts': [
                 {'cell_id': 1, 'source': 'visual', 'text': 'slide shown'},
                 {'timestamp_seconds': 50.0, 'source': 'speech', 'text': 'far outside cues'},
             ]}, request)
+        self.assertEqual(filtered, ({'timestamp_seconds': 0.0, 'source': 'visual', 'text': 'slide shown'},))
+        log.assert_called_once()
+        # With no transcript, hallucinated speech fact is also dropped cleanly when a visual fact survives.
         no_speech = ModelRequest(120.0, (sheet,), transcript=(), visual_facts_only=True)
-        with self.assertRaisesRegex(ValueError, '^speech_timestamp$'):
-            adapter._validated_facts({'facts': [
+        with patch.object(adapter.logger, 'warning') as log:
+            filtered_no_speech = adapter._validated_facts({'facts': [
                 {'cell_id': 1, 'source': 'visual', 'text': 'slide shown'},
                 {'timestamp_seconds': 12.0, 'source': 'speech', 'text': 'invented speech'},
             ]}, no_speech)
+        self.assertEqual(filtered_no_speech, ({'timestamp_seconds': 0.0, 'source': 'visual', 'text': 'slide shown'},))
+        log.assert_called_once()
+        # When no valid facts remain, the underlying validation reason is still raised.
+        with self.assertRaisesRegex(ValueError, '^speech_timestamp$'):
+            adapter._validated_facts({'facts': [
+                {'timestamp_seconds': 50.0, 'source': 'speech', 'text': 'far outside cues'},
+            ]}, request)
 
     def test_markdown_note_prompt_styles_and_compact_budget(self):
         from app.visual_summary import _compact, _fit_synthesis_request
@@ -678,3 +689,155 @@ class DeepSeekTests(unittest.TestCase):
         self.assertEqual(result, {'ok': True})
         self.assertTrue(observed_timeouts)
         self.assertGreater(observed_timeouts[0], 30.0)
+
+    def test_visual_facts_normalization_and_preserved_grounding(self):
+        sheet = VisualEvidence(0, b'JPEG', sampled_seconds=(0.0, 6.0, 12.0, 18.0, 886.066688))
+        cues = (TranscriptSegment(12.34, 15.82, 'first'), TranscriptSegment(16.18, 20.05, 'second'))
+        request = ModelRequest(900.0, (sheet,), transcript=cues, visual_facts_only=True)
+
+        accepted = adapter._validated_facts({
+            'notes': 'ignored top-level key',
+            'facts': [
+                {'cell_id': 1, 'timestamp_seconds': 999.0, 'source': 'visual', 'text': '  Slide A  ', 'confidence': 0.9},
+                {'cell_id': '2', 'timestamp_seconds': None, 'source': 'VISUAL', 'text': 'Slide B'},
+                {'cell_id': 3.0, 'source': 'visual', 'text': 'x' * (adapter.FACT_MAX_CHARS + 50)},
+                {'timestamp_seconds': 886.1, 'source': 'visual', 'text': 'Rounded timestamp'},
+                {'cell_id': None, 'timestamp_seconds': '16.5', 'source': 'speech', 'text': 'Spoken point', 'extra': True},
+            ],
+        }, request)
+        self.assertEqual([item['timestamp_seconds'] for item in accepted], [0.0, 6.0, 12.0, 16.5, 886.066688])
+        self.assertEqual(accepted[0], {'timestamp_seconds': 0.0, 'source': 'visual', 'text': 'Slide A'})
+        self.assertEqual(accepted[1]['source'], 'visual')
+        self.assertEqual(len(accepted[2]['text']), adapter.FACT_MAX_CHARS)
+        self.assertEqual(accepted[3], {'timestamp_seconds': 16.5, 'source': 'speech', 'text': 'Spoken point'})
+        self.assertEqual(accepted[4]['timestamp_seconds'], 886.066688)
+
+        invalid_cases = [
+            ('^cell_reference$', [{'cell_id': 99, 'source': 'visual', 'text': 'bad cell'}]),
+            ('^visual_timestamp$', [{'timestamp_seconds': 100.0, 'source': 'visual', 'text': 'far timestamp'}]),
+            ('^speech_timestamp$', [{'timestamp_seconds': 50.0, 'source': 'speech', 'text': 'far speech'}]),
+            ('^missing_visual$', [{'timestamp_seconds': 16.0, 'source': 'speech', 'text': 'speech only'}]),
+            ('^fields$', [{'source': 'visual', 'text': 'missing location'}]),
+        ]
+        for pattern, facts in invalid_cases:
+            with self.subTest(pattern=pattern), self.assertRaisesRegex(ValueError, pattern):
+                adapter._validated_facts({'facts': facts}, request)
+
+    def test_visual_facts_drops_bad_items_and_records_diagnostic_when_empty(self):
+        sheet = VisualEvidence(0, b'JPEG', sampled_seconds=(0.0, 6.0, 12.0))
+        request = ModelRequest(60.0, (sheet,), transcript=(), visual_facts_only=True)
+        with patch.object(adapter.logger, 'warning') as log:
+            kept = adapter._validated_facts({'facts': [
+                {'cell_id': 1, 'source': 'visual', 'text': 'Valid slide'},
+                {'cell_id': 99, 'source': 'visual', 'text': 'Out of range cell'},
+                {'source': 'visual', 'text': 'Missing location'},
+                {'cell_id': 2, 'source': 'unknown', 'text': 'Bad source'},
+                {'cell_id': 3, 'source': 'visual', 'text': '   '},
+            ]}, request)
+        self.assertEqual(kept, ({'timestamp_seconds': 0.0, 'source': 'visual', 'text': 'Valid slide'},))
+        warning_payload = json.loads(log.call_args.args[1])
+        self.assertEqual(warning_payload['dropped_count'], 4)
+        self.assertEqual(warning_payload['kept_count'], 1)
+        self.assertNotIn('Out of range cell', log.call_args.args[1])
+
+        raw_missing_key = {
+            'id': 'bad-doc-1', 'model': 'deepseek-v4.1-flash',
+            'choices': [{'finish_reason': 'stop', 'message': {'content': json.dumps({'items': [{'text': 'secret'}]})}}],
+            'usage': {'prompt_tokens': 10, 'completion_tokens': 5},
+        }
+        with patch.object(adapter, '_json_request', return_value=raw_missing_key):
+            with self.assertRaises(AdapterError) as raised:
+                self.adapter.analyze(request, lambda: True, self.phase)
+        self.assertEqual(raised.exception.kind, 'invalid_response')
+        self.assertEqual(raised.exception.diagnostic_reason, 'visual_facts_document (keys=items)')
+
+    def test_visual_summary_resumes_cached_batches_and_annotates_failure_batch(self):
+        from app.model_adapter import ModelResponse, TokenUsage
+        from app.visual_summary import summarize_visual, visual_cache_key, plan_batches
+
+        f1 = VisualEvidence(0, b'A' * 100, sampled_seconds=(0, 6))
+        f2 = VisualEvidence(12, b'B' * 100, sampled_seconds=(12, 18))
+        request = ModelRequest(30.0, (f1, f2), prompt_version='test-v1', timeout_seconds=300)
+        fake_adapter = SimpleNamespace(
+            model_version='deepseek-v4.1-flash',
+            adapter_version='deepseek-evidence-v4',
+            supports_visual_facts=True,
+            max_summary_images=1,
+            max_summary_bytes=1024 * 1024,
+            summary_payload=lambda req: b'{}',
+        )
+        batches = plan_batches(request, fake_adapter)
+        key = visual_cache_key(request, fake_adapter, batches)
+        saved = []
+        calls = []
+
+        def invoke(batch, deadline):
+            calls.append((batch.visual_facts_only, bool(batch.batch_summaries)))
+            if batch.visual_facts_only:
+                return ModelResponse(
+                    {}, (), 'req-b2', TokenUsage(10, 5, 0),
+                    'deepseek-v4.1-flash', 'deepseek-evidence-v4',
+                    visual_facts=({'timestamp_seconds': 12, 'source': 'visual', 'text': 'Batch 2 fact'},),
+                )
+            return ModelResponse(
+                {'language': 'zh', 'note_style': 'detailed', 'markdown': '# Summary\n\nBody'},
+                (), 'req-syn', TokenUsage(20, 15, 0),
+                'deepseek-v4.1-flash', 'deepseek-evidence-v4',
+                localized_candidates={'zh': {'language': 'zh', 'note_style': 'detailed', 'markdown': '# Summary\n\nBody'}},
+            )
+
+        cached = {
+            'key': key,
+            'batches': {
+                '1': {
+                    'first_sample': 0,
+                    'last_sample': 6,
+                    'facts': [{'timestamp_seconds': 0, 'source': 'visual', 'text': 'Cached batch 1'}],
+                }
+            },
+        }
+        response = summarize_visual(
+            request, fake_adapter, invoke, lambda: True,
+            deadline=time.monotonic() + 300,
+            cached_batches=cached,
+            on_batch_complete=lambda ck, num, entry: saved.append((ck, num, entry)),
+        )
+        # Only batch 2 (facts) and synthesis should have been invoked.
+        self.assertEqual(calls, [(True, False), (False, True)])
+        self.assertEqual(len(saved), 1)
+        self.assertEqual((saved[0][0], saved[0][1]), (key, 2))
+        self.assertIn('# Summary', response.candidate['markdown'])
+
+        def failing_invoke(batch, deadline):
+            raise AdapterError('invalid_response', request_id='req-fail', usage=TokenUsage(10, 2, 0),
+                               diagnostic_reason='visual_facts_fields')
+
+        with self.assertRaises(AdapterError) as raised:
+            summarize_visual(
+                request, fake_adapter, failing_invoke, lambda: True,
+                deadline=time.monotonic() + 300,
+                cached_batches=cached,
+            )
+        self.assertEqual(raised.exception.diagnostic_reason, 'batch 2/2: visual_facts_fields')
+
+    def test_model_registry_supports_dynamic_models(self):
+        from app import model_selection
+        from app.media import InputError
+
+        future_id = 'future-omni-v9'
+        spec = model_selection.ModelSpec(
+            id=future_id,
+            display_name='Future Omni v9',
+            enabled=lambda: True,
+            adapter_factory=lambda: 'future-adapter-instance',
+        )
+        try:
+            model_selection.register_model(spec)
+            self.assertIn(future_id, model_selection.available_models())
+            self.assertEqual(model_selection.validate_choice(future_id), future_id)
+            self.assertTrue(model_selection.is_model_enabled(future_id))
+            self.assertEqual(model_selection.build_adapter(future_id), 'future-adapter-instance')
+            with self.assertRaises(InputError):
+                model_selection.validate_choice('unregistered-model')
+        finally:
+            model_selection.MODEL_REGISTRY.pop(future_id, None)

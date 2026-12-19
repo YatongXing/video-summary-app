@@ -3,7 +3,7 @@ import type { FormEvent } from 'react'
 import { ArrowRight, CheckCircle2, FileVideo, Link2, UploadCloud } from 'lucide-react'
 import { validTaskId } from './TaskIdentifier'
 import { apiFetch } from './api'
-import { DEEPSEEK_MODEL, QWEN_MODEL } from './format'
+import { DEEPSEEK_MODEL, QWEN_MODEL, formatModelName } from './format'
 import type { NoteLanguage, NoteStyle } from './format'
 import { MESSAGES, useI18n } from './i18n'
 import type { UILanguage } from './i18n'
@@ -11,7 +11,7 @@ import type { UILanguage } from './i18n'
 export { DEEPSEEK_MODEL, QWEN_MODEL }
 
 type Imported = { id: string; status: 'QUEUED'; filename: string; duration_seconds: number; has_audio: boolean; has_subtitles?: boolean; evidence?: 'PLATFORM_SUBTITLES' | 'AUDIO_ONLY' | 'FULL_MEDIA'; output_language?: NoteLanguage; note_style?: NoteStyle }
-type Model = typeof QWEN_MODEL | typeof DEEPSEEK_MODEL
+type Model = string
 type Source = 'local' | 'bilibili'
 type TransferResult = { status: number; body: unknown }
 const MAX_EXTRA_PROMPT = 500
@@ -42,14 +42,20 @@ function parseBody(text: string): unknown {
   try { return JSON.parse(text) as unknown } catch { return null }
 }
 
-export default function ImportForm({ csrfToken, authenticated = true, deepseekAvailable, bilibiliAvailable, onRequireAuth, onExpired, onImported, onViewTasks }: {
-  csrfToken: string; authenticated?: boolean; deepseekAvailable: boolean; bilibiliAvailable: boolean; onRequireAuth?: () => void; onExpired: () => void; onImported?: () => void; onViewTasks?: () => void
+export default function ImportForm({ csrfToken, authenticated = true, deepseekAvailable = false, availableModels, defaultModel, bilibiliAvailable, onRequireAuth, onExpired, onImported, onViewTasks }: {
+  csrfToken: string; authenticated?: boolean; deepseekAvailable?: boolean; availableModels?: string[]; defaultModel?: string; bilibiliAvailable: boolean; onRequireAuth?: () => void; onExpired: () => void; onImported?: () => void; onViewTasks?: () => void
 }) {
   const { language, t } = useI18n()
   const languageRef = useRef<UILanguage>(language)
   languageRef.current = language
+  const models = availableModels && availableModels.length > 0
+    ? availableModels
+    : deepseekAvailable
+      ? [QWEN_MODEL, DEEPSEEK_MODEL]
+      : [QWEN_MODEL]
+  const resolvedDefaultModel = defaultModel && models.includes(defaultModel) ? defaultModel : models[0]
   const [source, setSource] = useState<Source>('local')
-  const [model, setModel] = useState<Model>(QWEN_MODEL)
+  const [model, setModel] = useState<Model>(resolvedDefaultModel)
   const [outputLanguage, setOutputLanguage] = useState<NoteLanguage>(() => language)
   const languageManuallySet = useRef(false)
   const [noteStyle, setNoteStyle] = useState<NoteStyle>('detailed')
@@ -106,7 +112,7 @@ export default function ImportForm({ csrfToken, authenticated = true, deepseekAv
       request.setRequestHeader('X-Note-Language', selectedLanguage)
       request.setRequestHeader('X-Note-Style', selectedStyle)
       if (extra) request.setRequestHeader('X-Note-Extra-Prompt', encodeURIComponent(extra))
-      if (selectedModel !== QWEN_MODEL) request.setRequestHeader('X-Video-Model', selectedModel)
+      if (selectedModel !== resolvedDefaultModel) request.setRequestHeader('X-Video-Model', selectedModel)
       request.setRequestHeader('X-CSRF-Token', csrfToken)
       request.upload.onprogress = (event) => {
         if (mounted.current && event.lengthComputable && event.total > 0) {
@@ -147,7 +153,7 @@ export default function ImportForm({ csrfToken, authenticated = true, deepseekAv
       setError(t.importForm.errExtraPromptLength(MAX_EXTRA_PROMPT))
       return
     }
-    const selectedModel = deepseekAvailable ? model : QWEN_MODEL
+    const selectedModel = models.includes(model) ? model : resolvedDefaultModel
     running.current = true
     setBusy(true)
     setProgress(source === 'local' ? 0 : null)
@@ -170,7 +176,7 @@ export default function ImportForm({ csrfToken, authenticated = true, deepseekAv
             note_style: noteStyle,
             ...(cleanedExtra && { extra_prompt: cleanedExtra }),
             ...(combineVisual && { combine_visual: true }),
-            ...(selectedModel !== QWEN_MODEL && { model: selectedModel }),
+            ...(selectedModel !== resolvedDefaultModel && { model: selectedModel }),
           }),
         })
         response = { status: fetched.status, body: await fetched.json().catch(() => null) }
@@ -201,7 +207,8 @@ export default function ImportForm({ csrfToken, authenticated = true, deepseekAv
     }
   }
 
-  const modelLabel = (deepseekAvailable ? model : QWEN_MODEL) === DEEPSEEK_MODEL ? 'DeepSeek-V4.1-Flash' : 'Qwen3.8-Omni-Flash'
+  const selectedModel = models.includes(model) ? model : resolvedDefaultModel
+  const modelLabel = formatModelName(selectedModel, language)
 
   return (
     <section className="import-section" aria-labelledby="import-title">
@@ -249,11 +256,14 @@ export default function ImportForm({ csrfToken, authenticated = true, deepseekAv
               <span className="step-badge">{t.importForm.step2}</span>
               <h3>{t.importForm.noteSettingsHeading}</h3>
             </div>
-            {deepseekAvailable && <div className="field">
+            {models.length > 1 && <div className="field">
               <label htmlFor="processing-model">{t.importForm.processingModelLabel}</label>
-              <select id="processing-model" value={model} disabled={busy} onChange={event => setModel(event.target.value === DEEPSEEK_MODEL ? DEEPSEEK_MODEL : QWEN_MODEL)}>
-                <option value={QWEN_MODEL}>Qwen3.8-Omni-Flash{t.importForm.defaultSuffix}</option>
-                <option value={DEEPSEEK_MODEL}>DeepSeek-V4.1-Flash</option>
+              <select id="processing-model" value={selectedModel} disabled={busy} onChange={event => setModel(event.target.value)}>
+                {models.map(id => (
+                  <option key={id} value={id}>
+                    {formatModelName(id, language)}{id === resolvedDefaultModel ? t.importForm.defaultSuffix : ''}
+                  </option>
+                ))}
               </select>
               <span className="field-help">{t.importForm.modelHelp}</span>
             </div>}
@@ -307,7 +317,7 @@ export default function ImportForm({ csrfToken, authenticated = true, deepseekAv
               <div><dt>{t.importForm.summarySource}</dt><dd>{source === 'local' ? t.importForm.sourceLocal : t.importForm.sourceBilibili}</dd></div>
               <div><dt>{t.importForm.summaryLanguage}</dt><dd>{t.format.noteLanguages[outputLanguage]}</dd></div>
               <div><dt>{t.importForm.summaryStyle}</dt><dd>{t.format.noteStyles[noteStyle]}</dd></div>
-              {deepseekAvailable && <div><dt>{t.importForm.summaryModel}</dt><dd>{modelLabel}</dd></div>}
+              {models.length > 1 && <div><dt>{t.importForm.summaryModel}</dt><dd>{modelLabel}</dd></div>}
             </dl>
             <label className="rights-confirmation"><input type="checkbox" checked={rights} onChange={(event) => setRights(event.target.checked)} disabled={busy} required /><span>{t.importForm.rightsLabel}</span></label>
             {error && <p className="message error" role="alert">{error}</p>}

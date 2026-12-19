@@ -230,9 +230,15 @@ def _record_finish(context, status, response=None, error=None):
         usage = TokenUsage()
         request_id = None
 
+    diagnostic_reason = getattr(error, "diagnostic_reason", None) if error is not None else None
+    if isinstance(diagnostic_reason, str):
+        diagnostic_reason = " ".join(diagnostic_reason.replace("\x00", "").split()).strip()[:512] or None
+    else:
+        diagnostic_reason = None
+
     def write(c, task):
         c.execute(
-            """UPDATE model_calls SET status=%s,request_id=%s,input_tokens=%s,output_tokens=%s,cached_tokens=%s,estimated_cost=%s,currency=%s,model_version=COALESCE(%s,model_version),adapter_version=COALESCE(%s,adapter_version),error_category=%s,finished_at=now() WHERE task_id=%s AND lease_generation=%s""",
+            """UPDATE model_calls SET status=%s,request_id=%s,input_tokens=%s,output_tokens=%s,cached_tokens=%s,estimated_cost=%s,currency=%s,model_version=COALESCE(%s,model_version),adapter_version=COALESCE(%s,adapter_version),error_category=%s,diagnostic_reason=%s,finished_at=now() WHERE task_id=%s AND lease_generation=%s""",
             (
                 status,
                 request_id,
@@ -244,6 +250,7 @@ def _record_finish(context, status, response=None, error=None):
                 response.model_version if response else None,
                 response.adapter_version if response else None,
                 error.failure_category if error else None,
+                diagnostic_reason,
                 task["id"],
                 context.generation,
             ),
@@ -361,7 +368,7 @@ def _resolve_call_timeout(*, evidence_adapter: bool) -> float:
 
 def _stage_bilibili_visual(
     context, adapter, original, directory, key, has_audio, duration, subtitle_asset, language, timeout,
-    *, note_style="detailed", extra_prompt="",
+    *, note_style="detailed", extra_prompt="", cached_transcript=None,
 ):
     from app.bilibili_visual import ensure_space, prepare_visual
 
@@ -381,6 +388,8 @@ def _stage_bilibili_visual(
         download_original(subtitle_asset["storage_key"], subtitle, local_checkpoint, inline_limit=MAX_TRANSCRIPT_BYTES)
         transcript = parse_subtitles(subtitle.read_bytes(), duration)
         subtitle.unlink()
+    elif cached_transcript:
+        transcript = segments(cached_transcript, duration)
     frames, visual_audio = prepare_visual(original, duration, needs_audio=has_audio and not transcript, checkpoint=local_checkpoint)
     limitations = [
         "Up to 1000 time points span the video, normally about six seconds apart. "
@@ -514,7 +523,7 @@ def _enrich_evidence(
                 cues = segments([[s.start_seconds, s.end_seconds, s.text] for s in transcribed], request.duration_seconds)
             except ValueError:
                 raise AdapterError("invalid_response") from None
-            if kind == AUDIO:
+            if kind == AUDIO or visual_bilibili:
                 context.fenced_write(
                     lambda c, t: c.execute(
                         "UPDATE tasks SET bilibili_transcript=%s WHERE id=%s AND user_id=%s",
@@ -530,20 +539,53 @@ def _enrich_evidence(
     return request
 
 
-def _invoke_adapter(context, adapter, request, phase, *, visual_bilibili, evidence_adapter):
+def _invoke_adapter(context, adapter, request, phase, *, visual_bilibili, evidence_adapter, cached_visual_facts=None):
     deadline = time.monotonic() + request.timeout_seconds
     checkpoint = _deadline_checkpoint(context, deadline)
     if visual_bilibili:
         from app.bilibili_visual import SUMMARY_SECONDS
         from app.visual_summary import summarize_visual
 
-        deadline = time.monotonic() + SUMMARY_SECONDS
+        dynamic_budget = min(request.timeout_seconds, max(SUMMARY_SECONDS, len(request.frames) * 45 + 300))
+        deadline = time.monotonic() + dynamic_budget
+        cache_state = dict(cached_visual_facts) if isinstance(cached_visual_facts, dict) else {}
+        if not isinstance(cache_state.get("batches"), dict):
+            cache_state["batches"] = {}
+        else:
+            cache_state["batches"] = dict(cache_state["batches"])
+
+        def on_batch_complete(cache_key, number, entry):
+            if cache_state.get("key") != cache_key:
+                cache_state["key"] = cache_key
+                cache_state["batches"] = {}
+            cache_state["batches"][str(number)] = entry
+            context.fenced_write(
+                lambda c, t: c.execute(
+                    "UPDATE tasks SET visual_facts_cache=%s WHERE id=%s AND user_id=%s",
+                    (Jsonb(cache_state), t["id"], t["user_id"]),
+                )
+            )
 
         def invoke(batch, batch_deadline):
             check = _deadline_checkpoint(context, batch_deadline)
             return adapter.analyze(batch, check, phase, deadline=batch_deadline)
 
-        response = summarize_visual(request, adapter, invoke, lambda: _check(context), deadline=deadline)
+        response = summarize_visual(
+            request,
+            adapter,
+            invoke,
+            lambda: _check(context),
+            deadline=deadline,
+            cached_batches=cached_visual_facts,
+            on_batch_complete=on_batch_complete,
+        )
+        if cached_visual_facts is not None or cache_state.get("batches"):
+            context.fenced_write(
+                lambda c, t: c.execute(
+                    "UPDATE tasks SET visual_facts_cache=NULL WHERE id=%s AND user_id=%s",
+                    (t["id"], t["user_id"]),
+                )
+            )
     elif evidence_adapter:
         response = adapter.analyze(request, checkpoint, phase, deadline=deadline)
     else:
@@ -607,6 +649,7 @@ def _prepare_and_analyze(context, adapter, language="zh") -> ModelResponse:
                 request, policy_version, visual_audio, prepared = _stage_bilibili_visual(
                     context, adapter, original, directory, key, has_audio, duration, subtitle_asset, output_language, timeout,
                     note_style=note_style, extra_prompt=extra_prompt,
+                    cached_transcript=task.get("bilibili_transcript"),
                 )
             elif text_only:
                 request, policy_version, visual_audio, prepared = _stage_bilibili_text(
@@ -679,6 +722,7 @@ def _prepare_and_analyze(context, adapter, language="zh") -> ModelResponse:
                     phase,
                     visual_bilibili=visual_bilibili,
                     evidence_adapter=evidence_adapter,
+                    cached_visual_facts=task.get("visual_facts_cache"),
                 )
                 validated = _validate_and_record(context, request, response)
                 resolved_subtitles = request.transcript or embedded_subtitles

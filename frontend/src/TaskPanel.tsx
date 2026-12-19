@@ -4,7 +4,7 @@ import { FileText, FolderOpen, RefreshCw, RotateCcw, Search, Trash2, Upload, X, 
 import ResultPanel from './ResultPanel'
 import TaskIdentifier from './TaskIdentifier'
 import { apiFetch } from './api'
-import { TASK_STATUS_LABELS, formatDuration } from './format'
+import { TASK_STATUS_LABELS, formatDuration, formatModelName } from './format'
 import type { NoteLanguage, NoteStyle } from './format'
 import { MESSAGES, useI18n } from './i18n'
 import type { UILanguage } from './i18n'
@@ -15,7 +15,7 @@ type Task = {
   started_at: string | null; finished_at: string | null; retry_count: number
   cooldown_seconds: number; retry_allowed: boolean; retry_reason: string | null
   failure_category: string | null; failure_code?: string | null; refund_status: string
-  output_language?: NoteLanguage; note_style?: NoteStyle
+  output_language?: NoteLanguage; note_style?: NoteStyle; requested_model?: string | null
   duration_seconds?: number; queue_seconds?: number | null; processing_seconds?: number | null; target_seconds?: number | null
 }
 function validTask(value: unknown): value is Task {
@@ -289,6 +289,10 @@ export default function TaskPanel({ csrfToken, refreshVersion, visible = true, o
           const statusLabel = t.format.taskStatuses[task.status] ?? task.status
           const noteLangLabel = t.format.noteLanguages[task.output_language ?? 'zh']
           const noteStyleLabel = t.format.noteStyles[task.note_style ?? 'detailed']
+          const modelFailure = task.failure_code ? t.tasks.modelFailures[task.failure_code] : undefined
+          const failureMessage = (typeof modelFailure === 'function'
+            ? modelFailure(formatModelName(task.requested_model, language))
+            : modelFailure) || (task.failure_category ? t.tasks.failures[task.failure_category] : '') || t.tasks.failureFallback
           return <li className={`task-card${isActive ? ' is-active' : ''}`} key={task.id}>
             <div
               className="task-row-item"
@@ -342,7 +346,7 @@ export default function TaskPanel({ csrfToken, refreshVersion, visible = true, o
                 {task.target_seconds != null && <span>{t.tasks.targetHint}</span>}
                 {task.status === 'SUCCEEDED' && <span className="tabular">{t.tasks.completedLabel}{typeof task.processing_seconds === 'number' ? t.tasks.completedDuration(formatDuration(task.processing_seconds, language)) : ''}</span>}
               </div>}
-              {task.failure_category && <p className="task-failure-msg">{(task.failure_code && t.tasks.modelFailures[task.failure_code]) || t.tasks.failures[task.failure_category] || t.tasks.failureFallback}</p>}
+              {task.failure_category && <p className="task-failure-msg">{failureMessage}</p>}
               {task.failure_code && <p className="task-failure-code">{t.tasks.errorCodePrefix}<code>{task.failure_code}</code></p>}
               {cooldown > 0 && <p className="task-wait tabular">{t.tasks.cooldownWait(formatDuration(cooldown, language))}</p>}
               {task.status === 'FAILED' && !task.retry_allowed && cooldown <= 0 && <p className="field-help">{task.retry_count >= 20 ? t.tasks.retryLimitReached : task.retry_reason === 'MODEL_DISABLED' ? t.tasks.retryModelDisabled : task.retry_reason === 'MODEL_REQUEST_UNCONFIRMED' ? t.tasks.retryModelUnconfirmed : t.tasks.retryUnavailable}</p>}

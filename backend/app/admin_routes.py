@@ -81,7 +81,7 @@ def admin_tasks(
                 "SELECT task_id,event_type,delta,created_at FROM quota_events WHERE task_id=ANY(%s) ORDER BY created_at,id"
             )
             calls = group_by_task(
-                "SELECT task_id,status,model_version,adapter_version,prompt_version,input_tokens,output_tokens,cached_tokens,estimated_cost,currency,error_category,created_at,finished_at FROM model_calls WHERE task_id=ANY(%s) ORDER BY created_at,id"
+                "SELECT task_id,status,model_version,adapter_version,prompt_version,input_tokens,output_tokens,cached_tokens,estimated_cost,currency,error_category,diagnostic_reason,created_at,finished_at FROM model_calls WHERE task_id=ANY(%s) ORDER BY created_at,id"
             )
         else:
             retries = quotas = calls = {}
