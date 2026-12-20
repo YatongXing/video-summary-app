@@ -48,16 +48,24 @@ docker run --rm --mount "type=bind,source=${PWD},target=/out" --entrypoint ffmpe
 
 ---
 
-## 3. 启用真实模型（Qwen / DeepSeek）
+## 3. 启用真实模型（内置 DashScope 或前端自定义供应商）
 
-无需修改 Compose 文件，只需编辑根目录 `.env` 并填入按量计费的 `DASHSCOPE_API_KEY`（详见 [千问模型与临时音频配置](guides/QWEN_OSS.md)）：
+除了通过 `.env` 配置内置千问供应商外，`v2.0.0` 起支持在左侧主导航的 **模型管理** 页面直接新增、编辑、测试连通和启停视频处理模型与 ASR 语音转写模型供应商（个人自定义供应商彼此隔离，API Key 后端加密入库）。
+
+### 方式 A：通过 `.env` 自动启用内置千问供应商
+
+编辑根目录 `.env` 并填入按量计费的 `DASHSCOPE_API_KEY`（详见 [千问模型与临时音频配置](guides/QWEN_OSS.md)）：
 
 ```dotenv
 DASHSCOPE_API_KEY=sk-your-key
 DEEPSEEK_ENABLED=auto
+# 生产环境（AUTH_COOKIE_SECURE=true）保存自定义 API Key 时必填：
+# MODEL_SECRET_ENCRYPTION_KEY=<python -c "import secrets; print(secrets.token_urlsafe(32))">
+# 如需在自定义供应商中接入本机 Ollama / 局域网模型，可开启（默认关闭防 SSRF）：
+# ALLOW_PRIVATE_MODEL_URLS=false
 ```
 
-然后重建受影响容器使其生效（`DASHSCOPE_API_KEY` 仅传入 `worker` 容器，`api` 仅感知是否已配置）：
+然后重建受影响容器使其生效（`DASHSCOPE_API_KEY` 同时传入 `api` 用于管理员内置连通性测试与 `worker` 用于任务执行）：
 
 ```bash
 docker compose up -d
@@ -65,6 +73,10 @@ curl -fsS http://127.0.0.1:8080/api/config/public
 ```
 
 返回的数据将包含 `available_models`（如 `["qwen3.8-omni-flash", "qwen3.8-flash", "deepseek-v4.1-flash-1214"]`）、`available_asr_models`、`supported_extensions` 与 `enabled_platforms`。若想仅开放默认模型，请将 `DEEPSEEK_ENABLED=false` 与 `QWEN_FLASH_ENABLED=false`。
+
+### 方式 B：在前端「模型管理」页面配置自定义供应商
+
+登录应用后进入左侧 **模型管理** 页面，点击「新增模型供应商」，选择 **视频处理模型** 或 **ASR 语音转写模型**，填写 API 地址与 API Key 并点击「测试连通性」；通过后系统将默认选中首个可用模型并自动启用（也可手动添加带 `/` 的模型 ID 如 `Qwen/Qwen2.5-VL-72B-Instruct`）。
 
 ---
 

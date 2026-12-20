@@ -5,10 +5,21 @@ import { submitUrlImport, uploadLocalVideo } from '../api/inputs'
 import type { TransferResult } from '../api/inputs'
 import { MESSAGES, useI18n } from '../i18n'
 import type { NoteLanguage, NoteStyle, UILanguage } from '../types/auth'
+import type { AvailableModelGroup, ModelSelectionRef } from '../types/models'
 import type { PlatformInfo } from '../types/result'
 import type { ImportedTask } from '../types/task'
 import { DEFAULT_SUPPORTED_EXTENSIONS, formatFileSize, formatModelName } from '../utils/format'
 import { validImportedTask } from '../utils/validation'
+
+const COMPOSITE_SEP = '::'
+function encodeChoice(providerId: string, modelId: string): string {
+  return `${providerId}${COMPOSITE_SEP}${modelId}`
+}
+function decodeChoice(value: string): { providerId?: string; modelId: string } {
+  const idx = value.indexOf(COMPOSITE_SEP)
+  if (idx <= 0) return { modelId: value }
+  return { providerId: value.slice(0, idx), modelId: value.slice(idx + COMPOSITE_SEP.length) }
+}
 
 type Source = 'local' | 'url'
 const MAX_EXTRA_PROMPT = 500
@@ -45,11 +56,17 @@ export default function ImportForm({
   defaultModel,
   availableAsrModels,
   defaultAsrModel,
+  videoModelGroups,
+  videoModelDefault,
+  asrModelGroups,
+  asrModelDefault,
+  modelsLoaded = false,
   urlImportEnabled,
   enabledPlatforms,
   supportedExtensions = DEFAULT_SUPPORTED_EXTENSIONS,
   maxUploadBytes = 2_000_000_000,
   onRequireAuth,
+  onOpenModelSettings,
   onExpired,
   onImported,
   onViewTasks,
@@ -61,11 +78,17 @@ export default function ImportForm({
   defaultModel: string
   availableAsrModels: string[]
   defaultAsrModel: string
+  videoModelGroups?: AvailableModelGroup[]
+  videoModelDefault?: ModelSelectionRef | null
+  asrModelGroups?: AvailableModelGroup[]
+  asrModelDefault?: ModelSelectionRef | null
+  modelsLoaded?: boolean
   urlImportEnabled: boolean
   enabledPlatforms: PlatformInfo[]
   supportedExtensions?: string[]
   maxUploadBytes?: number
   onRequireAuth?: () => void
+  onOpenModelSettings?: () => void
   onExpired: () => void
   onImported?: () => void
   onViewTasks?: () => void
@@ -75,8 +98,8 @@ export default function ImportForm({
   languageRef.current = language
 
   const [source, setSource] = useState<Source>('local')
-  const [model, setModel] = useState(defaultModel)
-  const [asrModel, setAsrModel] = useState(defaultAsrModel)
+  const [modelChoice, setModelChoice] = useState('')
+  const [asrModelChoice, setAsrModelChoice] = useState('')
   const [outputLanguage, setOutputLanguage] = useState<NoteLanguage>(() => language)
   const languageManuallySet = useRef(false)
   const [noteStyle, setNoteStyle] = useState<NoteStyle>('detailed')
@@ -113,8 +136,42 @@ export default function ImportForm({
     if (!languageManuallySet.current) setOutputLanguage(language)
   }, [language])
 
-  const selectedModel = availableModels.includes(model) ? model : defaultModel
-  const selectedAsrModel = availableAsrModels.includes(asrModel) ? asrModel : defaultAsrModel
+  const useDynamicModels = authenticated && modelsLoaded
+  const effectiveVideoGroups: AvailableModelGroup[] = useDynamicModels
+    ? (videoModelGroups ?? [])
+    : availableModels.length > 0
+      ? [{ provider_id: '', provider_name: '', provider_type: 'built-in', models: availableModels }]
+      : []
+  const effectiveAsrGroups: AvailableModelGroup[] = useDynamicModels
+    ? (asrModelGroups ?? [])
+    : availableAsrModels.length > 0
+      ? [{ provider_id: '', provider_name: '', provider_type: 'built-in', models: availableAsrModels }]
+      : []
+
+  const allVideoOptions = effectiveVideoGroups.flatMap(g =>
+    g.models.map(m => ({ key: g.provider_id ? encodeChoice(g.provider_id, m) : m, providerId: g.provider_id || undefined, providerName: g.provider_name, modelId: m }))
+  )
+  const allAsrOptions = effectiveAsrGroups.flatMap(g =>
+    g.models.map(m => ({ key: g.provider_id ? encodeChoice(g.provider_id, m) : m, providerId: g.provider_id || undefined, providerName: g.provider_name, modelId: m }))
+  )
+
+  const defaultVideoKey = useDynamicModels && videoModelDefault
+    ? encodeChoice(videoModelDefault.provider_id, videoModelDefault.model_id)
+    : (allVideoOptions.find(o => o.modelId === defaultModel)?.key ?? allVideoOptions[0]?.key ?? '')
+  const defaultAsrKey = useDynamicModels && asrModelDefault
+    ? encodeChoice(asrModelDefault.provider_id, asrModelDefault.model_id)
+    : (allAsrOptions.find(o => o.modelId === defaultAsrModel)?.key ?? allAsrOptions[0]?.key ?? '')
+
+  const selectedVideoKey = allVideoOptions.some(o => o.key === modelChoice) ? modelChoice : defaultVideoKey
+  const selectedAsrKey = allAsrOptions.some(o => o.key === asrModelChoice) ? asrModelChoice : defaultAsrKey
+  const selectedVideo = decodeChoice(selectedVideoKey)
+  const selectedAsr = decodeChoice(selectedAsrKey)
+  const selectedModel = selectedVideo.modelId
+  const selectedAsrModel = selectedAsr.modelId
+
+  const missingVideoModels = useDynamicModels && allVideoOptions.length === 0
+  const missingAsrModels = useDynamicModels && allAsrOptions.length === 0
+  const missingRequiredModels = missingVideoModels || missingAsrModels
   const acceptAttr = supportedExtensions.join(',')
   const extsLabel = supportedExtensions.map(e => e.replace('.', '').toUpperCase()).join(' / ')
   const platformsLabel = enabledPlatforms.length > 0 ? enabledPlatforms.map(p => p.name).join(' / ') : 'Bilibili'
@@ -285,6 +342,10 @@ export default function ImportForm({
     setError('')
     setMessage('')
     setResult(null)
+    if (missingRequiredModels) {
+      setError(missingVideoModels ? t.importForm.noVideoModelWarning : t.importForm.noAsrModelWarning)
+      return
+    }
     if (!rights) { setError(t.importForm.errRightsRequired); return }
     if (source === 'local') {
       if (!file || file.size === 0 || file.size > maxUploadBytes) {
@@ -318,8 +379,10 @@ export default function ImportForm({
           {
             csrfToken,
             model: selectedModel,
+            modelProviderId: selectedVideo.providerId,
             defaultModel,
             asrModel: selectedAsrModel,
+            asrProviderId: selectedAsr.providerId,
             defaultAsrModel,
             outputLanguage,
             noteStyle,
@@ -337,8 +400,10 @@ export default function ImportForm({
             url,
             combineVisual,
             model: selectedModel,
+            modelProviderId: selectedVideo.providerId,
             defaultModel,
             asrModel: selectedAsrModel,
+            asrProviderId: selectedAsr.providerId,
             defaultAsrModel,
             outputLanguage,
             noteStyle,
@@ -494,28 +559,80 @@ export default function ImportForm({
               <span className="step-badge">{t.importForm.step2}</span>
               <h3>{t.importForm.noteSettingsHeading}</h3>
             </div>
-            {availableModels.length > 1 && (
-              <div className="field">
-                <label htmlFor="processing-model">{t.importForm.processingModelLabel}</label>
-                <select id="processing-model" value={selectedModel} disabled={busy} onChange={e => setModel(e.target.value)}>
-                  {availableModels.map(id => (
-                    <option key={id} value={id}>{formatModelName(id, language)}{id === defaultModel ? t.importForm.defaultSuffix : ''}</option>
-                  ))}
+            <div className="field">
+              <label htmlFor="processing-model">{t.importForm.processingModelLabel}</label>
+              {missingVideoModels ? (
+                <div className="message error" role="alert">
+                  <span>{t.importForm.noVideoModelWarning}</span>
+                  {onOpenModelSettings && (
+                    <button type="button" className="secondary" style={{ marginLeft: 8 }} onClick={onOpenModelSettings}>
+                      {t.importForm.openModelSettingsBtn}
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <select id="processing-model" value={selectedVideoKey} disabled={busy || allVideoOptions.length === 0} onChange={e => setModelChoice(e.target.value)}>
+                  {effectiveVideoGroups.map(group =>
+                    group.provider_name ? (
+                      <optgroup key={group.provider_id || group.provider_name} label={group.provider_name}>
+                        {group.models.map(id => {
+                          const val = group.provider_id ? encodeChoice(group.provider_id, id) : id
+                          return (
+                            <option key={val} value={val}>
+                              {formatModelName(id, language)}{val === defaultVideoKey ? t.importForm.defaultSuffix : ''}
+                            </option>
+                          )
+                        })}
+                      </optgroup>
+                    ) : (
+                      group.models.map(id => (
+                        <option key={id} value={id}>
+                          {formatModelName(id, language)}{id === defaultModel ? t.importForm.defaultSuffix : ''}
+                        </option>
+                      ))
+                    )
+                  )}
                 </select>
-                <span className="field-help">{t.importForm.modelHelp}</span>
-              </div>
-            )}
-            {availableAsrModels.length > 1 && (
-              <div className="field">
-                <label htmlFor="asr-model">{t.importForm.asrModelLabel}</label>
-                <select id="asr-model" value={selectedAsrModel} disabled={busy} onChange={e => setAsrModel(e.target.value)}>
-                  {availableAsrModels.map(id => (
-                    <option key={id} value={id}>{formatModelName(id, language)}{id === defaultAsrModel ? t.importForm.defaultSuffix : ''}</option>
-                  ))}
+              )}
+              <span className="field-help">{t.importForm.modelHelp}</span>
+            </div>
+            <div className="field">
+              <label htmlFor="asr-model">{t.importForm.asrModelLabel}</label>
+              {missingAsrModels ? (
+                <div className="message error" role="alert">
+                  <span>{t.importForm.noAsrModelWarning}</span>
+                  {onOpenModelSettings && (
+                    <button type="button" className="secondary" style={{ marginLeft: 8 }} onClick={onOpenModelSettings}>
+                      {t.importForm.openModelSettingsBtn}
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <select id="asr-model" value={selectedAsrKey} disabled={busy || allAsrOptions.length === 0} onChange={e => setAsrModelChoice(e.target.value)}>
+                  {effectiveAsrGroups.map(group =>
+                    group.provider_name ? (
+                      <optgroup key={group.provider_id || group.provider_name} label={group.provider_name}>
+                        {group.models.map(id => {
+                          const val = group.provider_id ? encodeChoice(group.provider_id, id) : id
+                          return (
+                            <option key={val} value={val}>
+                              {formatModelName(id, language)}{val === defaultAsrKey ? t.importForm.defaultSuffix : ''}
+                            </option>
+                          )
+                        })}
+                      </optgroup>
+                    ) : (
+                      group.models.map(id => (
+                        <option key={id} value={id}>
+                          {formatModelName(id, language)}{id === defaultAsrModel ? t.importForm.defaultSuffix : ''}
+                        </option>
+                      ))
+                    )
+                  )}
                 </select>
-                <span className="field-help">{t.importForm.asrModelHelp}</span>
-              </div>
-            )}
+              )}
+              <span className="field-help">{t.importForm.asrModelHelp}</span>
+            </div>
             <div className="field-row">
               <div className="field">
                 <label htmlFor="note-language">{t.importForm.outputLanguageLabel}</label>
@@ -549,8 +666,8 @@ export default function ImportForm({
               <div><dt>{t.importForm.summarySource}</dt><dd>{source === 'local' ? t.importForm.sourceLocal : t.importForm.sourceUrl}</dd></div>
               <div><dt>{t.importForm.summaryLanguage}</dt><dd>{t.format.noteLanguages[outputLanguage]}</dd></div>
               <div><dt>{t.importForm.summaryStyle}</dt><dd>{t.format.noteStyles[noteStyle]}</dd></div>
-              {availableModels.length > 1 && <div><dt>{t.importForm.summaryModel}</dt><dd>{formatModelName(selectedModel, language)}</dd></div>}
-              {availableAsrModels.length > 1 && <div><dt>{t.importForm.summaryAsrModel}</dt><dd>{formatModelName(selectedAsrModel, language)}</dd></div>}
+              {allVideoOptions.length > 0 && <div><dt>{t.importForm.summaryModel}</dt><dd>{formatModelName(selectedModel, language)}</dd></div>}
+              {allAsrOptions.length > 0 && <div><dt>{t.importForm.summaryAsrModel}</dt><dd>{formatModelName(selectedAsrModel, language)}</dd></div>}
             </dl>
             <label className="rights-confirmation">
               <input type="checkbox" checked={rights} onChange={e => setRights(e.target.checked)} disabled={busy} required />
@@ -568,7 +685,7 @@ export default function ImportForm({
               </div>
             )}
             <div className="import-actions">
-              <button type="submit" className="primary" disabled={busy}>{busy ? t.importForm.submitting : t.importForm.submitBtn}</button>
+              <button type="submit" className="primary" disabled={busy || missingRequiredModels}>{busy ? t.importForm.submitting : t.importForm.submitBtn}</button>
               {busy && source === 'local' && <button type="button" className="secondary" onClick={() => activeRef.current?.abort()}>{t.importForm.abortBtn}</button>}
             </div>
             {result && (

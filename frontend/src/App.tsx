@@ -4,9 +4,11 @@ import AdminPanel from './components/AdminPanel'
 import AppShell from './components/AppShell'
 import AuthModal from './components/AuthModal'
 import ImportForm from './components/ImportForm'
+import ModelsPanel from './components/ModelsPanel'
 import TaskPanel from './components/TaskPanel'
 import SettingsModal from './components/settings/SettingsModal'
 import { usePublicConfig } from './hooks/usePublicConfig'
+import { useUserModels } from './hooks/useUserModels'
 import { I18nProvider, MESSAGES, applyLanguage, readStoredLanguage } from './i18n'
 import type {
   AccountUser,
@@ -75,7 +77,7 @@ export default function App() {
   const [authPrefillEmail, setAuthPrefillEmail] = useState('')
   const [authError, setAuthError] = useState('')
   const [authNotice, setAuthNotice] = useState('')
-  const [pendingView, setPendingView] = useState<'none' | 'tasks'>('none')
+  const [pendingView, setPendingView] = useState<'none' | 'tasks' | 'models'>('none')
   const [settingsOpen, setSettingsOpen] = useState(false)
 
   const [taskRefresh, setTaskRefresh] = useState(0)
@@ -211,6 +213,7 @@ export default function App() {
       setAuthModalOpen(false)
       setAuthPrefillEmail('')
       if (pendingView === 'tasks') { setWorkspaceView('tasks'); setNewTasks(false) }
+      else if (pendingView === 'models') { setWorkspaceView('models') }
       setPendingView('none')
     } catch {
       setAuthError(MESSAGES[languageRef.current].app.connectFailedLocal)
@@ -284,18 +287,22 @@ export default function App() {
     }
   }
 
-  const openAuth = (nextPending: 'none' | 'tasks' = 'none', email = '') => {
+  const openAuth = (nextPending: 'none' | 'tasks' | 'models' = 'none', email = '') => {
     setPendingView(nextPending); setAuthPrefillEmail(email); setAuthError(''); setAuthNotice(''); setAuthModalOpen(true)
   }
 
   const changeView = (next: WorkspaceView) => {
-    if (!session && (next === 'tasks' || next === 'metadata')) { openAuth('tasks'); return }
+    if (!session && (next === 'tasks' || next === 'models' || next === 'metadata')) {
+      openAuth(next === 'models' ? 'models' : 'tasks')
+      return
+    }
     setWorkspaceView(next)
     if (next === 'tasks') setNewTasks(false)
   }
 
   const admin = session?.user.role === 'ADMIN'
   const view: WorkspaceView = session ? (admin || workspaceView !== 'metadata' ? workspaceView : 'tasks') : 'import'
+  const userModels = useUserModels(Boolean(session), `${session?.user.id ?? ''}:${boundary}`)
 
   return (
     <I18nProvider language={languagePreference}>
@@ -329,6 +336,13 @@ export default function App() {
         {notice && <p className="message notice" role="status">{notice}</p>}
         {session && view === 'metadata' ? (
           <AdminPanel key={`admin-${session.user.id}-${boundary}`} onExpired={expireSession} />
+        ) : session && view === 'models' ? (
+          <ModelsPanel
+            key={`models-${session.user.id}-${boundary}`}
+            csrfToken={session.csrf_token}
+            onExpired={expireSession}
+            onModelsChanged={userModels.refresh}
+          />
         ) : (
           <>
             <div className="page-frame" hidden={view !== 'import'}>
@@ -341,11 +355,17 @@ export default function App() {
                 defaultModel={defaultModel}
                 availableAsrModels={availableAsrModels}
                 defaultAsrModel={defaultAsrModel}
+                videoModelGroups={userModels.videoGroups}
+                videoModelDefault={userModels.videoDefault}
+                asrModelGroups={userModels.asrGroups}
+                asrModelDefault={userModels.asrDefault}
+                modelsLoaded={userModels.loaded}
                 urlImportEnabled={urlImportEnabled}
                 enabledPlatforms={enabledPlatforms}
                 supportedExtensions={supportedExtensions}
                 maxUploadBytes={maxUploadBytes}
                 onRequireAuth={() => openAuth('none')}
+                onOpenModelSettings={() => changeView('models')}
                 onExpired={expireSession}
                 onImported={() => { setTaskRefresh(v => v + 1); if (viewRef.current !== 'tasks') setNewTasks(true) }}
                 onViewTasks={() => changeView('tasks')}

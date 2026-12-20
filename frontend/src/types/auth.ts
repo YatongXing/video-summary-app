@@ -27,5 +27,5 @@ export type SignedOutAccount = {
 }
 
 export type AuthMode = 'login' | 'register'
-export type WorkspaceView = 'import' | 'tasks' | 'metadata'
+export type WorkspaceView = 'import' | 'tasks' | 'models' | 'metadata'
 export type Health = 'checking' | 'healthy' | 'unavailable'

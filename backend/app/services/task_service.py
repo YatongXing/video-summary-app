@@ -7,11 +7,10 @@ import math
 import re
 from uuid import UUID
 
-from app.ai.models.registry import QWEN_MODEL, is_model_enabled
 from app.core import database, security
 from app.core.config import get_settings
 from app.core.errors import AppError, ConflictError, NotFoundError, RateLimitError
-from app.services import quota_service
+from app.services import model_provider_service, quota_service
 
 REFUNDABLE = frozenset({"INTERNAL", "EXTERNAL_TIMEOUT", "EXTERNAL_RATE_LIMIT", "EXTERNAL_UNAVAILABLE", "UNKNOWN"})
 CATEGORIES = REFUNDABLE | {"USER_INPUT", "USER_CANCELLED"}
@@ -66,8 +65,7 @@ def record_audit(connection, task: dict, reason: str, result: str, now, *, event
 
 
 def _retry_block_reason(connection, task: dict) -> str | None:
-    model = task["requested_model"]
-    if model != QWEN_MODEL and not is_model_enabled(model):
+    if not model_provider_service.is_task_model_enabled(connection, task):
         return "MODEL_DISABLED"
     pending = connection.execute(
         """SELECT 1 FROM model_calls WHERE task_id=%s AND user_id=%s
@@ -137,7 +135,9 @@ def serialize_task(connection, task: dict, user: dict, now) -> dict:
         "source_platform": task.get("source_platform"),
         "evidence_mode": task.get("evidence_mode", "FULL_MEDIA"),
         "requested_model": task["requested_model"],
+        "requested_model_provider_id": str(task["requested_model_provider_id"]) if task.get("requested_model_provider_id") else None,
         "requested_asr_model": task.get("requested_asr_model"),
+        "requested_asr_provider_id": str(task["requested_asr_provider_id"]) if task.get("requested_asr_provider_id") else None,
         "asr_used": _asr_used(connection, task),
         "output_language": task.get("output_language", "zh"),
         "note_style": task.get("note_style", "detailed"),

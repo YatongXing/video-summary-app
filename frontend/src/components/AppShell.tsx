@@ -3,6 +3,7 @@ import type { ReactNode } from 'react'
 import {
   ChevronDown,
   ChevronUp,
+  Cpu,
   Database,
   Languages,
   ListChecks,
@@ -139,6 +140,9 @@ export default function AppShell({
           </button>
           <button type="button" className="nav-item" aria-current={view === 'tasks' ? 'page' : undefined} onClick={() => onView('tasks')} title={newTasks ? t.shell.newTasksTitle : undefined}>
             <ListChecks size={16} aria-hidden="true" />{t.shell.navTasks}{newTasks && <span className="nav-badge" aria-hidden="true" />}
+          </button>
+          <button type="button" className="nav-item" aria-current={view === 'models' ? 'page' : undefined} onClick={() => onView('models')}>
+            <Cpu size={16} aria-hidden="true" />{t.shell.navModels}
           </button>
           {admin && (
             <>

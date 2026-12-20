@@ -12,7 +12,7 @@ from app.core.errors import InputError
 
 DEFAULT_ASR_MODEL = "qwen-audio-3.1-asr-flash-filetrans"
 ASR_SECONDS = 600
-ASR_MODEL_ID_PATTERN = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+ASR_MODEL_ID_PATTERN = re.compile(r"^[A-Za-z0-9_.:/-]{1,128}$")
 
 PREDEFINED_ASR_MODELS = (
     ("qwen-audio-3.1-asr-flash-filetrans", "Qwen-Audio-3.1-ASR", True),

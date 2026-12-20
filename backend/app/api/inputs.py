@@ -23,7 +23,9 @@ class UrlImportRequest(BaseModel):
     url: str = Field(min_length=1, max_length=4096)
     rights_confirmed: StrictBool
     model: str | None = None
+    model_provider_id: str | None = None
     asr_model: str | None = None
+    asr_provider_id: str | None = None
     combine_visual: StrictBool = False
     output_language: str = "zh"
     note_style: str = "detailed"
@@ -44,7 +46,9 @@ async def upload_local(request: Request, user: auth_service.Principal = Depends(
 
     filename = ingest_service.safe_filename(request.headers.get("x-video-filename", "video"))
     requested_model = request.headers.get("x-video-model")
+    requested_model_provider_id = request.headers.get("x-video-model-provider")
     requested_asr_model = request.headers.get("x-asr-model")
+    requested_asr_provider_id = request.headers.get("x-asr-model-provider")
     output_language = request.headers.get("x-note-language", "zh")
     note_style = request.headers.get("x-note-style", "detailed")
 
@@ -80,7 +84,10 @@ async def upload_local(request: Request, user: auth_service.Principal = Depends(
                 temp_path,
                 filename,
                 requested_model=requested_model,
+                requested_model_provider_id=requested_model_provider_id,
                 requested_asr_model=requested_asr_model,
+                requested_asr_provider_id=requested_asr_provider_id,
+                user_role=user.role,
                 output_language=output_language,
                 note_style=note_style,
                 extra_prompt=decoded_extra,
@@ -100,7 +107,10 @@ def submit_url(data: UrlImportRequest, user: auth_service.Principal = Depends(au
         data.url,
         combine_visual=data.combine_visual,
         requested_model=data.model,
+        requested_model_provider_id=data.model_provider_id,
         requested_asr_model=data.asr_model,
+        requested_asr_provider_id=data.asr_provider_id,
+        user_role=user.role,
         output_language=data.output_language,
         note_style=data.note_style,
         extra_prompt=data.extra_prompt,

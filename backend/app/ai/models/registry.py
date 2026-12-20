@@ -21,7 +21,7 @@ QWEN_MODEL = "qwen3.8-omni-flash"
 QWEN_FLASH_MODEL = "qwen3.8-flash"
 DEEPSEEK_MODEL = "deepseek-v4.1-flash-1214"
 LEGACY_DEEPSEEK_MODEL = "deepseek-v4.1-flash"
-MODEL_ID_PATTERN = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+MODEL_ID_PATTERN = re.compile(r"^[A-Za-z0-9_.:/-]{1,128}$")
 
 
 @dataclass(frozen=True)

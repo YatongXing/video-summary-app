@@ -19,7 +19,7 @@ from app.ai.models.registry import (
 )
 from app.core import database, migrations, storage
 from app.core.config import get_settings
-from app.services import cleanup_service, task_service
+from app.services import cleanup_service, model_provider_service, task_service
 from app.worker import queue as task_queue
 from app.worker.pipeline import execute_task
 
@@ -85,32 +85,30 @@ def build_configured_processor():
     settings = get_settings()
     mode = settings.worker_processor_mode
     enabled = settings.model_calls_enabled_raw
-    if mode == "auto":
-        if enabled == "auto":
-            mode, enabled = ("real", "true") if settings.dashscope_api_key else ("offline", "false")
-        elif enabled == "false":
-            mode = "offline"
-        elif enabled == "true":
-            mode = "real"
-        else:
-            raise ValueError("Invalid MODEL_CALLS_ENABLED value")
     if mode == "disabled" and enabled == "false":
         return None
-
-    default_id = default_model_id()
     if mode == "offline" and enabled == "false":
         if deepseek_enabled():
             raise ValueError("DeepSeek requires external model mode")
-        adapters = {default_id: None}
-    elif mode in ("real", "qwen") and enabled == "true":
-        adapters = {model_id: build_adapter(model_id) for model_id in available_models()}
-    else:
+        return lambda context: execute_task(context, adapter=None)
+    if mode not in ("auto", "real", "qwen") or enabled not in ("auto", "true", "false"):
         raise ValueError("WORKER_PROCESSOR_MODE and MODEL_CALLS_ENABLED do not match")
+    if enabled == "false":
+        return lambda context: execute_task(context, adapter=None)
 
     def process(context: WorkerContext):
-        model = resolve_model_alias(context.task.get("requested_model", default_id))
-        if model in adapters:
-            return execute_task(context, adapter=adapters[model])
+        # Always attempt dynamic DB resolution first so custom user/admin providers work
+        # even when .env has no DASHSCOPE_API_KEY configured.
+        try:
+            adapter = model_provider_service.build_task_video_adapter(context.task)
+        except Exception as exc:
+            logger.warning("Failed to build model adapter for task=%s: %s", context.id, type(exc).__name__)
+            context.fail("EXTERNAL_UNAVAILABLE", "MODEL_DISABLED")
+            return
+        if adapter is not None:
+            return execute_task(context, adapter=adapter)
+        if mode == "auto" and enabled == "auto" and not settings.dashscope_api_key and not model_provider_service.has_any_enabled_provider_with_key():
+            return execute_task(context, adapter=None)
         context.fail("EXTERNAL_UNAVAILABLE", "MODEL_DISABLED")
 
     return process
