@@ -334,6 +334,7 @@ export default function App() {
             <div className="page-frame" hidden={view !== 'import'}>
               <ImportForm
                 key={`import-${importResetKey}`}
+                active={view === 'import' && !authModalOpen && !settingsOpen}
                 csrfToken={session?.csrf_token ?? ''}
                 authenticated={Boolean(session)}
                 availableModels={availableModels}

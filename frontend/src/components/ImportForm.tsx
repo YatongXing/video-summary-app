@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from 'react'
-import type { FormEvent } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import type { DragEvent, FormEvent, KeyboardEvent } from 'react'
 import { ArrowRight, CheckCircle2, FileVideo, Link2, UploadCloud } from 'lucide-react'
 import { submitUrlImport, uploadLocalVideo } from '../api/inputs'
 import type { TransferResult } from '../api/inputs'
@@ -7,11 +7,22 @@ import { MESSAGES, useI18n } from '../i18n'
 import type { NoteLanguage, NoteStyle, UILanguage } from '../types/auth'
 import type { PlatformInfo } from '../types/result'
 import type { ImportedTask } from '../types/task'
-import { DEFAULT_SUPPORTED_EXTENSIONS, formatModelName } from '../utils/format'
+import { DEFAULT_SUPPORTED_EXTENSIONS, formatFileSize, formatModelName } from '../utils/format'
 import { validImportedTask } from '../utils/validation'
 
 type Source = 'local' | 'url'
 const MAX_EXTRA_PROMPT = 500
+
+function hasDraggedFiles(dataTransfer: DataTransfer | null): boolean {
+  if (!dataTransfer) return false
+  return Array.from(dataTransfer.types).includes('Files')
+}
+
+function getFileExtension(name: string): string {
+  const dot = name.lastIndexOf('.')
+  if (dot <= 0 || dot === name.length - 1) return ''
+  return name.slice(dot).toLowerCase()
+}
 
 function mapImportError(status: number, body: unknown, language: UILanguage): string {
   const m = MESSAGES[language].importForm
@@ -27,6 +38,7 @@ function mapImportError(status: number, body: unknown, language: UILanguage): st
 }
 
 export default function ImportForm({
+  active = true,
   csrfToken,
   authenticated = true,
   availableModels,
@@ -42,6 +54,7 @@ export default function ImportForm({
   onImported,
   onViewTasks,
 }: {
+  active?: boolean
   csrfToken: string
   authenticated?: boolean
   availableModels: string[]
@@ -69,6 +82,9 @@ export default function ImportForm({
   const [noteStyle, setNoteStyle] = useState<NoteStyle>('detailed')
   const [extraPrompt, setExtraPrompt] = useState('')
   const [file, setFile] = useState<File | null>(null)
+  const [fileError, setFileError] = useState('')
+  const [pageDragOver, setPageDragOver] = useState(false)
+  const [dropzoneDragOver, setDropzoneDragOver] = useState(false)
   const [url, setUrl] = useState('')
   const [rights, setRights] = useState(false)
   const [combineVisual, setCombineVisual] = useState(false)
@@ -79,6 +95,8 @@ export default function ImportForm({
   const [result, setResult] = useState<ImportedTask | null>(null)
 
   const inputRef = useRef<HTMLInputElement>(null)
+  const pageDragDepthRef = useRef(0)
+  const dropzoneDragDepthRef = useRef(0)
   const activeRef = useRef<{ abort: () => void } | null>(null)
   const runningRef = useRef(false)
   const mountedRef = useRef(true)
@@ -100,14 +118,164 @@ export default function ImportForm({
   const acceptAttr = supportedExtensions.join(',')
   const extsLabel = supportedExtensions.map(e => e.replace('.', '').toUpperCase()).join(' / ')
   const platformsLabel = enabledPlatforms.length > 0 ? enabledPlatforms.map(p => p.name).join(' / ') : 'Bilibili'
+  const isDragActive = active && source === 'local' && !busy
+
+  const handleSelectedFiles = useCallback((files: FileList | null, items?: DataTransferItemList | null) => {
+    const m = MESSAGES[languageRef.current].importForm
+    if (items && Array.from(items).some(item => item.webkitGetAsEntry?.()?.isDirectory)) {
+      setFileError(m.errFolderNotSupported)
+      return
+    }
+    if (!files || files.length === 0) return
+    if (files.length > 1) {
+      setFileError(m.errMultipleFiles)
+      return
+    }
+    const candidate = files[0]
+    if (candidate.size === 0) {
+      setFileError(m.errEmptyFile)
+      return
+    }
+    if (candidate.size > maxUploadBytes) {
+      setFileError(m.errFileTooLarge)
+      return
+    }
+    const ext = getFileExtension(candidate.name)
+    const normalizedExts = supportedExtensions.map(item => item.toLowerCase())
+    if (!ext || !normalizedExts.includes(ext)) {
+      setFileError(m.errUnsupportedExtension(extsLabel))
+      return
+    }
+    setFile(candidate)
+    setRights(false)
+    setFileError('')
+    setError('')
+    setMessage('')
+  }, [extsLabel, maxUploadBytes, supportedExtensions])
+
+  const handleSelectedFilesRef = useRef(handleSelectedFiles)
+  handleSelectedFilesRef.current = handleSelectedFiles
+
+  const resetDragState = useCallback(() => {
+    pageDragDepthRef.current = 0
+    dropzoneDragDepthRef.current = 0
+    setPageDragOver(false)
+    setDropzoneDragOver(false)
+  }, [])
+
+  useEffect(() => {
+    if (!isDragActive) {
+      resetDragState()
+      return
+    }
+
+    const onWindowDragEnter = (event: globalThis.DragEvent) => {
+      if (!hasDraggedFiles(event.dataTransfer)) return
+      event.preventDefault()
+      pageDragDepthRef.current += 1
+      setPageDragOver(true)
+    }
+
+    const onWindowDragOver = (event: globalThis.DragEvent) => {
+      if (!hasDraggedFiles(event.dataTransfer)) return
+      event.preventDefault()
+      if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy'
+    }
+
+    const onWindowDragLeave = (event: globalThis.DragEvent) => {
+      if (!hasDraggedFiles(event.dataTransfer)) return
+      pageDragDepthRef.current = Math.max(0, pageDragDepthRef.current - 1)
+      if (pageDragDepthRef.current === 0) {
+        setPageDragOver(false)
+      }
+    }
+
+    const onWindowDrop = (event: globalThis.DragEvent) => {
+      if (!hasDraggedFiles(event.dataTransfer)) return
+      event.preventDefault()
+      resetDragState()
+      handleSelectedFilesRef.current(event.dataTransfer?.files ?? null, event.dataTransfer?.items ?? null)
+    }
+
+    const onWindowReset = () => {
+      resetDragState()
+    }
+
+    window.addEventListener('dragenter', onWindowDragEnter)
+    window.addEventListener('dragover', onWindowDragOver)
+    window.addEventListener('dragleave', onWindowDragLeave)
+    window.addEventListener('drop', onWindowDrop)
+    window.addEventListener('dragend', onWindowReset)
+    window.addEventListener('blur', onWindowReset)
+
+    return () => {
+      window.removeEventListener('dragenter', onWindowDragEnter)
+      window.removeEventListener('dragover', onWindowDragOver)
+      window.removeEventListener('dragleave', onWindowDragLeave)
+      window.removeEventListener('drop', onWindowDrop)
+      window.removeEventListener('dragend', onWindowReset)
+      window.removeEventListener('blur', onWindowReset)
+    }
+  }, [isDragActive, resetDragState])
+
+  function openFilePicker() {
+    if (busy) return
+    inputRef.current?.click()
+  }
+
+  function clearFile() {
+    setFile(null)
+    setRights(false)
+    setFileError('')
+    if (inputRef.current) inputRef.current.value = ''
+  }
+
+  function handleDropzoneKeyDown(event: KeyboardEvent<HTMLDivElement>) {
+    if (busy || event.target !== event.currentTarget) return
+    if (event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault()
+      openFilePicker()
+    }
+  }
+
+  function handleDropzoneDragEnter(event: DragEvent<HTMLDivElement>) {
+    if (!isDragActive || !hasDraggedFiles(event.dataTransfer)) return
+    event.preventDefault()
+    dropzoneDragDepthRef.current += 1
+    setDropzoneDragOver(true)
+  }
+
+  function handleDropzoneDragOver(event: DragEvent<HTMLDivElement>) {
+    if (!isDragActive || !hasDraggedFiles(event.dataTransfer)) return
+    event.preventDefault()
+    event.dataTransfer.dropEffect = 'copy'
+  }
+
+  function handleDropzoneDragLeave(event: DragEvent<HTMLDivElement>) {
+    if (!isDragActive || !hasDraggedFiles(event.dataTransfer)) return
+    dropzoneDragDepthRef.current = Math.max(0, dropzoneDragDepthRef.current - 1)
+    if (dropzoneDragDepthRef.current === 0) {
+      setDropzoneDragOver(false)
+    }
+  }
+
+  function handleDropzoneDrop(event: DragEvent<HTMLDivElement>) {
+    if (!isDragActive || !hasDraggedFiles(event.dataTransfer)) return
+    event.preventDefault()
+    event.stopPropagation()
+    resetDragState()
+    handleSelectedFiles(event.dataTransfer.files, event.dataTransfer.items)
+  }
 
   function switchSource(next: Source) {
     if (runningRef.current) return
     setSource(next)
     setCombineVisual(false)
     setRights(false)
+    setFileError('')
     setError('')
     setMessage('')
+    resetDragState()
   }
 
   async function submit(event: FormEvent<HTMLFormElement>) {
@@ -186,6 +354,7 @@ export default function ImportForm({
       setResult(response.body)
       onImported?.()
       setFile(null)
+      setFileError('')
       setUrl('')
       setCombineVisual(false)
       setExtraPrompt('')
@@ -230,11 +399,79 @@ export default function ImportForm({
             {source === 'local' ? (
               <div className="field">
                 <label htmlFor="video-file">{t.importForm.chooseVideo}</label>
-                <div className={`file-dropzone${file ? ' has-file' : ''}`}>
-                  <UploadCloud size={26} className="dropzone-icon" aria-hidden="true" />
-                  <p className="dropzone-title">{file ? file.name : t.importForm.dropzonePrompt}</p>
-                  <input ref={inputRef} id="video-file" name="video" type="file" accept={acceptAttr} required disabled={busy} onChange={(e) => { setFile(e.target.files?.[0] ?? null); setRights(false) }} aria-describedby="file-help" />
+                <div
+                  className={`file-dropzone${file ? ' has-file' : ''}${dropzoneDragOver ? ' is-dragging' : ''}${fileError ? ' has-error' : ''}${busy ? ' is-disabled' : ''}`}
+                  role="button"
+                  tabIndex={busy ? -1 : 0}
+                  aria-disabled={busy}
+                  aria-describedby={fileError ? 'file-help file-error' : 'file-help'}
+                  onClick={openFilePicker}
+                  onKeyDown={handleDropzoneKeyDown}
+                  onDragEnter={handleDropzoneDragEnter}
+                  onDragOver={handleDropzoneDragOver}
+                  onDragLeave={handleDropzoneDragLeave}
+                  onDrop={handleDropzoneDrop}
+                >
+                  {file ? (
+                    <>
+                      <FileVideo size={28} className="dropzone-icon" aria-hidden="true" />
+                      <p className="dropzone-title">{file.name}</p>
+                      <span className="dropzone-meta tabular">{formatFileSize(file.size)}</span>
+                      <div className="dropzone-actions">
+                        <button
+                          type="button"
+                          className="dropzone-btn"
+                          disabled={busy}
+                          onClick={(e) => { e.stopPropagation(); openFilePicker() }}
+                        >
+                          {t.importForm.replaceFileBtn}
+                        </button>
+                        <button
+                          type="button"
+                          className="dropzone-btn dropzone-clear-btn"
+                          disabled={busy}
+                          onClick={(e) => { e.stopPropagation(); clearFile() }}
+                        >
+                          {t.importForm.clearFileBtn}
+                        </button>
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <UploadCloud size={28} className="dropzone-icon" aria-hidden="true" />
+                      <p className="dropzone-title">
+                        {dropzoneDragOver ? t.importForm.dropzoneActive : t.importForm.dropzonePrompt}
+                      </p>
+                      <div className="dropzone-actions">
+                        <button
+                          type="button"
+                          className="dropzone-btn"
+                          disabled={busy}
+                          onClick={(e) => { e.stopPropagation(); openFilePicker() }}
+                        >
+                          {t.importForm.chooseFileBtn}
+                        </button>
+                      </div>
+                    </>
+                  )}
+                  <input
+                    ref={inputRef}
+                    id="video-file"
+                    name="video"
+                    type="file"
+                    className="sr-only"
+                    tabIndex={-1}
+                    accept={acceptAttr}
+                    disabled={busy}
+                    onClick={(e) => e.stopPropagation()}
+                    onChange={(e) => {
+                      handleSelectedFiles(e.target.files)
+                      e.target.value = ''
+                    }}
+                    aria-describedby={fileError ? 'file-help file-error' : 'file-help'}
+                  />
                 </div>
+                {fileError && <p className="message error dropzone-error" id="file-error" role="alert">{fileError}</p>}
                 <span className="field-help" id="file-help">{t.importForm.fileHelp(extsLabel)}</span>
               </div>
             ) : (
@@ -350,6 +587,15 @@ export default function ImportForm({
           </div>
         </aside>
       </form>
+      {pageDragOver && isDragActive && (
+        <div className="page-drop-overlay" aria-hidden="true">
+          <div className="page-drop-card">
+            <UploadCloud size={44} className="page-drop-icon" />
+            <p className="page-drop-title">{t.importForm.dropOverlayTitle}</p>
+            <span className="page-drop-hint">{t.importForm.dropOverlayHint(extsLabel)}</span>
+          </div>
+        </div>
+      )}
     </section>
   )
 }
