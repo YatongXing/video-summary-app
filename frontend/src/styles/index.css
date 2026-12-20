@@ -1,0 +1,19 @@
+@import './tokens.css';
+@import './base.css';
+@import './forms.css';
+@import './layout.css';
+@import './tasks.css';
+@import './markdown.css';
+@import './modals.css';
+
+/* Stage badge shown while a task is actively running */
+.task-stage-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: var(--text-xs);
+  font-weight: 600;
+  color: var(--brand);
+  background: var(--brand-soft);
+}
