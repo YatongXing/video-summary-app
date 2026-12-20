@@ -18,29 +18,67 @@ ROOT = Path(__file__).resolve().parents[2]
 WORKER = """
 from email import policy
 from email.parser import BytesParser
-import hashlib
 import json
 import os
 import time
 from unittest.mock import patch
 
+from app import asr_adapter
+from app.dashscope_transport import CHAT_COMPLETIONS_PATH
+from app.model_selection import DEEPSEEK_MODEL, QWEN_MODEL
 from app.worker import main
-from test_qwen_adapter import MODEL as QWEN_MODEL, MockQwenTransport
-from test_deepseek_adapter import MockDeepSeekTransport
+import test_asr_adapter
+from test_asr_adapter import JOB, MockAsrTransport, Reply, UPLOAD_HOST
+from test_openai_compat_adapter import StreamReply, summary_stream
+
+test_asr_adapter.KEY = os.getenv('DASHSCOPE_API_KEY', 'sk-ws-synthetic-fixture')
 
 
-if os.getenv('DEEPSEEK_ENABLED') == 'true':
-    MockDeepSeekTransport.integration = True
-    with patch('app.deepseek_adapter.http.client.HTTPSConnection', MockDeepSeekTransport):
-        raise SystemExit(main())
-
-
-class SyntheticTransport(MockQwenTransport):
+class SyntheticTransport(MockAsrTransport):
     integration = True
-    expected_model = QWEN_MODEL
+    expected_model = DEEPSEEK_MODEL if os.getenv('DEEPSEEK_ENABLED') == 'true' else QWEN_MODEL
+
+    def request(self, method, path, body, headers):
+        if self.host == UPLOAD_HOST:
+            assert method == 'POST' and path == '/' and set(headers) == {'Content-Type', 'Content-Length'}
+            chunks = list(body)
+            assert len(chunks) > 2 and all(len(chunk) <= 65536 for chunk in chunks)
+            contents = b''.join(chunks)
+            assert int(headers['Content-Length']) == len(contents)
+            message = BytesParser(policy=policy.default).parsebytes(
+                ('Content-Type: ' + headers['Content-Type'] + '\\r\\n\\r\\n').encode() + contents)
+            parts = list(message.iter_parts())
+            fields = {part.get_param('name', header='Content-Disposition'): part.get_payload(decode=True).decode()
+                      for part in parts[:-1]}
+            assert fields['OSSAccessKeyId'] == 'synthetic-upload-id' and fields['Signature'] == 'synthetic-signature'
+            assert fields['x-oss-object-acl'] == 'private' and fields['x-oss-forbid-overwrite'] == 'true'
+            assert fields['success_action_status'] == '200'
+            assert parts[-1].get_param('name', header='Content-Disposition') == 'file'
+            audio = parts[-1].get_payload(decode=True)
+            assert parts[-1].get_content_type() == 'audio/mp4' and audio[4:8] == b'ftyp'
+            type(self).uploaded = 'oss://' + fields['key']
+            print('S312_TEMP_AUDIO_VALIDATED', flush=True)
+            self.reply = Reply({})
+            return
+        if method == 'POST' and path == CHAT_COMPLETIONS_PATH:
+            assert headers['Authorization'] == 'Bearer ' + test_asr_adapter.KEY
+            assert headers['Accept'] == 'text/event-stream'
+            assert 'X-DashScope-OssResourceResolve' not in headers
+            data = json.loads(body)
+            assert data['model'] == self.expected_model
+            assert data['stream'] is True and data['stream_options'] == {'include_usage': True}
+            self.reply = StreamReply(b''.join(summary_stream(model=self.expected_model)))
+            return
+        if method == 'GET' and path == '/api/v1/tasks/' + JOB and type(self).submissions == 2:
+            time.sleep(7)
+        super().request(method, path, body, headers)
+        if method == 'POST' and path == asr_adapter.ASR_PATH:
+            print(f'S312_MOCK_VALIDATED {type(self).submissions}', flush=True)
+        elif method == 'POST' and path == '/api/v1/tasks/' + JOB + '/cancel':
+            print('S312_ASR_CANCELLED', flush=True)
 
 
-with patch('app.deepseek_adapter.http.client.HTTPSConnection', SyntheticTransport):
+with patch('app.http_transport.http.client.HTTPSConnection', SyntheticTransport):
     raise SystemExit(main())
 """
 
@@ -123,14 +161,14 @@ def main():
         sample.write_bytes(video)
         fixtures = tmp/'fixtures'
         fixtures.mkdir()
-        for file in ('test_qwen_adapter.py', 'test_deepseek_adapter.py'):
+        for file in ('test_openai_compat_adapter.py', 'test_asr_adapter.py'):
             shutil.copyfile(ROOT/'backend/tests'/file, fixtures/file)
         (fixtures/'worker.py').write_text(WORKER, encoding='utf-8')
         run(['build', '--pull=false', '--network', 'none', '-t', fixture_image, '-f', '-', str(fixtures)],
-            stdin=f'FROM {args.worker_image}\nCOPY test_qwen_adapter.py test_deepseek_adapter.py worker.py /srv/\n')
+            stdin=f'FROM {args.worker_image}\nCOPY test_openai_compat_adapter.py test_asr_adapter.py worker.py /srv/\n')
         try:
             run(['run', '--rm', '--network', 'none', '--pull', 'never', fixture_image,
-                 'python', '-m', 'unittest', '-q', 'test_qwen_adapter', 'test_deepseek_adapter'])
+                 'python', '-m', 'unittest', '-q', 'test_openai_compat_adapter', 'test_asr_adapter'])
             with socket.socket() as listener:
                 listener.bind(('127.0.0.1', 0))
                 port = listener.getsockname()[1]

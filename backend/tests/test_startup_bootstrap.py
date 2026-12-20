@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from app import deployment, model_selection
-from app.qwen_adapter import QwenModelAdapter
+from app.openai_compat_adapter import OpenAICompatibleModelAdapter
 from app.worker import _configured_processor
 
 
@@ -86,7 +86,8 @@ class AutoModelModeTests(unittest.TestCase):
         ):
             with patch('app.pipeline.run_pipeline') as pipeline:
                 _configured_processor()(SimpleNamespace(task={'requested_model': 'qwen3.8-omni-flash'}))
-                self.assertIsInstance(pipeline.call_args.kwargs['adapter'], QwenModelAdapter)
+                self.assertIsInstance(pipeline.call_args.kwargs['adapter'], OpenAICompatibleModelAdapter)
+                self.assertEqual(pipeline.call_args.kwargs['adapter'].model_version, 'qwen3.8-omni-flash')
                 _configured_processor()(SimpleNamespace(task={'requested_model': 'deepseek-v4.1-flash'}))
                 self.assertEqual(pipeline.call_count, 2)
 

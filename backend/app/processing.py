@@ -22,7 +22,7 @@ from app.bilibili_evidence import (
     parse_subtitles,
     segments,
 )
-from app.dashscope_transport import valid_identifier as _tag
+from app.http_transport import valid_identifier as _tag
 from app.media import MAX_BYTES
 from app.media_exec import PreprocessError
 from app.model_adapter import (
@@ -441,13 +441,15 @@ def _stage_bilibili_text(
 
 def _stage_local_evidence(
     context, adapter, original, directory, key, timeout,
-    *, language="zh", note_style="detailed", extra_prompt="", policy_version="deepseek-first-track-aac-v2",
+    *, language="zh", note_style="detailed", extra_prompt="", policy_version="evidence-first-track-aac-v1",
 ):
-    from app.deepseek_adapter import MAX_FRAMES, MAX_FRAME_BYTES
+    from app.openai_compat_adapter import MAX_FRAMES, MAX_FRAME_BYTES
 
+    max_frames = getattr(adapter, "max_summary_images", MAX_FRAMES)
+    max_frame_bytes = getattr(adapter, "max_frame_bytes", MAX_FRAME_BYTES)
     download_original(key, original, lambda: _check(context))
-    prepared = prepare_media(original, directory, checkpoint=lambda: _check(context), max_frames=MAX_FRAMES)
-    if not prepared.frames or any(frame.path.stat().st_size > MAX_FRAME_BYTES for frame in prepared.frames):
+    prepared = prepare_media(original, directory, checkpoint=lambda: _check(context), max_frames=max_frames)
+    if not prepared.frames or any(frame.path.stat().st_size > max_frame_bytes for frame in prepared.frames):
         raise AdapterError("evidence_budget")
     frames = tuple(VisualEvidence(f.timestamp_seconds, _read_frame(context, f.path)) for f in prepared.frames)
     request = ModelRequest(
@@ -511,13 +513,8 @@ def _enrich_evidence(
     if (kind == AUDIO or (visual_bilibili and visual_audio is not None)) and not request.transcript:
         if not model_calls_enabled():
             raise AdapterError("unavailable")
-        # Use the modular ASR registry when a DashScope key is configured; preserve
-        # test-adapter fallback when unit tests inject a stub adapter without a key.
         api_key = os.getenv("DASHSCOPE_API_KEY", "").strip()
-        if requested_asr_model and api_key:
-            asr = build_asr_adapter(requested_asr_model, api_key)
-        else:
-            asr = adapter if evidence_adapter else build_asr_adapter(requested_asr_model, api_key)
+        asr = build_asr_adapter(requested_asr_model, api_key)
         audio = visual_audio if visual_bilibili else PreparedAudio(original, 0, request.duration_seconds, 0)
         url = asr.upload_audio(audio.path, lambda: _check(context))
         check = _deadline_checkpoint(context, time.monotonic() + ASR_SECONDS)
@@ -539,7 +536,7 @@ def _enrich_evidence(
             return replace(request, transcript=tuple(TranscriptSegment(*cue) for cue in cues))
     elif evidence_adapter and not text_only and not visual_bilibili and prepared.audio is not None:
         api_key = os.getenv("DASHSCOPE_API_KEY", "").strip()
-        asr = build_asr_adapter(requested_asr_model, api_key) if (requested_asr_model and api_key) else adapter
+        asr = build_asr_adapter(requested_asr_model, api_key)
         url = asr.upload_audio(prepared.audio.path, lambda: _check(context))
         asr_check = _deadline_checkpoint(context, time.monotonic() + ASR_SECONDS)
         transcript = asr.transcribe(url, prepared.audio, prepared.duration_seconds, asr_check, phase)
@@ -629,11 +626,7 @@ def _validate_and_record(context, request, response) -> ModelResponse:
 def _prepare_and_analyze(context, adapter, language="zh") -> ModelResponse:
     """One adapter attempt; never invokes complete or automatically retries."""
     maintenance.ensure_open()
-    from app.deepseek_adapter import DeepSeekModelAdapter
-    from app.qwen_adapter import QwenModelAdapter
-
-    qwen = isinstance(adapter, QwenModelAdapter)
-    evidence_adapter = isinstance(adapter, (QwenModelAdapter, DeepSeekModelAdapter))
+    evidence_adapter = bool(getattr(adapter, "uses_evidence_pipeline", False))
     try:
         _check(context)
         original_asset, subtitle_asset, task = _load_attempt_sources(context)
@@ -668,7 +661,7 @@ def _prepare_and_analyze(context, adapter, language="zh") -> ModelResponse:
                 request, policy_version, visual_audio, prepared = _stage_local_evidence(
                     context, adapter, original, directory, key, timeout,
                     language=output_language, note_style=note_style, extra_prompt=extra_prompt,
-                    policy_version="qwen-first-track-aac-v1" if qwen else "deepseek-first-track-aac-v2",
+                    policy_version=getattr(adapter, "policy_version", "evidence-first-track-aac-v1"),
                 )
             else:
                 request, policy_version, visual_audio, prepared = _stage_offline_evidence(

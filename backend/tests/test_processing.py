@@ -185,11 +185,14 @@ def test_call_records_actual_returned_model_and_adapter_versions(bridge):
 
 @pytest.mark.parametrize('lost_phase', [None, 'ASR_SUBMITTING'])
 def test_unconfirmed_request_cleans_workspace_and_preserves_only_asr_uncertainty(bridge, monkeypatch, lost_phase):
-    from app import deepseek_adapter
+    from types import SimpleNamespace
+    from app import asr_adapter, http_transport, model_selection
 
     db, context, uid, root, calls = bridge
     db.execute("UPDATE tasks SET requested_model='deepseek-v4.1-flash' WHERE id=%s", (context.id,))
-    adapter = deepseek_adapter.DeepSeekModelAdapter('sk-ws-synthetic-test')
+    monkeypatch.setenv('DASHSCOPE_API_KEY', 'sk-ws-synthetic-test')
+    adapter = model_selection.build_adapter('deepseek-v4.1-flash')
+    asr = asr_adapter.DashScopeFileTransAsrAdapter('sk-ws-synthetic-test')
     model_calls = []
 
     def upload(path, checkpoint):
@@ -200,16 +203,17 @@ def test_unconfirmed_request_cleans_workspace_and_preserves_only_asr_uncertainty
             raise AdapterError('timeout')
         return 'oss://dashscope-instant/fixture/audio.m4a'
 
-    def lost_response(*args):
+    def lost_response(*args, **kwargs):
         model_calls.append(args[1:3])
         raise AdapterError('timeout')
 
-    monkeypatch.setattr(adapter, 'upload_audio', upload)
-    monkeypatch.setattr(deepseek_adapter, '_json_request', lost_response)
+    monkeypatch.setattr(asr, 'upload_audio', upload)
+    monkeypatch.setattr(asr_adapter, 'build_asr_adapter', lambda *_: asr)
+    monkeypatch.setattr(http_transport, 'json_request', lost_response)
     with pytest.raises(AdapterError) as failure:
         processing.prepare_and_analyze(context, adapter)
     assert failure.value.kind == 'timeout'
-    assert model_calls == ([('POST', deepseek_adapter.ASR_PATH)] if lost_phase else [])
+    assert model_calls == ([('POST', asr_adapter.ASR_PATH)] if lost_phase else [])
     assert db.execute("SELECT status,deepseek_phase FROM model_calls").fetchone() == ('FAILED', lost_phase)
     assert db.execute("SELECT status,failure_category FROM tasks").fetchone() == ('FAILED', 'EXTERNAL_TIMEOUT')
     assert db.execute("SELECT count(*) FROM task_results").fetchone() == (0,)
@@ -218,12 +222,14 @@ def test_unconfirmed_request_cleans_workspace_and_preserves_only_asr_uncertainty
 
 
 def test_qwen_local_video_uses_prepared_frames_and_asr(bridge, monkeypatch):
-    from app import qwen_adapter
+    from types import SimpleNamespace
+    from app import asr_adapter, model_selection
     from app.model_adapter import ModelResponse, TokenUsage, TranscriptSegment
 
     db, context, uid, root, calls = bridge
     db.execute('UPDATE tasks SET duration_seconds=1.0 WHERE id=%s', (context.id,))
-    adapter = qwen_adapter.QwenModelAdapter('sk-ws-synthetic-test')
+    monkeypatch.setenv('DASHSCOPE_API_KEY', 'sk-ws-synthetic-test')
+    adapter = model_selection.build_adapter('qwen3.8-omni-flash')
     seen = {}
 
     def upload_audio(path, checkpoint):
@@ -250,8 +256,7 @@ def test_qwen_local_video_uses_prepared_frames_and_asr(bridge, monkeypatch):
         return ModelResponse(candidate, (), 'req-qwen-evidence', TokenUsage(10, 5),
                              adapter.model_version, adapter.adapter_version, {'zh': candidate})
 
-    monkeypatch.setattr(adapter, 'upload_audio', upload_audio)
-    monkeypatch.setattr(adapter, 'transcribe', transcribe)
+    monkeypatch.setattr(asr_adapter, 'build_asr_adapter', lambda *_: SimpleNamespace(upload_audio=upload_audio, transcribe=transcribe))
     monkeypatch.setattr(adapter, 'analyze', analyze)
     response = processing.prepare_and_analyze(context, adapter)
     assert seen == {
@@ -263,13 +268,13 @@ def test_qwen_local_video_uses_prepared_frames_and_asr(bridge, monkeypatch):
     }
     assert response.request_id == 'req-qwen-evidence'
     assert db.execute('SELECT status,policy_version,deepseek_phase FROM model_calls').fetchone() == (
-        'SUCCEEDED', 'qwen-first-track-aac-v1', 'FINISHED')
+        'SUCCEEDED', 'evidence-first-track-aac-v1', 'FINISHED')
     assert db.execute("SELECT count(*) FROM media_assets WHERE asset_kind IN ('QWEN_TRANSFER','ASR_AUDIO_TRANSFER')").fetchone() == (0,)
     assert not list(root.iterdir())
 
 
 def test_qwen_bilibili_visual_uses_two_stage_visual_facts(bridge, monkeypatch):
-    from app import bilibili_visual, pipeline, qwen_adapter
+    from app import bilibili_visual, model_selection, pipeline
     from app.model_adapter import ModelResponse, TokenUsage, VisualEvidence
 
     db, context, _, root, _ = bridge
@@ -277,7 +282,8 @@ def test_qwen_bilibili_visual_uses_two_stage_visual_facts(bridge, monkeypatch):
         "UPDATE tasks SET input_kind='BILIBILI', bilibili_evidence='FULL_MEDIA', duration_seconds=60.0 WHERE id=%s",
         (context.id,),
     )
-    processor = qwen_adapter.QwenModelAdapter('sk-ws-synthetic-test')
+    monkeypatch.setenv('DASHSCOPE_API_KEY', 'sk-ws-synthetic-test')
+    processor = model_selection.build_adapter('qwen3.8-omni-flash')
     sheets = tuple(
         VisualEvidence(i * 6.0, b'JPEG' * 500, sampled_seconds=(i * 6,))
         for i in range(13)
@@ -308,9 +314,10 @@ def test_qwen_bilibili_visual_uses_two_stage_visual_facts(bridge, monkeypatch):
 
 @pytest.mark.parametrize('interruption', ('cancel', 'lease_expired', 'maintenance'))
 def test_deepseek_pending_response_does_not_publish_or_resend(bridge, monkeypatch, interruption):
-    from app import deepseek_adapter, maintenance, pipeline
+    from types import SimpleNamespace
+    from app import asr_adapter, http_transport, maintenance, model_selection, pipeline
     from app.model_adapter import TranscriptSegment
-    from test_deepseek_adapter import DelayedChatGateway, KEY
+    from test_openai_compat_adapter import DelayedChatGateway, KEY
 
     db, context, owner, _, _ = bridge
     db.execute("UPDATE tasks SET requested_model='deepseek-v4.1-flash' WHERE id=%s", (context.id,))
@@ -324,12 +331,19 @@ def test_deepseek_pending_response_does_not_publish_or_resend(bridge, monkeypatc
         monkeypatch.setenv('MAINTENANCE_GATE_REQUIRED', 'true')
         assert maintenance.ready()
 
-    processor = deepseek_adapter.DeepSeekModelAdapter(KEY)
-    monkeypatch.setattr(processor, 'upload_audio', lambda *_: 'oss://fixture/audio.m4a')
-    monkeypatch.setattr(processor, 'transcribe', lambda *_: (TranscriptSegment(.1, .5, 'Fixture'),))
+    monkeypatch.setenv('DASHSCOPE_API_KEY', KEY)
+    processor = model_selection.build_adapter('deepseek-v4.1-flash')
+    monkeypatch.setattr(
+        asr_adapter,
+        'build_asr_adapter',
+        lambda *_: SimpleNamespace(
+            upload_audio=lambda *_: 'oss://fixture/audio.m4a',
+            transcribe=lambda *_: (TranscriptSegment(.1, .5, 'Fixture'),),
+        ),
+    )
 
     with DelayedChatGateway(3) as gateway, patch.object(
-            deepseek_adapter.http.client, 'HTTPSConnection', gateway.connection):
+            http_transport.http.client, 'HTTPSConnection', gateway.connection):
         def interrupt():
             assert gateway.submitted.wait(3)
             if interruption == 'cancel':
@@ -362,19 +376,27 @@ def test_deepseek_pending_response_does_not_publish_or_resend(bridge, monkeypatc
 
 
 def test_deepseek_summary_timeout_uses_worker_setting_and_does_not_resend(bridge, monkeypatch):
-    from app import deepseek_adapter, pipeline
+    from types import SimpleNamespace
+    from app import asr_adapter, http_transport, model_selection, pipeline
     from app.model_adapter import TranscriptSegment
-    from test_deepseek_adapter import DelayedChatGateway, KEY
+    from test_openai_compat_adapter import DelayedChatGateway, KEY
 
     db, context, _, _, _ = bridge
     db.execute("UPDATE tasks SET requested_model='deepseek-v4.1-flash' WHERE id=%s", (context.id,))
     monkeypatch.setenv('DEEPSEEK_SUMMARY_TIMEOUT_SECONDS', '1')
-    processor = deepseek_adapter.DeepSeekModelAdapter(KEY)
-    monkeypatch.setattr(processor, 'upload_audio', lambda *_: 'oss://fixture/audio.m4a')
-    monkeypatch.setattr(processor, 'transcribe', lambda *_: (TranscriptSegment(.1, .5, 'Fixture'),))
+    monkeypatch.setenv('DASHSCOPE_API_KEY', KEY)
+    processor = model_selection.build_adapter('deepseek-v4.1-flash')
+    monkeypatch.setattr(
+        asr_adapter,
+        'build_asr_adapter',
+        lambda *_: SimpleNamespace(
+            upload_audio=lambda *_: 'oss://fixture/audio.m4a',
+            transcribe=lambda *_: (TranscriptSegment(.1, .5, 'Fixture'),),
+        ),
+    )
 
     with DelayedChatGateway(3) as gateway, patch.object(
-            deepseek_adapter.http.client, 'HTTPSConnection', gateway.connection):
+            http_transport.http.client, 'HTTPSConnection', gateway.connection):
         with pytest.raises(AdapterError) as error:
             pipeline.run_pipeline(context, processor)
         assert error.value.kind == 'timeout'
@@ -390,12 +412,14 @@ def test_deepseek_summary_timeout_uses_worker_setting_and_does_not_resend(bridge
 @pytest.mark.parametrize('ending', ('complete', 'midstream_eof', 'missing_done'))
 def test_deepseek_stream_publishes_only_after_complete_response(bridge, monkeypatch, duration, ending):
     from dataclasses import replace
+    from types import SimpleNamespace
 
-    from app import deepseek_adapter, pipeline
+    from app import asr_adapter, http_transport, model_selection, pipeline
     from app.model_adapter import TranscriptSegment
-    from test_deepseek_adapter import DelayedChatGateway, KEY, summary_stream
+    from test_openai_compat_adapter import DelayedChatGateway, KEY, summary_stream
 
     monkeypatch.setenv('DEEPSEEK_ENABLED', 'true')
+    monkeypatch.setenv('DASHSCOPE_API_KEY', KEY)
     db, context, owner, _, _ = bridge
     db.execute("UPDATE tasks SET requested_model='deepseek-v4.1-flash', duration_seconds=%s WHERE id=%s",
                (duration, context.id))
@@ -405,16 +429,22 @@ def test_deepseek_stream_publishes_only_after_complete_response(bridge, monkeypa
         return replace(prepare_media(*args, **kwargs), duration_seconds=duration)
 
     monkeypatch.setattr(processing, 'prepare_media', prepare_fixture)
-    processor = deepseek_adapter.DeepSeekModelAdapter(KEY)
-    monkeypatch.setattr(processor, 'upload_audio', lambda *_: 'oss://fixture/audio.m4a')
-    monkeypatch.setattr(processor, 'transcribe', lambda *_: (TranscriptSegment(.1, .5, 'Fixture'),))
+    processor = model_selection.build_adapter('deepseek-v4.1-flash')
+    monkeypatch.setattr(
+        asr_adapter,
+        'build_asr_adapter',
+        lambda *_: SimpleNamespace(
+            upload_audio=lambda *_: 'oss://fixture/audio.m4a',
+            transcribe=lambda *_: (TranscriptSegment(.1, .5, 'Fixture'),),
+        ),
+    )
 
     complete = ending == 'complete'
     parts = summary_stream(done=complete)
     if ending == 'midstream_eof':
         parts = parts[:2]
     with DelayedChatGateway(0, stream_parts=parts) as gateway, patch.object(
-            deepseek_adapter.http.client, 'HTTPSConnection', gateway.connection):
+            http_transport.http.client, 'HTTPSConnection', gateway.connection):
         if complete:
             pipeline.run_pipeline(context, processor)
         else:
@@ -439,39 +469,44 @@ def test_deepseek_stream_publishes_only_after_complete_response(bridge, monkeypa
 
 @pytest.mark.parametrize('outcome', ('no_words', 'service_failure', 'truncated'))
 def test_deepseek_asr_and_summary_outcomes_at_publication(bridge, monkeypatch, outcome):
-    from app import deepseek_adapter, pipeline
-    from test_deepseek_adapter import AUDIO_URL, JOB, KEY, visual_candidates
+    from app import asr_adapter, http_transport, model_selection, openai_compat_adapter, pipeline
+    from app.dashscope_transport import CHAT_COMPLETIONS_PATH
+    from test_asr_adapter import AUDIO_URL, JOB
+    from test_openai_compat_adapter import KEY, visual_candidates
 
     db, context, _, root, _ = bridge
     db.execute("UPDATE tasks SET requested_model='deepseek-v4.1-flash', duration_seconds=1 WHERE id=%s", (context.id,))
-    processor = deepseek_adapter.DeepSeekModelAdapter(KEY)
-    monkeypatch.setattr(processor, 'upload_audio', lambda *_: AUDIO_URL)
+    monkeypatch.setenv('DASHSCOPE_API_KEY', KEY)
+    processor = model_selection.build_adapter('deepseek-v4.1-flash')
+    asr = asr_adapter.DashScopeFileTransAsrAdapter(KEY)
+    monkeypatch.setattr(asr, 'upload_audio', lambda *_: AUDIO_URL)
+    monkeypatch.setattr(asr_adapter, 'build_asr_adapter', lambda *_: asr)
     requests = []
 
-    def reply(host, method, path, headers, body, checkpoint, *, summary_deadline=None):
+    def reply(host, method, path, headers, body, checkpoint, *, scheme='https', port=None, summary_deadline=None):
         checkpoint()
-        requests.append((method,path))
-        if path == deepseek_adapter.ASR_PATH:
+        requests.append((method, path))
+        if path == asr_adapter.ASR_PATH:
             return {'output': {'task_id': JOB, 'task_status': 'PENDING'}}
         if method == 'GET':
             return {'output': {'task_id': JOB, 'task_status': 'FAILED',
                                'code': 'InternalError' if outcome == 'service_failure'
                                else 'ASR_RESPONSE_HAVE_NO_WORDS'}}
-        assert path == deepseek_adapter.CHAT_PATH
+        assert path == CHAT_COMPLETIONS_PATH
         assert json.loads(json.loads(body)['messages'][1]['content'][0]['text'])['transcript'] == []
         return {'id': 'fixture-summary', 'model': 'deepseek-v4.1-flash',
                 'choices': [{'finish_reason': 'length' if outcome == 'truncated' else 'stop',
                              'message': {'content': visual_candidates()['zh']['markdown']}}],
                 'usage': {'prompt_tokens': 10, 'completion_tokens': 8192}}
 
-    monkeypatch.setattr(deepseek_adapter, '_json_request', reply)
+    monkeypatch.setattr(http_transport, 'json_request', reply)
     if outcome == 'no_words':
         pipeline.run_pipeline(context, processor)
         results = db.execute('SELECT language,export_document FROM task_results ORDER BY language').fetchall()
         assert len(results) == 1
         language, doc = results[0]
         assert language == 'zh' and doc['schema_version'] == '2.0'
-        assert deepseek_adapter.NO_SPEECH_NOTE[language] in doc['markdown']
+        assert openai_compat_adapter.NO_SPEECH_NOTE[language] in doc['markdown']
         assert db.execute('SELECT status FROM tasks WHERE id=%s', (context.id,)).fetchone() == ('SUCCEEDED',)
         assert db.execute('SELECT credits_available FROM users').fetchone() == (0,)
     else:
@@ -484,22 +519,30 @@ def test_deepseek_asr_and_summary_outcomes_at_publication(bridge, monkeypatch, o
         if outcome == 'truncated':
             assert db.execute('SELECT status,request_id,input_tokens,output_tokens FROM model_calls').fetchone() == (
                 'FAILED', 'fixture-summary', 10, 8192)
-    expected = [('POST', deepseek_adapter.ASR_PATH), ('GET', '/api/v1/tasks/'+JOB)]
+    expected = [('POST', asr_adapter.ASR_PATH), ('GET', '/api/v1/tasks/'+JOB)]
     if outcome != 'service_failure':
-        expected.append(('POST', deepseek_adapter.CHAT_PATH))
+        expected.append(('POST', CHAT_COMPLETIONS_PATH))
     assert requests == expected
     assert not list(root.iterdir())
 
 
 def test_qwen_local_video_without_speech_attaches_embedded_subtitles_without_polluting_model_request(bridge, monkeypatch):
-    from app import qwen_adapter
+    from types import SimpleNamespace
+    from app import asr_adapter, model_selection
     from app.model_adapter import TranscriptSegment
 
     db, context, _, root, _ = bridge
     db.execute("UPDATE tasks SET duration_seconds=10 WHERE id=%s", (context.id,))
-    processor = qwen_adapter.QwenModelAdapter('sk-ws-synthetic-fixture')
-    monkeypatch.setattr(processor, 'upload_audio', lambda *_: 'oss://dashscope-instant/fixture/audio.m4a')
-    monkeypatch.setattr(processor, 'transcribe', lambda *_: ())
+    monkeypatch.setenv('DASHSCOPE_API_KEY', 'sk-ws-synthetic-fixture')
+    processor = model_selection.build_adapter('qwen3.8-omni-flash')
+    monkeypatch.setattr(
+        asr_adapter,
+        'build_asr_adapter',
+        lambda *_: SimpleNamespace(
+            upload_audio=lambda *_: 'oss://dashscope-instant/fixture/audio.m4a',
+            transcribe=lambda *_: (),
+        ),
+    )
     extracted = (TranscriptSegment(1.0, 3.0, 'Embedded subtitle cue'),)
     monkeypatch.setattr(processing, 'extract_embedded_subtitles', lambda *args, **kwargs: extracted)
     seen = {}
@@ -521,7 +564,8 @@ def test_qwen_local_video_without_speech_attaches_embedded_subtitles_without_pol
 
 @pytest.mark.parametrize('evidence', ('PLATFORM_SUBTITLES', 'AUDIO_ONLY', 'FULL_MEDIA'))
 def test_bilibili_paths_propagate_note_preferences(bridge, monkeypatch, evidence):
-    from app import bilibili_visual, deepseek_adapter, pipeline, qwen_adapter
+    from types import SimpleNamespace
+    from app import asr_adapter, bilibili_visual, model_selection, pipeline
     from app.model_adapter import ModelResponse, TokenUsage, TranscriptSegment, VisualEvidence
 
     db, context, _, root, _ = bridge
@@ -530,7 +574,8 @@ def test_bilibili_paths_propagate_note_preferences(bridge, monkeypatch, evidence
         "note_style='tutorial', extra_prompt='Keep exact formulas' WHERE id=%s",
         (evidence, context.id),
     )
-    processor = qwen_adapter.QwenModelAdapter('sk-ws-synthetic-fixture')
+    monkeypatch.setenv('DASHSCOPE_API_KEY', 'sk-ws-synthetic-fixture')
+    processor = model_selection.build_adapter('qwen3.8-omni-flash')
     seen = {}
 
     if evidence == 'PLATFORM_SUBTITLES':
@@ -547,11 +592,13 @@ def test_bilibili_paths_propagate_note_preferences(bridge, monkeypatch, evidence
             'download_original',
             lambda key, path, checkpoint, inline_limit=None: path.write_bytes(b'audio'),
         )
-        monkeypatch.setattr(deepseek_adapter.DeepSeekModelAdapter, 'upload_audio', lambda *_: 'oss://fixture/a.m4a')
         monkeypatch.setattr(
-            deepseek_adapter.DeepSeekModelAdapter,
-            'transcribe',
-            lambda *_: (TranscriptSegment(0.5, 2.0, 'ASR cue'),),
+            asr_adapter,
+            'build_asr_adapter',
+            lambda *_: SimpleNamespace(
+                upload_audio=lambda *_: 'oss://fixture/a.m4a',
+                transcribe=lambda *_: (TranscriptSegment(0.5, 2.0, 'ASR cue'),),
+            ),
         )
         monkeypatch.setenv('MODEL_CALLS_ENABLED', 'true')
         monkeypatch.setenv('DASHSCOPE_API_KEY', 'sk-ws-synthetic-fixture')

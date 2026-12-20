@@ -102,7 +102,17 @@ class AdapterError(Exception):
 class ModelAdapter(Protocol):
     model_version: str
     adapter_version: str
-    def analyze(self, request: ModelRequest, checkpoint: Callable[[], bool] | None = None) -> ModelResponse: ...
+    prompt_version: str
+    policy_version: str
+    uses_evidence_pipeline: bool
+    def analyze(
+        self,
+        request: ModelRequest,
+        checkpoint: Callable[[], bool] | None = None,
+        phase: Callable[..., None] | None = None,
+        *,
+        deadline: float | None = None,
+    ) -> ModelResponse: ...
 
 def _time(value, duration):
     return isinstance(value, (int,float)) and not isinstance(value,bool) and math.isfinite(value) and 0 <= value <= duration
@@ -143,13 +153,17 @@ class FakeModelAdapter:
     """Explicit offline test double; synthetic content says nothing about model quality."""
     model_version='offline-fake-v1'
     adapter_version='evidence-adapter-v1'
+    prompt_version='summary-v1'
+    policy_version='offline-evidence-v1'
+    uses_evidence_pipeline=False
     def __init__(self,error_kind=None): self.error_kind=error_kind
-    def analyze(self,request,checkpoint=None):
+    def analyze(self,request,checkpoint=None,phase=None,*,deadline=None):
         if not isinstance(request,ModelRequest) or not _time(request.duration_seconds,7200) or request.duration_seconds<=0 or not request.frames or request.language not in ('zh','en'):
             raise AdapterError('input')
         if not math.isfinite(request.timeout_seconds) or request.timeout_seconds<=0: raise AdapterError('input')
         hasher=hashlib.sha256(); observations=[]; previous=-1
-        deadline=time.monotonic()+request.timeout_seconds
+        if deadline is None:
+            deadline=time.monotonic()+request.timeout_seconds
         def check():
             if time.monotonic()>deadline:raise AdapterError('timeout')
             if checkpoint is not None and checkpoint() is False: raise AdapterError('cancelled')

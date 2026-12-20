@@ -10,7 +10,7 @@ from urllib.parse import urlencode, urlsplit
 from uuid import uuid4
 from xml.etree import ElementTree
 
-from app.dashscope_transport import read_bounded_json
+from app.http_transport import read_bounded_json
 from app.model_adapter import AdapterError
 
 
