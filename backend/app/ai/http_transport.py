@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from concurrent.futures import Future, wait
 import http.client
+import ipaddress
 import json
 import re
 import socket
@@ -14,8 +15,9 @@ from urllib.parse import urlsplit
 from app.ai.contracts import AdapterError, TokenUsage, validate_usage
 from app.ai.prompts import VALID_LANGUAGES, VALID_NOTE_STYLES
 from app.ai.result_contract import OutputError, sanitize_note_markdown
+from app.core.config import get_settings
 
-ID_PATTERN = r"[A-Za-z0-9_.:-]{1,128}"
+ID_PATTERN = r"[A-Za-z0-9_.:/-]{1,128}"
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 MAX_STREAM_BYTES = 8 * 1024 * 1024
 SUMMARY_CHECK_INTERVAL = 1.0
@@ -50,6 +52,57 @@ def parse_base_url(base_url: str) -> tuple[str, str, int | None, str]:
     ):
         raise ValueError("Invalid base URL")
     return parsed.scheme, parsed.hostname, port, parsed.path.rstrip("/")
+
+
+def _is_disallowed_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        return _is_disallowed_ip(ip_obj.ipv4_mapped)
+    return (
+        ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+        or ip_obj.is_unspecified
+    )
+
+
+def validate_outbound_url(base_url: str, *, allow_private: bool | None = None) -> tuple[str, str, int | None, str]:
+    """Validate base URL syntax and reject private/loopback/reserved targets unless explicitly allowed."""
+    scheme, host, port, base_path = parse_base_url(base_url)
+    effective_allow_private = get_settings().allow_private_model_urls if allow_private is None else allow_private
+    if effective_allow_private:
+        return scheme, host, port, base_path
+
+    # Check literal IP first.
+    try:
+        ip_literal = ipaddress.ip_address(host)
+    except ValueError:
+        ip_literal = None
+    if ip_literal is not None:
+        if _is_disallowed_ip(ip_literal):
+            raise ValueError("Private or loopback API addresses are not allowed")
+        return scheme, host, port, base_path
+
+    if host.lower() in ("localhost", "localhost.localdomain"):
+        raise ValueError("Private or loopback API addresses are not allowed")
+
+    lookup_port = port if port is not None else (443 if scheme == "https" else 80)
+    try:
+        infos = socket.getaddrinfo(host, lookup_port, type=socket.SOCK_STREAM)
+    except OSError:
+        raise ValueError("Unable to resolve API hostname") from None
+    if not infos:
+        raise ValueError("Unable to resolve API hostname")
+    for info in infos:
+        addr = info[4][0]
+        try:
+            ip_obj = ipaddress.ip_address(addr)
+        except ValueError:
+            raise ValueError("Invalid resolved IP address") from None
+        if _is_disallowed_ip(ip_obj):
+            raise ValueError("API hostname resolves to a private or loopback address")
+    return scheme, host, port, base_path
 
 
 def open_connection(scheme: str, host: str, port: int | None, *, timeout: float = 8.0):

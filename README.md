@@ -6,14 +6,14 @@
 
 - **完全无状态 & 精简部署**：仅包含 `db`（PostgreSQL 17）、`object-store`（任意 S3 兼容存储，默认 RustFS）、`api`（FastAPI）、`worker`（多槽并发 + 并行音画提取与视觉分批调用）、`web`（Nginx 静态托管 + gzip + 流式上传反代）5 个服务，API 与 Worker 间零共享磁盘卷。
 - **模块化后端分层**（`backend/app/`）：
-  - `core/`：12-factor 统一配置、连接池、迁移器、通用 S3 客户端、统一错误与安全工具
+  - `core/`：12-factor 统一配置、连接池、迁移器、通用 S3 客户端、API Key 加密（`secrets.py`）、统一错误与安全工具
   - `media/`：多格式安全白名单、极速 `ffprobe` 校验、单次 FFmpeg 抽帧/拼图/音频统一管线
   - `sources/`：可插拔 `SourceProvider` 注册表 + SSRF 防护 URL/IP 校验（内置 `bilibili.py`）
-  - `ai/`：模型与 ASR 协议及注册表、OpenAI 兼容适配器、并发视觉批处理、Markdown 契约校验
-  - `services/`：认证/多账号、账户、配额、导入、任务、结果与纯 DB+S3 清理服务
-  - `worker/`：基于 `FOR UPDATE SKIP LOCKED` 的并发队列与并行执行管线
-  - `api/`：薄 HTTP 路由层（`/inputs/upload`、`/inputs/url`、`/tasks`、`/auth`、`/account`、`/admin`、`/config/public`、`/health`）
-- **模块化前端**（`frontend/src/`）：React 19 + TypeScript + Vite，按 `types/`、`api/`、`i18n/`、`styles/`、`hooks/`、`utils/`、`components/` 组织，支持 4 套主题与中英文界面。
+  - `ai/`：模型与 ASR 协议及注册表、OpenAI 兼容适配器（视频 `/chat/completions` 与 ASR `/audio/transcriptions` 长音频自动切片）、并发视觉批处理、Markdown 契约校验
+  - `services/`：认证/多账号、账户、动态模型供应商管理（`model_provider_service.py`）、配额、导入、任务、结果与纯 DB+S3 清理服务
+  - `worker/`：基于 `FOR UPDATE SKIP LOCKED` 的并发队列、按任务动态解析模型适配器与并行执行管线
+  - `api/`：薄 HTTP 路由层（`/inputs/upload`、`/inputs/url`、`/models`、`/tasks`、`/auth`、`/account`、`/admin`、`/config/public`、`/health`）
+- **模块化前端**（`frontend/src/`）：React 19 + TypeScript + Vite，按 `types/`、`api/`、`i18n/`、`styles/`、`hooks/`、`utils/`、`components/` 组织，提供独立全页左右双栏「模型管理」界面，支持 4 套主题与中英文界面。
 
 ## 快速开始
 

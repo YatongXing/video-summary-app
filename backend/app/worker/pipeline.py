@@ -33,7 +33,7 @@ from app.core.config import get_settings
 from app.media.exec import PreprocessError
 from app.media.pipeline import PreparedAudio, prepare_audio_only, prepare_media
 from app.media.subtitles import extract_embedded_subtitles, normalize_segments
-from app.services import result_service
+from app.services import model_provider_service, result_service
 from app.sources.base import AUDIO_ONLY, FULL_MEDIA, PLATFORM_SUBTITLES, ParsedSource, SourceError
 from app.sources.registry import get_provider
 
@@ -172,12 +172,9 @@ def _ensure_model_call(context, adapter, prompt_version: str, policy_version: st
     context.fenced_write(write)
 
 
-def _run_asr(context, adapter, audio: PreparedAudio, duration: float, requested_asr_model: str | None) -> tuple[TranscriptSegment, ...]:
-    settings = get_settings()
-    if not model_calls_enabled() or not settings.dashscope_api_key:
-        raise AdapterError("unavailable")
+def _run_asr(context, adapter, audio: PreparedAudio, duration: float, task: dict) -> tuple[TranscriptSegment, ...]:
     _ensure_model_call(context, adapter, adapter.prompt_version, "asr-transcription-v1")
-    asr = build_asr_adapter(requested_asr_model, settings.dashscope_api_key)
+    asr = model_provider_service.build_task_asr_adapter(task)
     url = asr.upload_audio(audio.path, lambda: _check(context))
     check = _deadline_checkpoint(context, time.monotonic() + ASR_SECONDS)
     transcribed = asr.transcribe(url, audio, duration, check, lambda p, j=None: _record_phase(context, p, j))
@@ -284,7 +281,7 @@ def _prepare_evidence(context, adapter, task: dict, original_asset: dict | None,
                 audio, silent, _ = prepare_audio_only(media_path, work_dir, compressed=True, checkpoint=lambda: _check(context))
                 if silent or audio is None:
                     raise AdapterError("no_speech")
-                transcript_segs = _run_asr(context, adapter, audio, duration, task.get("requested_asr_model"))
+                transcript_segs = _run_asr(context, adapter, audio, duration, task)
                 if not transcript_segs:
                     raise AdapterError("no_speech")
         policy_version = "audio-only-transcript-v1"
@@ -319,7 +316,7 @@ def _prepare_evidence(context, adapter, task: dict, original_asset: dict | None,
                 if silent or audio is None:
                     return ()
                 context.set_stage("TRANSCRIBING")
-                return _run_asr(context, adapter, audio, duration, task.get("requested_asr_model"))
+                return _run_asr(context, adapter, audio, duration, task)
 
             with ThreadPoolExecutor(max_workers=2) as pool:
                 vis_future = pool.submit(do_visual)

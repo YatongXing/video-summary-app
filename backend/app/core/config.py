@@ -119,6 +119,8 @@ class Settings:
     available_asr_models_raw: str
     model_adapter_timeout_seconds: float
     summary_timeout_seconds: int
+    model_secret_encryption_key: str
+    allow_private_model_urls: bool
 
 
 def load_settings() -> Settings:
@@ -204,6 +206,8 @@ def load_settings() -> Settings:
             minimum=1,
             maximum=3600,
         ),
+        model_secret_encryption_key=os.getenv("MODEL_SECRET_ENCRYPTION_KEY", "").strip(),
+        allow_private_model_urls=_bool_env("ALLOW_PRIVATE_MODEL_URLS", False),
     )
 
 

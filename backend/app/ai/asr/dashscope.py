@@ -127,11 +127,26 @@ def _has_no_words(reply: dict, output: dict) -> bool:
 
 
 class DashScopeFileTransAsrAdapter:
-    def __init__(self, api_key: str, *, model_version: str = DEFAULT_ASR_MODEL, host: str | None = None):
+    def __init__(
+        self,
+        api_key: str,
+        *,
+        model_version: str = DEFAULT_ASR_MODEL,
+        host: str | None = None,
+        base_url: str | None = None,
+    ):
         if not isinstance(model_version, str) or not ASR_MODEL_ID_PATTERN.fullmatch(model_version):
             raise ValueError(f"Invalid ASR model ID: {model_version!r}")
         self.model_version = model_version
-        self._host = host if host is not None else default_dashscope_host()
+        self._scheme = "https"
+        self._port: int | None = None
+        if base_url:
+            scheme, parsed_host, port, _ = parse_base_url(base_url)
+            self._scheme = scheme
+            self._host = parsed_host
+            self._port = port
+        else:
+            self._host = host if host is not None else default_dashscope_host()
         self._headers = {"Authorization": "Bearer " + api_key, "Content-Type": "application/json"}
 
     def _api(self, method: str, path: str, checkpoint, body=None, *, temporary_audio: bool = False):
@@ -145,6 +160,8 @@ class DashScopeFileTransAsrAdapter:
             headers,
             None if body is None else encode_json_payload(body),
             checkpoint,
+            scheme=self._scheme,
+            port=self._port,
             timeout=ASR_HTTP_TIMEOUT,
         )
 

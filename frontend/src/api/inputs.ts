@@ -8,8 +8,10 @@ export function uploadLocalVideo(
   params: {
     csrfToken: string
     model: string
+    modelProviderId?: string
     defaultModel: string
     asrModel: string
+    asrProviderId?: string
     defaultAsrModel: string
     outputLanguage: NoteLanguage
     noteStyle: NoteStyle
@@ -29,8 +31,10 @@ export function uploadLocalVideo(
     request.setRequestHeader('X-Note-Language', params.outputLanguage)
     request.setRequestHeader('X-Note-Style', params.noteStyle)
     if (params.extraPrompt) request.setRequestHeader('X-Note-Extra-Prompt', encodeURIComponent(params.extraPrompt))
-    if (params.model !== params.defaultModel) request.setRequestHeader('X-Video-Model', params.model)
-    if (params.asrModel !== params.defaultAsrModel) request.setRequestHeader('X-ASR-Model', params.asrModel)
+    if (params.model) request.setRequestHeader('X-Video-Model', params.model)
+    if (params.modelProviderId) request.setRequestHeader('X-Video-Model-Provider', params.modelProviderId)
+    if (params.asrModel) request.setRequestHeader('X-ASR-Model', params.asrModel)
+    if (params.asrProviderId) request.setRequestHeader('X-ASR-Model-Provider', params.asrProviderId)
     request.setRequestHeader('X-CSRF-Token', params.csrfToken)
     request.upload.onprogress = (event) => {
       if (event.lengthComputable && event.total > 0) {
@@ -50,8 +54,10 @@ export async function submitUrlImport(
     url: string
     combineVisual: boolean
     model: string
+    modelProviderId?: string
     defaultModel: string
     asrModel: string
+    asrProviderId?: string
     defaultAsrModel: string
     outputLanguage: NoteLanguage
     noteStyle: NoteStyle
@@ -71,8 +77,10 @@ export async function submitUrlImport(
       note_style: params.noteStyle,
       ...(params.extraPrompt && { extra_prompt: params.extraPrompt }),
       ...(params.combineVisual && { combine_visual: true }),
-      ...(params.model !== params.defaultModel && { model: params.model }),
-      ...(params.asrModel !== params.defaultAsrModel && { asr_model: params.asrModel }),
+      ...(params.model && { model: params.model }),
+      ...(params.modelProviderId && { model_provider_id: params.modelProviderId }),
+      ...(params.asrModel && { asr_model: params.asrModel }),
+      ...(params.asrProviderId && { asr_provider_id: params.asrProviderId }),
     }),
   })
   return { status: response.status, body: await response.json().catch(() => null) }

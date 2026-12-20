@@ -2,11 +2,15 @@
 
 本指南适用于本地与 Bilibili 视频的真实摘要模型（`qwen3.8-omni-flash`、`qwen3.8-flash`、`deepseek-v4.1-flash-1214`）与模块化离线 ASR 文件转写模型。所有摘要模型现已统一走同一套标准 Chat Completions 请求链路（不再发送 Omni 专属的 `modalities`、`vl_high_resolution_images` 与 `enable_search` 参数）：本地视频在工作区抽取最多 12 张 JPEG 关键帧（每张 ≤ 192 KiB）并将首音轨压缩为 16 kHz AAC/M4A，仅音轨通过千问平台临时 OSS（`GET /api/v1/uploads?action=getPolicy`）直传获取 `oss://dashscope-instant/...` 短时链接并提交所选 ASR 模型异步转写；Bilibili「结合画面」同样采用最多 12 张拼图、4 MiB 请求上限，多批时先提取 `visual_facts_only=True`（关闭思考）JSON 事实再做最终汇总。
 
-内置可选的 4 个异步文件转写 ASR 模型（可通过 `.env` 中的 `ASR_MODEL` 与 `AVAILABLE_ASR_MODELS` 自定义默认项和开放列表）：
+内置可选的 4 个异步文件转写 ASR 模型（启动时会自动作为 `built-in` 供应商迁移至前端 **模型管理** 页面，也可通过 `.env` 中的 `ASR_MODEL` 与 `AVAILABLE_ASR_MODELS` 自定义默认项和开放列表；管理员在前端覆盖保存 Key 前，运行时回退读取 `.env` 中的 `DASHSCOPE_API_KEY`）：
 - `qwen-audio-3.1-asr-flash-filetrans`（默认）
 - `qwen-audio-3.0-asr-flash-filetrans`
 - `fun-asr`
 - `fun-asr-flash-2026-06-15`
+
+除了内置 DashScope 供应商，`v2.0.0` 起还可在前端 **模型管理** 页面新增自定义供应商：
+- **视频处理模型**：走 OpenAI 兼容 `/chat/completions`，提供「支持视觉输入（画面帧）」开关（兼容纯文本 API），默认不发送 DashScope 专属的 `enable_thinking` 参数。
+- **ASR 语音转写模型**：支持 **OpenAI 兼容（`/audio/transcriptions`）**（超过 20 MiB 或 15 分钟自动使用 `ffmpeg` 分片并拼接时间戳）与 **DashScope 异步文件转写** 两种协议；测试连通时会自动拉取 `/models` 并按语音关键词智能过滤（DashScope 会与内置 4 个预设合并，OpenAI 兼容在无命中时回退展示全部模型）。
 
 首次部署请按[从这里开始](../GETTING_STARTED.md)在项目配置中填写按量 `DASHSCOPE_API_KEY`。
 

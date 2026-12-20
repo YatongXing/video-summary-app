@@ -33,6 +33,11 @@ class AuthError(AppError):
         super().__init__(code=code, detail=detail, status=status)
 
 
+class ForbiddenError(AppError):
+    def __init__(self, code: str = "FORBIDDEN", detail: str = "无权执行此操作。", status: int = 403):
+        super().__init__(code=code, detail=detail, status=status)
+
+
 class NotFoundError(AppError):
     def __init__(self, code: str = "NOT_FOUND", detail: str = "资源不存在。", status: int = 404):
         super().__init__(code=code, detail=detail, status=status)

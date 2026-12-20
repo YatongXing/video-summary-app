@@ -145,7 +145,9 @@ def claim_next(worker_id: str) -> dict | None:
             )
             task_service.record_audit(connection, task, "START", "PROCESSING", now)
             fresh = task_service.lock_task(connection, task["id"], user_id)
-            return task_service.serialize_task(connection, fresh, user, now)
+            serialized = task_service.serialize_task(connection, fresh, user, now)
+            serialized["user_id"] = str(user_id)
+            return serialized
         return None
 
 

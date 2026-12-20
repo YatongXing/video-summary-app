@@ -23,6 +23,8 @@ x-app-env: &runtime-env
   URL_IMPORT_ENABLED: ${URL_IMPORT_ENABLED:-true}
   BILIBILI_IMPORT_ENABLED: ${BILIBILI_IMPORT_ENABLED:-true}
   SUPPORT_EMAIL: ${SUPPORT_EMAIL:-}
+  MODEL_SECRET_ENCRYPTION_KEY: ${MODEL_SECRET_ENCRYPTION_KEY:-}
+  ALLOW_PRIVATE_MODEL_URLS: ${ALLOW_PRIVATE_MODEL_URLS:-false}
 
 services:
   db:
@@ -69,6 +71,9 @@ services:
     environment:
       <<: *runtime-env
       DASHSCOPE_API_KEY_CONFIGURED: ${DASHSCOPE_API_KEY:+true}
+      DASHSCOPE_API_KEY: ${DASHSCOPE_API_KEY:-}
+      DASHSCOPE_BASE_URL: ${DASHSCOPE_BASE_URL:-https://maas.qianwenaiapi.com/compatible-mode/v1}
+      QWEN_MODEL: ${QWEN_MODEL:-qwen3.8-omni-flash}
       DEEPSEEK_ENABLED: ${DEEPSEEK_ENABLED:-auto}
       DEEPSEEK_MODEL: ${DEEPSEEK_MODEL:-deepseek-v4.1-flash-1214}
       QWEN_FLASH_ENABLED: ${QWEN_FLASH_ENABLED:-auto}
