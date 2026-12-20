@@ -1,0 +1,107 @@
+"""Local video upload and async pluggable URL submission routes."""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+import tempfile
+from urllib.parse import unquote
+
+from fastapi import APIRouter, Depends, Request
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
+from starlette.concurrency import run_in_threadpool
+
+from app.core.config import get_settings
+from app.core.errors import InputError
+from app.services import auth_service, ingest_service
+
+router = APIRouter(prefix="/inputs")
+
+
+class UrlImportRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    url: str = Field(min_length=1, max_length=4096)
+    rights_confirmed: StrictBool
+    model: str | None = None
+    asr_model: str | None = None
+    combine_visual: StrictBool = False
+    output_language: str = "zh"
+    note_style: str = "detailed"
+    extra_prompt: str = ""
+
+
+@router.post("/upload", status_code=201)
+async def upload_local(request: Request, user: auth_service.Principal = Depends(auth_service.mutation_user)):
+    settings = get_settings()
+    if request.headers.get("x-upload-authorized") != "true":
+        raise InputError("RIGHTS_REQUIRED", "请先确认拥有上传和处理授权。", 400)
+
+    raw_extra = request.headers.get("x-note-extra-prompt", "")
+    try:
+        decoded_extra = unquote(raw_extra, errors="strict") if raw_extra else ""
+    except UnicodeError:
+        raise InputError("INVALID_EXTRA_PROMPT", "自定义补充要求编码无效。", 400) from None
+
+    filename = ingest_service.safe_filename(request.headers.get("x-video-filename", "video"))
+    requested_model = request.headers.get("x-video-model")
+    requested_asr_model = request.headers.get("x-asr-model")
+    output_language = request.headers.get("x-note-language", "zh")
+    note_style = request.headers.get("x-note-style", "detailed")
+
+    length_header = request.headers.get("content-length")
+    expected_length: int | None = None
+    if length_header:
+        try:
+            expected_length = int(length_header)
+            if expected_length < 0:
+                raise ValueError()
+            if expected_length > settings.media_max_bytes:
+                raise InputError("FILE_TOO_LARGE", "单个视频不能超过 2 GB。", 413)
+        except ValueError:
+            raise InputError("INVALID_MEDIA", "上传长度无效。", 400) from None
+
+    settings.work_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="upload-", dir=settings.work_dir) as tmp:
+        temp_path = Path(tmp) / "upload.bin"
+        total = 0
+        try:
+            async with asyncio.timeout(settings.import_upload_timeout_seconds):
+                with temp_path.open("xb") as target:
+                    async for chunk in request.stream():
+                        total += len(chunk)
+                        if total > settings.media_max_bytes:
+                            raise InputError("FILE_TOO_LARGE", "单个视频不能超过 2 GB。", 413)
+                        target.write(chunk)
+            if expected_length is not None and total != expected_length:
+                raise InputError("INVALID_MEDIA", "视频上传不完整。", 400)
+            return await run_in_threadpool(
+                ingest_service.finalize_local_upload,
+                user.id,
+                temp_path,
+                filename,
+                requested_model=requested_model,
+                requested_asr_model=requested_asr_model,
+                output_language=output_language,
+                note_style=note_style,
+                extra_prompt=decoded_extra,
+            )
+        except InputError:
+            raise
+        except TimeoutError:
+            raise InputError("IMPORT_TIMEOUT", "视频上传超时，请稍后重试。", 408) from None
+
+
+@router.post("/url", status_code=201)
+def submit_url(data: UrlImportRequest, user: auth_service.Principal = Depends(auth_service.mutation_user)):
+    if data.rights_confirmed is not True:
+        raise InputError("RIGHTS_REQUIRED", "请先确认拥有导入和处理授权。", 400)
+    return ingest_service.submit_url_task(
+        user.id,
+        data.url,
+        combine_visual=data.combine_visual,
+        requested_model=data.model,
+        requested_asr_model=data.asr_model,
+        output_language=data.output_language,
+        note_style=data.note_style,
+        extra_prompt=data.extra_prompt,
+    )
