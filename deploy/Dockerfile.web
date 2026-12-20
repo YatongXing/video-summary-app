@@ -10,14 +10,20 @@ RUN npm run build
 
 FROM python:3.11-slim
 
-ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1
+RUN sed -i "s|http://deb.debian.org|https://deb.debian.org|g" /etc/apt/sources.list.d/debian.sources \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends nginx gettext-base \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --uid 10001 --create-home webuser \
+    && mkdir -p /tmp/nginx /etc/nginx/templates \
+    && chown -R 10001:10001 /tmp/nginx /usr/share/nginx/html
 
-COPY --from=frontend-build /frontend/dist /site
-COPY deploy/web_proxy.py /srv/web_proxy.py
+ENV API_UPSTREAM=http://api:8000
 
-RUN useradd --system --uid 10001 --create-home webuser
+COPY --from=frontend-build /frontend/dist /usr/share/nginx/html
+COPY deploy/nginx-unpriv.conf /etc/nginx/nginx-unpriv.conf
+COPY deploy/nginx.conf.template /etc/nginx/templates/default.conf.template
+
 USER 10001:10001
-
 EXPOSE 8080
-CMD ["python", "/srv/web_proxy.py"]
+CMD ["sh", "-c", "envsubst '${API_UPSTREAM}' < /etc/nginx/templates/default.conf.template > /tmp/nginx/default.conf && exec nginx -c /etc/nginx/nginx-unpriv.conf -g 'daemon off;'"]
