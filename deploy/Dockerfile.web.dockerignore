@@ -5,4 +5,5 @@
 !frontend/tsconfig.json
 !frontend/vite.config.ts
 !frontend/src/**
-!deploy/web_proxy.py
+!deploy/nginx.conf.template
+!deploy/nginx-unpriv.conf

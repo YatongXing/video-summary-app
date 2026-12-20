@@ -1,0 +1,141 @@
+"""Self-service account profile, credentials, preferences, and hard deletion service."""
+
+from __future__ import annotations
+
+from fastapi import Request, Response
+import psycopg
+
+from app.core import database, security, storage
+from app.core.config import get_settings
+from app.core.errors import AppError, AuthError, ConflictError, RateLimitError
+from app.services import auth_service
+
+
+def _verify_current_password(connection, request: Request, user: auth_service.Principal, current_password: str) -> dict:
+    settings = get_settings()
+    keys = auth_service.limit_keys(request, user.email)
+    if not security.check_sliding_block_limits(connection, keys, window_seconds=settings.auth_window_seconds):
+        raise RateLimitError("RATE_LIMITED", "Please try again later")
+    row = connection.execute(
+        "SELECT * FROM users WHERE id=%s AND disabled_at IS NULL FOR UPDATE",
+        (user.id,),
+    ).fetchone()
+    if row is None or not security.verify_password(current_password, row["password_hash"]):
+        security.record_sliding_failure(connection, keys, block_seconds=settings.auth_block_seconds)
+        connection.commit()
+        raise AuthError("INVALID_PASSWORD", "Current password incorrect", status=401)
+    connection.execute(
+        "UPDATE auth_limits SET failure_count=0, blocked_until=NULL, window_started_at=now() "
+        "WHERE scope=%s AND subject_hash=%s",
+        ("login_account", security.subject_digest(row["email_normalized"])),
+    )
+    return row
+
+
+def update_username(user: auth_service.Principal, username: str, response: Response) -> dict:
+    with database.connect() as connection:
+        row = connection.execute(
+            """UPDATE users SET username=%s, updated_at=now()
+               WHERE id=%s AND disabled_at IS NULL
+               RETURNING id, email_normalized, username, role, theme_preference, language_preference""",
+            (username, user.id),
+        ).fetchone()
+    if row is None:
+        raise AuthError("LOGIN_REQUIRED", "Login required", status=401)
+    response.headers["Cache-Control"] = "no-store"
+    return {"user": auth_service.user_json(row)}
+
+
+def update_email(user: auth_service.Principal, current_password: str, new_email: str, request: Request, response: Response) -> dict:
+    with database.connect() as connection:
+        row = _verify_current_password(connection, request, user, current_password)
+        if new_email == row["email_normalized"]:
+            response.headers["Cache-Control"] = "no-store"
+            return {"user": auth_service.user_json(row)}
+        try:
+            with connection.transaction():
+                updated = connection.execute(
+                    """UPDATE users SET email_normalized=%s, updated_at=now()
+                       WHERE id=%s AND disabled_at IS NULL
+                       RETURNING id, email_normalized, username, role, theme_preference, language_preference""",
+                    (new_email, user.id),
+                ).fetchone()
+        except psycopg.errors.UniqueViolation:
+            raise ConflictError("EMAIL_IN_USE", "Email already in use") from None
+        connection.execute(
+            "DELETE FROM auth_limits WHERE scope=%s AND subject_hash=%s",
+            ("login_account", security.subject_digest(row["email_normalized"])),
+        )
+    response.headers["Cache-Control"] = "no-store"
+    return {"user": auth_service.user_json(updated)}
+
+
+def update_password(user: auth_service.Principal, current_password: str, new_password: str, request: Request, response: Response) -> None:
+    with database.connect() as connection:
+        _verify_current_password(connection, request, user, current_password)
+        hashed = security.password_hash(new_password)
+        connection.execute("UPDATE users SET password_hash=%s, updated_at=now() WHERE id=%s", (hashed, user.id))
+        connection.execute(
+            "UPDATE sessions SET revoked_at=now() WHERE user_id=%s AND id<>%s AND revoked_at IS NULL",
+            (user.id, user.session_id),
+        )
+    response.headers["Cache-Control"] = "no-store"
+
+
+def update_preferences(
+    user: auth_service.Principal,
+    *,
+    theme_preference: str | None,
+    language_preference: str | None,
+    response: Response,
+) -> dict:
+    with database.connect() as connection:
+        row = connection.execute(
+            """UPDATE users
+               SET theme_preference = COALESCE(%s, theme_preference),
+                   language_preference = COALESCE(%s, language_preference),
+                   updated_at = now()
+               WHERE id=%s AND disabled_at IS NULL
+               RETURNING id, email_normalized, username, role, theme_preference, language_preference""",
+            (theme_preference, language_preference, user.id),
+        ).fetchone()
+    if row is None:
+        raise AuthError("LOGIN_REQUIRED", "Login required", status=401)
+    response.headers["Cache-Control"] = "no-store"
+    return {"user": auth_service.user_json(row)}
+
+
+def delete_account(user: auth_service.Principal, current_password: str, request: Request, response: Response) -> None:
+    with database.connect() as connection:
+        row = _verify_current_password(connection, request, user, current_password)
+        if row["role"] == "ADMIN":
+            admins = connection.execute(
+                "SELECT id FROM users WHERE role='ADMIN' AND disabled_at IS NULL FOR UPDATE"
+            ).fetchall()
+            if len(admins) <= 1:
+                raise ConflictError("LAST_ADMIN_PROTECTED", "Cannot delete the last administrator account")
+        active = connection.execute(
+            "SELECT 1 FROM tasks WHERE user_id=%s AND status='PROCESSING' LIMIT 1",
+            (user.id,),
+        ).fetchone()
+        if active:
+            raise ConflictError("ACTIVE_TASKS_EXIST", "Cancel or wait for processing tasks before deleting account")
+        assets = connection.execute(
+            "SELECT storage_key FROM media_assets WHERE user_id=%s AND cleanup_state<>'DELETED'",
+            (user.id,),
+        ).fetchall()
+        keys = [item["storage_key"] for item in assets]
+        if keys and get_settings().s3_bucket:
+            for key in keys:
+                if not storage.delete_object(key):
+                    raise AppError("STORAGE_UNAVAILABLE", "Unable to delete stored media files", status=503)
+        connection.execute(
+            "DELETE FROM auth_limits WHERE scope=%s AND subject_hash=%s",
+            ("login_account", security.subject_digest(row["email_normalized"])),
+        )
+        # Foreign keys cascade to sessions, tasks, attempts, results, media_assets, model_calls, events.
+        connection.execute("DELETE FROM users WHERE id=%s", (user.id,))
+        remaining_sessions = auth_service.load_valid_account_sessions(connection, auth_service.parse_account_tokens(request))
+    response.delete_cookie(auth_service.COOKIE_NAME, path="/")
+    auth_service.set_accounts_cookie(response, [token for token, _ in remaining_sessions])
+    response.headers["Cache-Control"] = "no-store"

@@ -1,0 +1,161 @@
+﻿/* ==========================================================================
+   1. Design Tokens
+   ========================================================================== */
+:root,
+[data-theme='light'] {
+  color-scheme: light;
+  --font-sans: 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace;
+
+  /* Brand teal */
+  --brand: #1F6F63;
+  --brand-hover: #185A50;
+  --brand-soft: #EBF5F3;
+  --brand-border: #C5E2DC;
+  --brand-ring: rgba(31, 111, 99, 0.28);
+
+  /* Cool slate neutrals */
+  --bg: #F6F7F9;
+  --surface: #FFFFFF;
+  --surface-subtle: #F8FAFC;
+  --surface-hover: #F1F5F9;
+  --text: #0F172A;
+  --text-secondary: #475569;
+  --text-muted: #64748B;
+  --border: #E2E8F0;
+  --border-strong: #CBD5E1;
+  --border-hover: #94A3B8;
+
+  /* Semantic status */
+  --ok-bg: #ECFDF5;
+  --ok-text: #065F46;
+  --ok-border: #A7F3D0;
+  --warn-bg: #FFFBEB;
+  --warn-text: #92400E;
+  --warn-border: #FDE68A;
+  --info-bg: #F0F9FF;
+  --info-text: #075985;
+  --info-border: #BAE6FD;
+  --err-bg: #FEF2F2;
+  --err-text: #991B1B;
+  --err-border: #FECACA;
+  --danger: #DC2626;
+  --danger-hover: #B91C1C;
+  --muted-bg: #F1F5F9;
+  --muted-text: #475569;
+  --muted-border: #E2E8F0;
+
+  /* Type scale */
+  --text-xs: 12px;
+  --text-sm: 13px;
+  --text-base: 14px;
+  --text-md: 16px;
+  --text-lg: 20px;
+  --text-xl: 24px;
+
+  /* Radii & Shadows */
+  --radius-sm: 6px;
+  --radius: 8px;
+  --radius-lg: 12px;
+  --shadow-xs: 0 1px 2px rgba(15, 23, 42, 0.04);
+  --shadow-sm: 0 1px 3px rgba(15, 23, 42, 0.06), 0 1px 2px rgba(15, 23, 42, 0.04);
+  --shadow-md: 0 10px 28px rgba(15, 23, 42, 0.12);
+  --backdrop: rgba(15, 23, 42, 0.45);
+
+  /* Layout */
+  --sidebar-w: 240px;
+
+  font-family: var(--font-sans);
+  font-size: var(--text-base);
+  color: var(--text);
+  background: var(--bg);
+  font-synthesis: none;
+  -webkit-font-smoothing: antialiased;
+}
+
+[data-theme='gray'] {
+  color-scheme: dark;
+  --brand: #2DA392;
+  --brand-hover: #258A7B;
+  --brand-soft: rgba(45, 163, 146, 0.15);
+  --brand-border: rgba(45, 163, 146, 0.36);
+  --brand-ring: rgba(45, 163, 146, 0.32);
+
+  --bg: #1E2025;
+  --surface: #272A30;
+  --surface-subtle: #2F333B;
+  --surface-hover: #373C46;
+  --text: #F1F5F9;
+  --text-secondary: #CBD5E1;
+  --text-muted: #94A3B8;
+  --border: #383D47;
+  --border-strong: #4A5160;
+  --border-hover: #64748B;
+
+  --ok-bg: rgba(16, 185, 129, 0.14);
+  --ok-text: #6EE7B7;
+  --ok-border: rgba(16, 185, 129, 0.34);
+  --warn-bg: rgba(245, 158, 11, 0.14);
+  --warn-text: #FCD34D;
+  --warn-border: rgba(245, 158, 11, 0.34);
+  --info-bg: rgba(56, 189, 248, 0.14);
+  --info-text: #7DD3FC;
+  --info-border: rgba(56, 189, 248, 0.34);
+  --err-bg: rgba(239, 68, 68, 0.14);
+  --err-text: #FCA5A5;
+  --err-border: rgba(239, 68, 68, 0.36);
+  --danger: #DA373C;
+  --danger-hover: #B92B30;
+  --muted-bg: #323640;
+  --muted-text: #CBD5E1;
+  --muted-border: #464C59;
+
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.24);
+  --shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.32);
+  --shadow-md: 0 14px 36px rgba(0, 0, 0, 0.48);
+  --backdrop: rgba(0, 0, 0, 0.62);
+}
+
+[data-theme='black'] {
+  color-scheme: dark;
+  --brand: #32B5A2;
+  --brand-hover: #289A89;
+  --brand-soft: rgba(50, 181, 162, 0.15);
+  --brand-border: rgba(50, 181, 162, 0.36);
+  --brand-ring: rgba(50, 181, 162, 0.34);
+
+  --bg: #000000;
+  --surface: #0C0E12;
+  --surface-subtle: #14171D;
+  --surface-hover: #1D222A;
+  --text: #F8FAFC;
+  --text-secondary: #CBD5E1;
+  --text-muted: #8B95A5;
+  --border: #232730;
+  --border-strong: #353B47;
+  --border-hover: #525B6C;
+
+  --ok-bg: rgba(16, 185, 129, 0.15);
+  --ok-text: #6EE7B7;
+  --ok-border: rgba(16, 185, 129, 0.35);
+  --warn-bg: rgba(245, 158, 11, 0.15);
+  --warn-text: #FCD34D;
+  --warn-border: rgba(245, 158, 11, 0.35);
+  --info-bg: rgba(56, 189, 248, 0.15);
+  --info-text: #7DD3FC;
+  --info-border: rgba(56, 189, 248, 0.35);
+  --err-bg: rgba(239, 68, 68, 0.16);
+  --err-text: #FCA5A5;
+  --err-border: rgba(239, 68, 68, 0.38);
+  --danger: #E03E43;
+  --danger-hover: #C22F34;
+  --muted-bg: #181B22;
+  --muted-text: #CBD5E1;
+  --muted-border: #2D3340;
+
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.5);
+  --shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.65);
+  --shadow-md: 0 16px 40px rgba(0, 0, 0, 0.8);
+  --backdrop: rgba(0, 0, 0, 0.76);
+}
+

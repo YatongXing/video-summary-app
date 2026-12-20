@@ -6,14 +6,12 @@
 
 ## 1. 一键启动内部发生了什么
 
-执行 `docker compose up -d --build` 后，Compose 会按依赖顺序自动完成以下工作（与严格生产部署保持相同的三角色数据库隔离、独立删除控制与维护门禁）：
+执行 `docker compose up -d --build` 后，Compose 会按依赖顺序拉起精简后的 **5 个无共享卷服务**（`db`、`object-store`、`api`、`worker`、`web`）：
 
-1. **多阶段构建**：`web` 通过 [Dockerfile.web](../deploy/Dockerfile.web) 在容器内用 Node 22 编译前端静态产物，再交给 UID `10001` 的轻量 Python 同源代理服务（[web_proxy.py](../deploy/web_proxy.py)）；`bilibili-*` 通过 [Dockerfile](../deploy/bilibili/Dockerfile) 构建无网络隔离下载器与受限出站服务。
-2. **基础设施就绪**：拉起 `db`（PostgreSQL 17）与 `object-store`（RustFS 1.0.4）并等待健康检查通过。
-3. **幂等初始化（`bootstrap`）**：
-   - 首次启动空实例时，自动创建 RustFS 存储桶、创建 `vsa_maint` 与无特权 `vsa_runtime` 角色、按序应用全部 SQL 迁移、初始化独立 `deletion_control` 身份，并将维护门禁设为 `OPEN`。
-   - 后续重启时，自动校验身份一致性、按需补齐新迁移、**保持现有维护门禁状态不变**（不会覆盖运维手动关闭的 `CLOSED` 状态）。
-4. **启动业务服务**：`api`、`worker` 与 `web` 就绪，仅绑定 `127.0.0.1:${APP_PORT:-8080}`（默认 `http://localhost:8080`）。
+1. **多阶段构建**：`web` 通过 [Dockerfile.web](../deploy/Dockerfile.web) 在容器内用 Node 22 编译前端静态产物，再交给 UID `10001` 的非特权 Nginx 反向代理（配置模板见 [nginx.conf.template](../deploy/nginx.conf.template) 与 [nginx-unpriv.conf](../deploy/nginx-unpriv.conf)）；`api` 与 `worker` 共用后端镜像（[Dockerfile](../backend/Dockerfile)），内置 `ffmpeg` 与 `yt-dlp`（Bilibili 提取在 `worker` 内通过 SSRF 白名单与公网 IP 校验直接执行，不再需要独立下载容器）。
+2. **基础设施就绪**：拉起 `db`（PostgreSQL 17，单库用户 `vsa`）与 `object-store`（RustFS 1.0.4，通用 S3 兼容接口）并等待健康检查通过。
+3. **启动时幂等初始化**：`api` 与 `worker` 启动时自动执行基线迁移（`migrations.ensure_migrated()`）并自动创建/校验 S3 存储桶（`storage.ensure_bucket()`），无需独立的 `bootstrap` 容器。
+4. **启动业务服务**：`api`、`worker`（默认 `WORKER_CONCURRENCY=2` 并发任务槽位）与 `web` 就绪，仅绑定 `127.0.0.1:${APP_PORT:-8080}`（默认 `http://localhost:8080`）。
 
 > 若你在 Windows 同时维护了 `vsa-local` 或多 Docker 上下文，请在下列命令的 `docker` 后加上 `--context desktop-linux`。
 
@@ -66,7 +64,7 @@ docker compose up -d
 curl -fsS http://127.0.0.1:8080/api/config/public
 ```
 
-返回的 `available_models` 将包含 `["qwen3.8-omni-flash", "deepseek-v4.1-flash"]`。若想仅开放 Qwen，请将 `DEEPSEEK_ENABLED=false`。
+返回的数据将包含 `available_models`（如 `["qwen3.8-omni-flash", "qwen3.8-flash", "deepseek-v4.1-flash-1214"]`）、`available_asr_models`、`supported_extensions` 与 `enabled_platforms`。若想仅开放默认模型，请将 `DEEPSEEK_ENABLED=false` 与 `QWEN_FLASH_ENABLED=false`。
 
 ---
 
@@ -86,10 +84,10 @@ npm run dev
 
 ---
 
-## 5. 停止、维护门禁与排障
+## 5. 停止、升级与排障
 
 ```bash
-# 停止服务（保留数据库、对象存储与控制卷）
+# 停止服务（保留数据库与对象存储卷）
 docker compose stop
 
 # 重新启动
@@ -100,19 +98,12 @@ docker compose ps
 docker compose logs --tail 80 api worker web
 ```
 
-如需使用维护门禁或清理诊断 CLI（通过一次性 `maintenance` profile 运行，避免在 `api`/`worker` 常驻容器暴露 owner 凭据）：
-
-```bash
-docker compose --profile maintenance run --rm maintenance python -m app.maintenance status
-docker compose --profile maintenance run --rm maintenance python -m app.maintenance close
-docker compose --profile maintenance run --rm maintenance python -m app.maintenance open
-docker compose --profile maintenance run --rm maintenance python -m app.cleanup_ops health
-```
+如需接入云端 PostgreSQL 或托管 S3 兼容对象存储，只需在 `.env` 配置通用 `S3_ENDPOINT_URL`、`S3_BUCKET`、`S3_ACCESS_KEY`、`S3_SECRET_KEY`、`S3_REGION`、`S3_ADDRESSING_STYLE` 及数据库凭据（`VSA_DB_*`）。
 
 | 现象 | 排查要点 |
 | --- | --- |
-| `bootstrap` 启动失败 | 检查 `.env` 中 `VSA_DB_*_PASSWORD` 三角色密码是否各不相同，或查看 `docker compose logs bootstrap`。 |
-| `/api/health/live` 为 `200`，`/api/health/ready` 为 `503` | 运行 `maintenance python -m app.maintenance status`；若显示 `CLOSED`，核实无异常后执行 `open`。 |
+| `api` 或 `worker` 健康检查失败 | 查看 `docker compose logs --tail 80 api worker`，确认 PostgreSQL 与 S3 对象存储均已健康且凭据一致。 |
+| 从 `v1.8.x` 旧版升级 | `v1.9.0` 已将历史迁移整合为单用户基线 `001_initial_schema.sql`，**不兼容旧三角色数据库卷**；请使用新 Compose 项目名或执行 `docker compose down -v` 全新初始化。 |
 | 端口 `8080` 被占用 | 在 `.env` 修改 `APP_PORT=18081` 等空闲端口后重新执行 `docker compose up -d`。 |
-| 媒体校验失败 | 确认本地视频为 MP4/MOV（H.264 视频，AAC/MP3 或无音轨），时长 ≤ 2 小时、大小 ≤ 2 GB。 |
+| 媒体校验失败 | 确认本地视频为 `.mp4`/`.mov`/`.mkv`/`.webm`/`.avi`/`.flv`/`.ts`/`.m4v`（H.264/HEVC/VP9/AV1 视频，AAC/MP3/Opus/FLAC 或无音轨），时长 ≤ 2 小时、大小 ≤ 2 GB。 |
 | 完全重置本机测试实例 | **注意会清空全部数据**：执行 `docker compose down -v`。 |
