@@ -16,7 +16,7 @@ type Task = {
   started_at: string | null; finished_at: string | null; retry_count: number
   cooldown_seconds: number; retry_allowed: boolean; retry_reason: string | null
   failure_category: string | null; failure_code?: string | null; refund_status: string
-  output_language?: NoteLanguage; note_style?: NoteStyle; requested_model?: string | null
+  output_language?: NoteLanguage; note_style?: NoteStyle; requested_model?: string | null; requested_asr_model?: string | null; asr_used?: boolean
   duration_seconds?: number; queue_seconds?: number | null; processing_seconds?: number | null; target_seconds?: number | null
 }
 function validTask(value: unknown): value is Task {
@@ -377,13 +377,19 @@ export default function TaskPanel({ userId, csrfToken, refreshVersion, visible =
               <TaskIdentifier taskId={task.id} />
               <div className="task-meta-grid">
                 {task.submitted_at && <div className="task-meta-item"><span>{t.tasks.submittedAtLabel}</span><strong className="tabular">{new Date(task.submitted_at).toLocaleString(locale)}</strong></div>}
-                {(task.output_language || task.note_style) && (
+                {(task.output_language || task.note_style || task.requested_model || (task.asr_used === true && task.requested_asr_model)) && (
                   <div className="task-meta-item">
                     <span>{t.tasks.noteSettingsLabel}</span>
-                    <strong>{noteLangLabel} · {noteStyleLabel}</strong>
+                    {(task.output_language || task.note_style) && <strong>{noteLangLabel} · {noteStyleLabel}</strong>}
+                    {task.requested_model && <span className="task-meta-sub">{t.tasks.modelMetaLabel}: {formatModelName(task.requested_model, language)}</span>}
+                    {task.asr_used === true && task.requested_asr_model && <span className="task-meta-sub">{t.tasks.asrModelMetaLabel}: {formatModelName(task.requested_asr_model, language)}</span>}
                   </div>
                 )}
-                <div className="task-meta-item"><span>{t.tasks.quotaAndRetryLabel}</span><strong className="tabular">{t.tasks.refunds[task.refund_status] || t.tasks.refundUnknown} · {t.tasks.retryCountText(task.retry_count)}</strong></div>
+                <div className="task-meta-item">
+                  <span>{t.tasks.quotaAndRetryLabel}</span>
+                  <strong>{t.tasks.refunds[task.refund_status] || t.tasks.refundUnknown}</strong>
+                  <span className="task-meta-sub tabular">{t.tasks.retryCountText(task.retry_count)}</span>
+                </div>
               </div>
               {(task.status === 'QUEUED' || task.status === 'PROCESSING' || task.status === 'SUCCEEDED') && <div className="task-progress">
                 <progress aria-label={statusLabel} {...(task.status === 'SUCCEEDED' ? { value: 100, max: 100 } : task.status === 'QUEUED' ? { value: 0, max: 100 } : {})} />

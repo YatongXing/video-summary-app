@@ -156,6 +156,35 @@ def _deepseek_retry_reason(c, task):
     return "MODEL_REQUEST_UNCONFIRMED" if pending else None
 
 
+def _asr_used(c, t) -> bool:
+    if t.get("bilibili_evidence") == "PLATFORM_SUBTITLES":
+        return False
+    if t.get("bilibili_evidence") == "AUDIO_ONLY":
+        return True
+    if t.get("bilibili_transcript"):
+        return True
+    asr_call = c.execute(
+        """SELECT 1 FROM model_calls WHERE task_id=%s
+        AND (asr_provider_task_id IS NOT NULL OR deepseek_phase IN ('ASR_SUBMITTING','ASR_WAITING','ASR_COMPLETE'))
+        LIMIT 1""",
+        (t["id"],),
+    ).fetchone()
+    if asr_call:
+        return True
+    assets = c.execute(
+        "SELECT asset_kind, has_audio FROM media_assets WHERE task_id=%s AND asset_kind IN ('ORIGINAL','BILIBILI_SUBTITLES')",
+        (t["id"],),
+    ).fetchall()
+    if t.get("input_kind") == "BILIBILI" and any(a["asset_kind"] == "BILIBILI_SUBTITLES" for a in assets):
+        return False
+    original = next((a for a in assets if a["asset_kind"] == "ORIGINAL"), None)
+    if original is not None and original.get("has_audio") is True:
+        return True
+    if original is not None and original.get("has_audio") is False:
+        return False
+    return False
+
+
 def _metadata(c, t, u, now):
     cooldown = max(0, math.ceil((t["cooldown_until"] - now).total_seconds())) if t["cooldown_until"] else 0
     reason = (
@@ -187,6 +216,7 @@ def _metadata(c, t, u, now):
         "filename": t["display_filename"],
         "requested_model": t["requested_model"],
         "requested_asr_model": t.get("requested_asr_model"),
+        "asr_used": _asr_used(c, t),
         "output_language": t.get("output_language", "zh"),
         "note_style": t.get("note_style", "detailed"),
         "input_kind": t["input_kind"],

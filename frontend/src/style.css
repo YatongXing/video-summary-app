@@ -1306,6 +1306,13 @@ input[type='file']::file-selector-button:hover { background: var(--brand-soft); 
 }
 .task-meta-item span { font-size: var(--text-xs); color: var(--text-muted); }
 .task-meta-item strong { font-size: var(--text-sm); font-weight: 600; color: var(--text); }
+.task-meta-item .task-meta-sub {
+  font-size: var(--text-xs);
+  font-weight: 500;
+  color: var(--text-secondary);
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
 
 .task-progress {
   display: grid;
