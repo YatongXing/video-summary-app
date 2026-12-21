@@ -29,6 +29,7 @@ export type PublicConfig = {
   url_import_enabled?: boolean
   enabled_platforms?: PlatformInfo[]
   bilibili_import_enabled?: boolean
+  youtube_import_enabled?: boolean
   supported_extensions?: string[]
   max_upload_bytes?: number
 }

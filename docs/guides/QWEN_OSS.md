@@ -1,6 +1,6 @@
 # 使用真实模型与模块化 ASR 处理视频
 
-本指南适用于本地与 Bilibili 视频的真实摘要模型（`qwen3.8-omni-flash`、`qwen3.8-flash`、`deepseek-v4.1-flash-1214`）与模块化离线 ASR 文件转写模型。所有摘要模型现已统一走同一套标准 Chat Completions 请求链路（不再发送 Omni 专属的 `modalities`、`vl_high_resolution_images` 与 `enable_search` 参数）：本地视频在工作区抽取最多 12 张 JPEG 关键帧（每张 ≤ 192 KiB）并将首音轨压缩为 16 kHz AAC/M4A，仅音轨通过千问平台临时 OSS（`GET /api/v1/uploads?action=getPolicy`）直传获取 `oss://dashscope-instant/...` 短时链接并提交所选 ASR 模型异步转写；Bilibili「结合画面」同样采用最多 12 张拼图、4 MiB 请求上限，多批时先提取 `visual_facts_only=True`（关闭思考）JSON 事实再做最终汇总。
+本指南适用于本地、Bilibili 与 YouTube 视频的真实摘要模型（`qwen3.8-omni-flash`、`qwen3.8-flash`、`deepseek-v4.1-flash-1214`）与模块化离线 ASR 文件转写模型。所有摘要模型现已统一走同一套标准 Chat Completions 请求链路（不再发送 Omni 专属的 `modalities`、`vl_high_resolution_images` 与 `enable_search` 参数）：本地视频在工作区抽取最多 12 张 JPEG 关键帧（每张 ≤ 192 KiB）并将首音轨压缩为 16 kHz AAC/M4A，仅音轨通过千问平台临时 OSS（`GET /api/v1/uploads?action=getPolicy`）直传获取 `oss://dashscope-instant/...` 短时链接并提交所选 ASR 模型异步转写；Bilibili / YouTube「结合画面」同样采用最多 12 张拼图、4 MiB 请求上限，多批时先提取 `visual_facts_only=True`（关闭思考）JSON 事实再做最终汇总。
 
 内置可选的 4 个异步文件转写 ASR 模型（启动时会自动作为 `built-in` 供应商迁移至前端 **模型管理** 页面，也可通过 `.env` 中的 `ASR_MODEL` 与 `AVAILABLE_ASR_MODELS` 自定义默认项和开放列表；管理员在前端覆盖保存 Key 前，运行时回退读取 `.env` 中的 `DASHSCOPE_API_KEY`）：
 - `qwen-audio-3.1-asr-flash-filetrans`（默认）
@@ -16,7 +16,7 @@
 
 ## 传输边界与费用说明
 
-- **输入格式与上限**：应用本地上传入口接收不超过 2 GB（2,000,000,000 字节）、最长 2 小时的多格式视频（`.mp4`、`.mov`、`.mkv`、`.webm`、`.avi`、`.flv`、`.ts`、`.m4v`；支持 H.264/HEVC/VP9/AV1 视频与 AAC/MP3/Opus/FLAC 或无音轨）。Bilibili 轻量模式优先平台字幕或 ≤64 MiB 独立音轨，勾选「结合画面」时媒体上限 256 MiB（兼容标准 443 与 `*.bilivideo.com` / `*.bilivideo.cn` 高位 HTTPS CDN 端口）。
+- **输入格式与上限**：应用本地上传入口接收不超过 2 GB（2,000,000,000 字节）、最长 2 小时的多格式视频（`.mp4`、`.mov`、`.mkv`、`.webm`、`.avi`、`.flv`、`.ts`、`.m4v`；支持 H.264/HEVC/VP9/AV1 视频与 AAC/MP3/Opus/FLAC 或无音轨）。Bilibili 轻量模式优先平台字幕或 ≤64 MiB 独立音轨，勾选「结合画面」时媒体上限 256 MiB（兼容标准 443 与 `*.bilivideo.com` / `*.bilivideo.cn` 高位 HTTPS CDN 端口）。YouTube 轻量模式优先多语种平台字幕（人工字幕优先、其次原声自动字幕，`json3` 优先 / `vtt` 兜底），无有效字幕时取 ≤64 MiB 独立音轨走 ASR；勾选「结合画面」时优先 `≤720p` 且 ≤256 MiB 的流（超限自动向 `480p`/`360p` 降级），并按编码自动无损封装为 `.mp4` 或 `.mkv`；可选配置 `YOUTUBE_PROXY` 与只读 `YOUTUBE_COOKIES_FILE`（Worker 按任务拷贝使用）。
 - **思考、容错与断点复用**：各摘要模型在多批视觉事实提取阶段（`visual_facts_only=True`）关闭思考并输出 JSON 事实；批次提取通过 `VISUAL_BATCH_CONCURRENCY`（默认 `3`）并发执行，单批内个别异常或越界条目会被过滤告警（保留至少 1 条合法视觉事实即可继续）。Bilibili「结合画面」模式会持久化 ASR 转写与已完成批次的 `visual_facts`，手动重试时自动跳过已完成阶段，不暗中重发付费请求。最终单语 Markdown 笔记生成阶段开启思考（`enable_thinking=True`），流式读取仅保留 `content` 正文。ASR 复用 `DASHSCOPE_BASE_URL` 主机名（默认 `maas.qianwenaiapi.com`），单次 HTTP 与 OSS 上传超时 `30s` 并内置瞬态重试，整体超时 `600s`；摘要请求等待预算由 `SUMMARY_TIMEOUT_SECONDS` 控制（兼容旧变量 `DEEPSEEK_SUMMARY_TIMEOUT_SECONDS`，默认 `3600` 秒）。超时后先核对控制台用量，再决定是否手动重试。
 - **临时副本清理边界**：千问平台临时 OSS 音频对象（`oss://dashscope-instant/...`）按供应商规则在 **48 小时**后自然到期清理，删除任务不会即时物理删除平台临时副本；供应商处理副本保留遵守各自平台规则。[千问文档](https://platform.qianwenai.com/docs/developer-guides/multimodal/vision) · [Qwen3.8-Omni-Flash](https://help.aliyun.com/zh/model-studio/qwen-omni)
 

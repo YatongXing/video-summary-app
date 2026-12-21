@@ -79,27 +79,27 @@ def test_pluggable_provider_registration(monkeypatch):
     config.reset_settings_cache()
     monkeypatch.setenv("URL_IMPORT_ENABLED", "true")
 
-    class DummyYouTubeProvider:
-        platform = "youtube-test"
-        display_name = "YouTube"
+    class DummyCustomProvider:
+        platform = "vimeo-test"
+        display_name = "Vimeo"
 
         def enabled(self) -> bool:
             return True
 
         def can_handle(self, url: str) -> bool:
-            return "youtube.com/" in url
+            return "vimeo.com/" in url
 
         def parse_url(self, url: str) -> base.ParsedSource:
-            return base.ParsedSource(platform=self.platform, canonical_url=url, display_name="yt-demo", meta={"raw": url})
+            return base.ParsedSource(platform=self.platform, canonical_url=url, display_name="vimeo-demo", meta={"raw": url})
 
         def fetch(self, parsed: base.ParsedSource, work_dir: Path, *, combine_visual: bool = False, checkpoint=None):
             raise NotImplementedError
 
-    registry.register_provider(DummyYouTubeProvider())
+    registry.register_provider(DummyCustomProvider())
     try:
-        provider, parsed = registry.resolve_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
-        assert provider.platform == "youtube-test"
-        assert parsed.display_name == "yt-demo"
+        provider, parsed = registry.resolve_url("https://vimeo.com/123456")
+        assert provider.platform == "vimeo-test"
+        assert parsed.display_name == "vimeo-demo"
     finally:
-        registry._PROVIDERS.pop("youtube-test", None)
+        registry._PROVIDERS.pop("vimeo-test", None)
         config.reset_settings_cache()

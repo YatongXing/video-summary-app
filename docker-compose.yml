@@ -22,6 +22,7 @@ x-app-env: &runtime-env
   AUTH_COOKIE_SECURE: ${AUTH_COOKIE_SECURE:-false}
   URL_IMPORT_ENABLED: ${URL_IMPORT_ENABLED:-true}
   BILIBILI_IMPORT_ENABLED: ${BILIBILI_IMPORT_ENABLED:-true}
+  YOUTUBE_IMPORT_ENABLED: ${YOUTUBE_IMPORT_ENABLED:-true}
   SUPPORT_EMAIL: ${SUPPORT_EMAIL:-}
   MODEL_SECRET_ENCRYPTION_KEY: ${MODEL_SECRET_ENCRYPTION_KEY:-}
   ALLOW_PRIVATE_MODEL_URLS: ${ALLOW_PRIVATE_MODEL_URLS:-false}
@@ -92,6 +93,19 @@ services:
       timeout: 3s
       retries: 15
 
+  pot-provider:
+    image: ${VSA_POT_PROVIDER_IMAGE:-brainicism/bgutil-ytdlp-pot-provider:latest}
+    pull_policy: ${VSA_PULL_POLICY:-missing}
+    restart: unless-stopped
+    init: true
+    networks: [private, egress]
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      HTTP_PROXY: ${YOUTUBE_PROXY:-}
+      HTTPS_PROXY: ${YOUTUBE_PROXY:-}
+      NO_PROXY: localhost,127.0.0.1,pot-provider,api,db,object-store
+
   worker:
     image: ${VSA_WORKER_IMAGE:-video-summary-app-backend:local}
     pull_policy: ${VSA_PULL_POLICY:-missing}
@@ -99,6 +113,8 @@ services:
     restart: unless-stopped
     user: "10001:10001"
     networks: [private, egress]
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     environment:
       <<: *runtime-env
       WORKER_PROCESSOR_MODE: ${WORKER_PROCESSOR_MODE:-auto}
@@ -114,6 +130,9 @@ services:
       DASHSCOPE_API_KEY: ${DASHSCOPE_API_KEY:-}
       DASHSCOPE_BASE_URL: ${DASHSCOPE_BASE_URL:-https://maas.qianwenaiapi.com/compatible-mode/v1}
       QWEN_MODEL: ${QWEN_MODEL:-qwen3.8-omni-flash}
+      YOUTUBE_PROXY: ${YOUTUBE_PROXY:-}
+      YOUTUBE_COOKIES_FILE: ${YOUTUBE_COOKIES_FILE:-}
+      YOUTUBE_POT_SERVER_URL: ${YOUTUBE_POT_SERVER_URL:-http://pot-provider:4416}
     command: ["python", "-m", "app.worker"]
     depends_on:
       db:
@@ -122,6 +141,8 @@ services:
         condition: service_healthy
       api:
         condition: service_healthy
+      pot-provider:
+        condition: service_started
     healthcheck:
       test: ["CMD", "python", "-m", "app.worker", "--healthcheck"]
       interval: 15s

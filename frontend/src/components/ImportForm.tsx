@@ -174,7 +174,7 @@ export default function ImportForm({
   const missingRequiredModels = missingVideoModels || missingAsrModels
   const acceptAttr = supportedExtensions.join(',')
   const extsLabel = supportedExtensions.map(e => e.replace('.', '').toUpperCase()).join(' / ')
-  const platformsLabel = enabledPlatforms.length > 0 ? enabledPlatforms.map(p => p.name).join(' / ') : 'Bilibili'
+  const platformsLabel = enabledPlatforms.length > 0 ? enabledPlatforms.map(p => p.name).join(' / ') : 'Bilibili / YouTube'
   const isDragActive = active && source === 'local' && !busy
 
   const handleSelectedFiles = useCallback((files: FileList | null, items?: DataTransferItemList | null) => {
@@ -543,7 +543,7 @@ export default function ImportForm({
               <>
                 <div className="field">
                   <label htmlFor="video-url">{t.importForm.urlLabel}</label>
-                  <input id="video-url" name="video-url" type="url" placeholder="https://www.bilibili.com/video/BVxxxxxxxxxx/" required maxLength={4096} autoComplete="off" spellCheck={false} value={url} onChange={(e) => { setUrl(e.target.value); setRights(false) }} disabled={busy} aria-describedby="url-help" />
+                  <input id="video-url" name="video-url" type="url" placeholder={t.importForm.urlPlaceholder} required maxLength={4096} autoComplete="off" spellCheck={false} value={url} onChange={(e) => { setUrl(e.target.value); setRights(false) }} disabled={busy} aria-describedby="url-help" />
                   <span className="field-help" id="url-help">{t.importForm.urlHelp(platformsLabel)}</span>
                 </div>
                 <label className="rights-confirmation combine-visual-option">
