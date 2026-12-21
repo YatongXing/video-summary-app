@@ -22,6 +22,8 @@ def test_health_and_public_config():
     assert ".webm" in data["supported_extensions"]
     assert "enabled_platforms" in data
     assert any(p["id"] == "bilibili" for p in data["enabled_platforms"])
+    assert any(p["id"] == "youtube" for p in data["enabled_platforms"])
+    assert data["youtube_import_enabled"] is True
 
 
 def test_unauthenticated_routes_return_401():

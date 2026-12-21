@@ -22,9 +22,12 @@ def _ensure_defaults() -> None:
         return
     _INITIALIZED = True
     from app.sources.bilibili import BilibiliProvider
+    from app.sources.youtube import YouTubeProvider
 
     if "bilibili" not in _PROVIDERS:
         register_provider(BilibiliProvider())
+    if "youtube" not in _PROVIDERS:
+        register_provider(YouTubeProvider())
 
 
 def get_provider(platform: str) -> SourceProvider | None:

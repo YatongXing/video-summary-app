@@ -102,6 +102,10 @@ class Settings:
     # Sources & public config
     url_import_enabled: bool
     bilibili_import_enabled: bool
+    youtube_import_enabled: bool
+    youtube_proxy: str
+    youtube_cookies_file: str
+    youtube_pot_server_url: str
     support_email: str
 
     # Models & ASR
@@ -182,6 +186,10 @@ def load_settings() -> Settings:
         work_dir=Path(os.getenv("WORK_DIR", "/tmp/vsa-work")),
         url_import_enabled=_bool_env("URL_IMPORT_ENABLED", True),
         bilibili_import_enabled=_bool_env("BILIBILI_IMPORT_ENABLED", True),
+        youtube_import_enabled=_bool_env("YOUTUBE_IMPORT_ENABLED", True),
+        youtube_proxy=os.getenv("YOUTUBE_PROXY", "").strip(),
+        youtube_cookies_file=os.getenv("YOUTUBE_COOKIES_FILE", "").strip(),
+        youtube_pot_server_url=os.getenv("YOUTUBE_POT_SERVER_URL", "").strip(),
         support_email=os.getenv("SUPPORT_EMAIL", "").strip(),
         worker_processor_mode=os.getenv("WORKER_PROCESSOR_MODE", "auto").strip().lower(),
         model_calls_enabled_raw=os.getenv("MODEL_CALLS_ENABLED", "auto").strip().lower(),

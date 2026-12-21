@@ -6,9 +6,9 @@
 
 ## 1. 一键启动内部发生了什么
 
-执行 `docker compose up -d --build` 后，Compose 会按依赖顺序拉起精简后的 **5 个无共享卷服务**（`db`、`object-store`、`api`、`worker`、`web`）：
+执行 `docker compose up -d --build` 后，Compose 会按依赖顺序拉起 **6 个无共享卷服务**（`db`、`object-store`、`api`、`pot-provider`、`worker`、`web`）：
 
-1. **多阶段构建**：`web` 通过 [Dockerfile.web](../deploy/Dockerfile.web) 在容器内用 Node 22 编译前端静态产物，再交给 UID `10001` 的非特权 Nginx 反向代理（配置模板见 [nginx.conf.template](../deploy/nginx.conf.template) 与 [nginx-unpriv.conf](../deploy/nginx-unpriv.conf)）；`api` 与 `worker` 共用后端镜像（[Dockerfile](../backend/Dockerfile)），内置 `ffmpeg` 与 `yt-dlp`（Bilibili 提取在 `worker` 内通过 SSRF 白名单与公网 IP 校验直接执行，不再需要独立下载容器）。
+1. **多阶段构建**：`web` 通过 [Dockerfile.web](../deploy/Dockerfile.web) 在容器内用 Node 22 编译前端静态产物，再交给 UID `10001` 的非特权 Nginx 反向代理（配置模板见 [nginx.conf.template](../deploy/nginx.conf.template) 与 [nginx-unpriv.conf](../deploy/nginx-unpriv.conf)）；`api` 与 `worker` 共用后端镜像（[Dockerfile](../backend/Dockerfile)），内置 `ffmpeg`、**Deno** 运行时、`yt-dlp[default]` 与 `bgutil-ytdlp-pot-provider` 插件（Bilibili 与 YouTube 提取均在 `worker` 内通过白名单校验直接执行）。默认常驻 `pot-provider`（`brainicism/bgutil-ytdlp-pot-provider:latest`）自动为 `worker` 签发 YouTube PO Token；如需代理或登录态，可在 `.env` 配置 `YOUTUBE_PROXY`（Docker 内连接宿主机代理请用 `host.docker.internal`）、`YOUTUBE_COOKIES_FILE`（支持 `:ro` 只读挂载，Worker 按任务拷贝使用）或自定义 `YOUTUBE_POT_SERVER_URL`。
 2. **基础设施就绪**：拉起 `db`（PostgreSQL 17，单库用户 `vsa`）与 `object-store`（RustFS 1.0.4，通用 S3 兼容接口）并等待健康检查通过。
 3. **启动时幂等初始化**：`api` 与 `worker` 启动时自动执行基线迁移（`migrations.ensure_migrated()`）并自动创建/校验 S3 存储桶（`storage.ensure_bucket()`），无需独立的 `bootstrap` 容器。
 4. **启动业务服务**：`api`、`worker`（默认 `WORKER_CONCURRENCY=2` 并发任务槽位）与 `web` 就绪，仅绑定 `127.0.0.1:${APP_PORT:-8080}`（默认 `http://localhost:8080`）。
@@ -44,7 +44,7 @@ docker run --rm --mount "type=bind,source=${PWD},target=/out" --entrypoint ffmpe
   -c:v libx264 -pix_fmt yuv420p -c:a aac -shortest /out/sample.mp4
 ```
 
-5. 上传 `sample.mp4`（或提交合法 HTTPS Bilibili BV 播放页链接），等待任务变为 `Completed`，即可查看 Markdown 笔记、展开底部折叠字幕、复制全文或导出 `.md`。
+5. 上传 `sample.mp4`（或提交合法 HTTPS Bilibili BV 播放页 / YouTube 单视频链接），等待任务变为 `Completed`，即可查看 Markdown 笔记、展开底部折叠字幕、复制全文或导出 `.md`。
 
 ---
 
@@ -107,7 +107,7 @@ docker compose up -d
 
 # 查看运行状态与日志
 docker compose ps
-docker compose logs --tail 80 api worker web
+docker compose logs --tail 80 api worker pot-provider web
 ```
 
 如需接入云端 PostgreSQL 或托管 S3 兼容对象存储，只需在 `.env` 配置通用 `S3_ENDPOINT_URL`、`S3_BUCKET`、`S3_ACCESS_KEY`、`S3_SECRET_KEY`、`S3_REGION`、`S3_ADDRESSING_STYLE` 及数据库凭据（`VSA_DB_*`）。
@@ -118,4 +118,5 @@ docker compose logs --tail 80 api worker web
 | 从 `v1.8.x` 旧版升级 | `v1.9.0` 已将历史迁移整合为单用户基线 `001_initial_schema.sql`，**不兼容旧三角色数据库卷**；请使用新 Compose 项目名或执行 `docker compose down -v` 全新初始化。 |
 | 端口 `8080` 被占用 | 在 `.env` 修改 `APP_PORT=18081` 等空闲端口后重新执行 `docker compose up -d`。 |
 | 媒体校验失败 | 确认本地视频为 `.mp4`/`.mov`/`.mkv`/`.webm`/`.avi`/`.flv`/`.ts`/`.m4v`（H.264/HEVC/VP9/AV1 视频，AAC/MP3/Opus/FLAC 或无音轨），时长 ≤ 2 小时、大小 ≤ 2 GB。 |
+| YouTube 导入提示受限 / 不可用 | 确认 `.env` 中 `YOUTUBE_PROXY` 是否正确（Docker 内连接宿主机代理应使用 `host.docker.internal` 而非 `127.0.0.1`），检查 `pot-provider` 日志并按需挂载只读 `YOUTUBE_COOKIES_FILE`。 |
 | 完全重置本机测试实例 | **注意会清空全部数据**：执行 `docker compose down -v`。 |

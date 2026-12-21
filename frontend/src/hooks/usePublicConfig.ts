@@ -41,7 +41,9 @@ export function usePublicConfig() {
     : availableAsrModels[0]
 
   const enabledPlatforms = Array.isArray(config.enabled_platforms) ? config.enabled_platforms : []
-  const urlImportEnabled = Boolean(config.url_import_enabled ?? config.bilibili_import_enabled)
+  const urlImportEnabled = Boolean(
+    config.url_import_enabled ?? config.bilibili_import_enabled ?? config.youtube_import_enabled
+  )
   const supportedExtensions = Array.isArray(config.supported_extensions) && config.supported_extensions.length > 0
     ? config.supported_extensions
     : DEFAULT_SUPPORTED_EXTENSIONS

@@ -8,12 +8,15 @@ RUN sed -i "s|http://deb.debian.org|https://deb.debian.org|g" /etc/apt/sources.l
     && apt-get install -y --no-install-recommends ffmpeg fonts-dejavu-core \
     && rm -rf /var/lib/apt/lists/*
 
+COPY --from=denoland/deno:bin /deno /usr/local/bin/deno
+
 WORKDIR /srv
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 COPY app ./app
 
-RUN useradd --system --uid 10001 --create-home appuser \
+RUN chmod 755 /usr/local/bin/deno \
+    && useradd --system --uid 10001 --create-home appuser \
     && mkdir -p /tmp/vsa-work \
     && chown -R appuser:appuser /tmp/vsa-work
 USER appuser

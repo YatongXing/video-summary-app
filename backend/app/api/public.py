@@ -33,6 +33,7 @@ def public_config(response: Response):
         "url_import_enabled": bool(platforms),
         "enabled_platforms": platforms,
         "bilibili_import_enabled": any(p["id"] == "bilibili" for p in platforms),
+        "youtube_import_enabled": any(p["id"] == "youtube" for p in platforms),
         "supported_extensions": list(SUPPORTED_EXTENSIONS),
         "max_upload_bytes": settings.media_max_bytes,
     }
