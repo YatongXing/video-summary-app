@@ -13,7 +13,6 @@ from uuid import uuid4
 from app.ai.models.registry import (
     available_models,
     build_adapter,
-    deepseek_enabled,
     default_model_id,
     resolve_model_alias,
 )
@@ -88,8 +87,6 @@ def build_configured_processor():
     if mode == "disabled" and enabled == "false":
         return None
     if mode == "offline" and enabled == "false":
-        if deepseek_enabled():
-            raise ValueError("DeepSeek requires external model mode")
         return lambda context: execute_task(context, adapter=None)
     if mode not in ("auto", "real", "qwen") or enabled not in ("auto", "true", "false"):
         raise ValueError("WORKER_PROCESSOR_MODE and MODEL_CALLS_ENABLED do not match")

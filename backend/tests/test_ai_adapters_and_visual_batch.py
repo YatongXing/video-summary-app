@@ -9,7 +9,7 @@ from app.ai import contracts, result_contract, visual_batch
 from app.ai.asr import base as asr_base, dashscope as asr_dashscope, temp_upload
 from app.ai.models import offline, registry as model_registry
 from app.ai.models.openai_compat import OpenAICompatibleModelAdapter
-from app.core.config import reset_settings_cache
+from app.core.config import get_settings, reset_settings_cache
 
 
 def test_markdown_sanitizer_strips_outer_fence_and_html():
@@ -212,3 +212,36 @@ def test_temp_upload_retries_once_on_transient_timeout(tmp_path, monkeypatch):
     oss_url = temp_upload.upload_audio(audio_file, fake_get_policy, lambda: True)
     assert oss_url.startswith("oss://dashscope-instant/test/dir/")
     assert calls["count"] == 2
+
+
+def test_removed_model_list_env_vars_are_ignored(monkeypatch):
+    for name, value in (
+        ("QWEN_MODEL", "custom-qwen"),
+        ("DEEPSEEK_ENABLED", "true"),
+        ("DEEPSEEK_MODEL", "custom-deepseek"),
+        ("QWEN_FLASH_ENABLED", "true"),
+        ("QWEN_FLASH_MODEL", "custom-flash"),
+        ("ASR_MODEL", "custom-asr"),
+        ("AVAILABLE_ASR_MODELS", "custom-asr,other-asr"),
+    ):
+        monkeypatch.setenv(name, value)
+    reset_settings_cache()
+    try:
+        settings = get_settings()
+        for attr in (
+            "qwen_model",
+            "deepseek_enabled_raw",
+            "deepseek_model",
+            "qwen_flash_enabled_raw",
+            "qwen_flash_model",
+            "asr_model",
+            "available_asr_models_raw",
+        ):
+            assert not hasattr(settings, attr)
+        assert model_registry.qwen_model_id() == model_registry.QWEN_MODEL
+        assert model_registry.qwen_flash_model_id() == model_registry.QWEN_FLASH_MODEL
+        assert model_registry.deepseek_model_id() == model_registry.DEEPSEEK_MODEL
+        assert asr_base.default_asr_model_id() == asr_base.DEFAULT_ASR_MODEL
+        assert asr_base.available_asr_models() == [m[0] for m in asr_base.PREDEFINED_ASR_MODELS]
+    finally:
+        reset_settings_cache()

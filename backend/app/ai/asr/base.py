@@ -7,7 +7,6 @@ import re
 from typing import Callable, Protocol
 
 from app.ai.contracts import TranscriptSegment
-from app.core.config import get_settings
 from app.core.errors import InputError
 
 DEFAULT_ASR_MODEL = "qwen-audio-3.1-asr-flash-filetrans"
@@ -76,9 +75,6 @@ def register_asr_model(spec: AsrModelSpec) -> None:
 
 def default_asr_model_id() -> str:
     _ensure_defaults()
-    env_model = get_settings().asr_model
-    if env_model and ASR_MODEL_ID_PATTERN.fullmatch(env_model):
-        return env_model
     for spec in ASR_REGISTRY.values():
         if spec.is_default:
             return spec.id
@@ -88,19 +84,6 @@ def default_asr_model_id() -> str:
 def available_asr_models() -> list[str]:
     _ensure_defaults()
     default_id = default_asr_model_id()
-    raw_env = get_settings().available_asr_models_raw
-    if raw_env:
-        parsed: list[str] = []
-        for token in raw_env.split(","):
-            item = token.strip()
-            if item and ASR_MODEL_ID_PATTERN.fullmatch(item) and item not in parsed:
-                parsed.append(item)
-        if parsed:
-            if default_id in parsed:
-                parsed.remove(default_id)
-            parsed.insert(0, default_id)
-            return parsed
-
     ordered: list[str] = []
     if (default_id in ASR_REGISTRY and ASR_REGISTRY[default_id].enabled()) or default_id not in ASR_REGISTRY:
         ordered.append(default_id)

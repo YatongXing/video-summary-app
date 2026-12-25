@@ -114,13 +114,6 @@ class Settings:
     dashscope_api_key: str
     dashscope_api_key_configured: bool
     dashscope_base_url: str
-    qwen_model: str
-    qwen_flash_enabled_raw: str
-    qwen_flash_model: str
-    deepseek_enabled_raw: str
-    deepseek_model: str
-    asr_model: str
-    available_asr_models_raw: str
     model_adapter_timeout_seconds: float
     summary_timeout_seconds: int
     model_secret_encryption_key: str
@@ -199,14 +192,6 @@ def load_settings() -> Settings:
             os.getenv("DASHSCOPE_BASE_URL", "https://maas.qianwenaiapi.com/compatible-mode/v1").strip()
             or "https://maas.qianwenaiapi.com/compatible-mode/v1"
         ),
-        qwen_model=os.getenv("QWEN_MODEL", "qwen3.8-omni-flash").strip() or "qwen3.8-omni-flash",
-        qwen_flash_enabled_raw=os.getenv("QWEN_FLASH_ENABLED", "auto").strip().lower(),
-        qwen_flash_model=os.getenv("QWEN_FLASH_MODEL", "qwen3.8-flash").strip() or "qwen3.8-flash",
-        deepseek_enabled_raw=os.getenv("DEEPSEEK_ENABLED", "auto").strip().lower(),
-        deepseek_model=os.getenv("DEEPSEEK_MODEL", "deepseek-v4.1-flash-1214").strip() or "deepseek-v4.1-flash-1214",
-        asr_model=os.getenv("ASR_MODEL", "qwen-audio-3.1-asr-flash-filetrans").strip()
-        or "qwen-audio-3.1-asr-flash-filetrans",
-        available_asr_models_raw=os.getenv("AVAILABLE_ASR_MODELS", "").strip(),
         model_adapter_timeout_seconds=_float_env("MODEL_ADAPTER_TIMEOUT_SECONDS", 120.0, minimum=1.0),
         summary_timeout_seconds=_int_env(
             "SUMMARY_TIMEOUT_SECONDS",

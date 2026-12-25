@@ -58,7 +58,6 @@ docker run --rm --mount "type=bind,source=${PWD},target=/out" --entrypoint ffmpe
 
 ```dotenv
 DASHSCOPE_API_KEY=sk-your-key
-DEEPSEEK_ENABLED=auto
 # 生产环境（AUTH_COOKIE_SECURE=true）保存自定义 API Key 时必填：
 # MODEL_SECRET_ENCRYPTION_KEY=<python -c "import secrets; print(secrets.token_urlsafe(32))">
 # 如需在自定义供应商中接入本机 Ollama / 局域网模型，可开启（默认关闭防 SSRF）：
@@ -72,7 +71,7 @@ docker compose up -d
 curl -fsS http://127.0.0.1:8080/api/config/public
 ```
 
-返回的数据将包含 `available_models`（如 `["qwen3.8-omni-flash", "qwen3.8-flash", "deepseek-v4.1-flash-1214"]`）、`available_asr_models`、`supported_extensions` 与 `enabled_platforms`。若想仅开放默认模型，请将 `DEEPSEEK_ENABLED=false` 与 `QWEN_FLASH_ENABLED=false`。
+返回的数据将包含 `available_models`（如 `["qwen3.8-omni-flash", "qwen3.8-flash", "deepseek-v4.1-flash-1214"]`）、`available_asr_models`、`supported_extensions` 与 `enabled_platforms`。如需调整内置千问供应商的开放模型列表，管理员可登录后在左侧 **模型管理** 页面直接勾选启停。
 
 ### 方式 B：在前端「模型管理」页面配置自定义供应商
 

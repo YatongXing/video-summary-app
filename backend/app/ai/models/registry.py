@@ -59,23 +59,21 @@ def model_calls_enabled() -> bool:
     return raw == "true"
 
 
-def _optional_model_enabled(raw: str) -> bool:
+def _optional_model_enabled() -> bool:
     settings = get_settings()
-    if raw == "auto":
-        if settings.worker_processor_mode == "offline":
-            return False
-        if settings.model_calls_enabled_raw == "false":
-            return False
-        return has_dashscope_key()
-    return raw == "true"
+    if settings.worker_processor_mode == "offline":
+        return False
+    if settings.model_calls_enabled_raw == "false":
+        return False
+    return has_dashscope_key()
 
 
 def deepseek_enabled() -> bool:
-    return _optional_model_enabled(get_settings().deepseek_enabled_raw)
+    return _optional_model_enabled()
 
 
 def qwen_flash_enabled() -> bool:
-    return _optional_model_enabled(get_settings().qwen_flash_enabled_raw)
+    return _optional_model_enabled()
 
 
 def dashscope_base_url() -> str:
@@ -85,18 +83,15 @@ def dashscope_base_url() -> str:
 
 
 def qwen_model_id() -> str:
-    candidate = get_settings().qwen_model
-    return candidate if MODEL_ID_PATTERN.fullmatch(candidate) else QWEN_MODEL
+    return QWEN_MODEL
 
 
 def deepseek_model_id() -> str:
-    candidate = get_settings().deepseek_model
-    return candidate if MODEL_ID_PATTERN.fullmatch(candidate) else DEEPSEEK_MODEL
+    return DEEPSEEK_MODEL
 
 
 def qwen_flash_model_id() -> str:
-    candidate = get_settings().qwen_flash_model
-    return candidate if MODEL_ID_PATTERN.fullmatch(candidate) else QWEN_FLASH_MODEL
+    return QWEN_FLASH_MODEL
 
 
 def resolve_model_alias(model_id: str) -> str:
