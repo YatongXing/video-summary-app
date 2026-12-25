@@ -80,7 +80,7 @@ docker run --rm vsa-backend-test python -m pytest -v -o cache_dir=/tmp/pytest_ca
 | **PostgreSQL 17、RustFS 1.0.4** | 由根目录 `docker-compose.yml` 自动拉起，`api` / `worker` 启动时自动执行基线迁移与存储桶初始化，宿主机无需单独安装。 |
 | **Python 运行库、FFmpeg / FFprobe、Deno、yt-dlp[default]** | 由后端镜像统一内置安装（含 `yt-dlp-ejs` 与 `bgutil-ytdlp-pot-provider` 插件，支持 Bilibili / YouTube 抓取与多格式转码），宿主机无需预装 FFmpeg 或 Deno。 |
 | **PO Token Sidecar（`pot-provider`）** | 由根目录 `docker-compose.yml` 默认拉起（`brainicism/bgutil-ytdlp-pot-provider:latest`），与 `worker` 自动互联用于降低 YouTube BotGuard 风控拦截。 |
-| **模型账户（可选）** | `DASHSCOPE_API_KEY` 留空即进入离线演示模式；需要真实生成笔记时，准备千问服务按量 `DASHSCOPE_API_KEY` 并保证容器可访问千问 API（详见 [千问模型与临时音频配置](guides/QWEN_OSS.md)）。 |
+| **模型账户（可选）** | `DASHSCOPE_API_KEY` 留空即进入离线演示模式；需要真实生成笔记时，准备千问服务按量 `DASHSCOPE_API_KEY` 并保证容器可访问千问 API。 |
 | **临时媒体传输** | Qwen 与 DeepSeek 均复用千问平台临时 OSS 上传音轨执行异步 ASR，无需自建阿里云私有 OSS 桶。 |
 
 准备好后，回到 [README](../README.md) 或打开 [从这里开始](GETTING_STARTED.md) 启动服务。

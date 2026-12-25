@@ -54,7 +54,7 @@ docker run --rm --mount "type=bind,source=${PWD},target=/out" --entrypoint ffmpe
 
 ### 方式 A：通过 `.env` 自动启用内置千问供应商
 
-编辑根目录 `.env` 并填入按量计费的 `DASHSCOPE_API_KEY`（详见 [千问模型与临时音频配置](guides/QWEN_OSS.md)）：
+编辑根目录 `.env` 并填入按量计费的 `DASHSCOPE_API_KEY`：
 
 ```dotenv
 DASHSCOPE_API_KEY=sk-your-key

@@ -15,9 +15,6 @@
 /docs/*
 !/docs/GETTING_STARTED.md
 !/docs/DEPENDENCIES.md
-!/docs/guides/
-/docs/guides/*
-!/docs/guides/QWEN_OSS.md
 /deploy/README.md
 /.runtime/
 /AGENTS.md
