@@ -1,8 +1,6 @@
 **/.env
 **/.env.*
 !**/.env.example
-**/compose.env
-**/wp07.env
 **/.venv/
 **/__pycache__/
 **/.pytest_cache/
@@ -10,11 +8,10 @@
 **/dist/
 **/.vite/
 *.py[cod]
-/release/
 # 仅公开新用户启动与使用须知文档，其余内部文档与归档留在本机
 /docs/*
 !/docs/GETTING_STARTED.md
 !/docs/DEPENDENCIES.md
 /deploy/README.md
-/.runtime/
 /AGENTS.md
+/.agents/
