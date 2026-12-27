@@ -68,7 +68,6 @@ class Settings:
     auth_register_source_limit: int
     admin_search_actor_limit: int
     admin_search_source_limit: int
-    max_signed_in_accounts: int
 
     # Quota
     user_credit_limit: int
@@ -84,16 +83,17 @@ class Settings:
     cleanup_enabled: bool
     cleanup_poll_seconds: float
     task_retention_days: int
-    audit_deletion_retention_days: int
+    task_max_retries: int
     visual_batch_concurrency: int
+    visual_sample_interval_seconds: float
+    visual_max_samples: int
+    visual_max_batches: int
 
     # Media limits & binaries
     media_max_bytes: int
     media_max_duration_seconds: int
     media_probe_timeout_seconds: int
     import_upload_timeout_seconds: int
-    preprocess_frame_interval_seconds: float
-    preprocess_frame_width: int
     preprocess_timeout_seconds: float
     ffmpeg_bin: str
     ffprobe_bin: str
@@ -109,12 +109,6 @@ class Settings:
     support_email: str
 
     # Models & ASR
-    worker_processor_mode: str
-    model_calls_enabled_raw: str
-    dashscope_api_key: str
-    dashscope_api_key_configured: bool
-    dashscope_base_url: str
-    model_adapter_timeout_seconds: float
     summary_timeout_seconds: int
     model_secret_encryption_key: str
     allow_private_model_urls: bool
@@ -153,7 +147,6 @@ def load_settings() -> Settings:
         auth_register_source_limit=_int_env("AUTH_REGISTER_SOURCE_LIMIT", 20, minimum=1),
         admin_search_actor_limit=_int_env("ADMIN_SEARCH_ACTOR_LIMIT", 60, minimum=1),
         admin_search_source_limit=_int_env("ADMIN_SEARCH_SOURCE_LIMIT", 300, minimum=1),
-        max_signed_in_accounts=_int_env("MAX_SIGNED_IN_ACCOUNTS", 3, minimum=1, maximum=10),
         user_credit_limit=_int_env("USER_CREDIT_LIMIT", 1, minimum=1, maximum=1000),
         user_credit_recovery_seconds=_int_env("USER_CREDIT_RECOVERY_SECONDS", 21600, minimum=60),
         queue_global_concurrency=_int_env("QUEUE_GLOBAL_CONCURRENCY", 4, minimum=1, maximum=100),
@@ -165,14 +158,15 @@ def load_settings() -> Settings:
         cleanup_enabled=_bool_env("CLEANUP_ENABLED", True),
         cleanup_poll_seconds=_float_env("CLEANUP_POLL_SECONDS", 30.0, minimum=1.0),
         task_retention_days=_int_env("TASK_RETENTION_DAYS", 30, minimum=1),
-        audit_deletion_retention_days=_int_env("AUDIT_DELETION_RETENTION_DAYS", 90, minimum=1),
+        task_max_retries=_int_env("TASK_MAX_RETRIES", 20, minimum=1, maximum=100),
         visual_batch_concurrency=_int_env("VISUAL_BATCH_CONCURRENCY", 3, minimum=1, maximum=16),
+        visual_sample_interval_seconds=_float_env("VISUAL_SAMPLE_INTERVAL_SECONDS", 6.0, minimum=1.0),
+        visual_max_samples=_int_env("VISUAL_MAX_SAMPLES", 240, minimum=4, maximum=1000),
+        visual_max_batches=_int_env("VISUAL_MAX_BATCHES", 20, minimum=1, maximum=50),
         media_max_bytes=_int_env("MEDIA_MAX_BYTES", 2_000_000_000, minimum=1024),
         media_max_duration_seconds=_int_env("MEDIA_MAX_DURATION_SECONDS", 7200, minimum=1),
         media_probe_timeout_seconds=_int_env("MEDIA_PROBE_TIMEOUT_SECONDS", 30, minimum=1, maximum=120),
         import_upload_timeout_seconds=_int_env("IMPORT_UPLOAD_TIMEOUT_SECONDS", 1800, minimum=1, maximum=3600),
-        preprocess_frame_interval_seconds=_float_env("PREPROCESS_FRAME_INTERVAL_SECONDS", 10.0, minimum=0.1),
-        preprocess_frame_width=_int_env("PREPROCESS_FRAME_WIDTH", 768, minimum=64, maximum=3840),
         preprocess_timeout_seconds=_float_env("PREPROCESS_TIMEOUT_SECONDS", 1800.0, minimum=1.0),
         ffmpeg_bin=os.getenv("FFMPEG_BIN", "ffmpeg").strip() or "ffmpeg",
         ffprobe_bin=os.getenv("FFPROBE_BIN", "ffprobe").strip() or "ffprobe",
@@ -184,21 +178,7 @@ def load_settings() -> Settings:
         youtube_cookies_file=os.getenv("YOUTUBE_COOKIES_FILE", "").strip(),
         youtube_pot_server_url=os.getenv("YOUTUBE_POT_SERVER_URL", "").strip(),
         support_email=os.getenv("SUPPORT_EMAIL", "").strip(),
-        worker_processor_mode=os.getenv("WORKER_PROCESSOR_MODE", "auto").strip().lower(),
-        model_calls_enabled_raw=os.getenv("MODEL_CALLS_ENABLED", "auto").strip().lower(),
-        dashscope_api_key=os.getenv("DASHSCOPE_API_KEY", "").strip(),
-        dashscope_api_key_configured=_bool_env("DASHSCOPE_API_KEY_CONFIGURED", False),
-        dashscope_base_url=(
-            os.getenv("DASHSCOPE_BASE_URL", "https://maas.qianwenaiapi.com/compatible-mode/v1").strip()
-            or "https://maas.qianwenaiapi.com/compatible-mode/v1"
-        ),
-        model_adapter_timeout_seconds=_float_env("MODEL_ADAPTER_TIMEOUT_SECONDS", 120.0, minimum=1.0),
-        summary_timeout_seconds=_int_env(
-            "SUMMARY_TIMEOUT_SECONDS",
-            _int_env("DEEPSEEK_SUMMARY_TIMEOUT_SECONDS", 3600, minimum=1, maximum=3600),
-            minimum=1,
-            maximum=3600,
-        ),
+        summary_timeout_seconds=_int_env("SUMMARY_TIMEOUT_SECONDS", 3600, minimum=1, maximum=3600),
         model_secret_encryption_key=os.getenv("MODEL_SECRET_ENCRYPTION_KEY", "").strip(),
         allow_private_model_urls=_bool_env("ALLOW_PRIVATE_MODEL_URLS", False),
     )

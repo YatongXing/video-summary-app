@@ -1,19 +1,19 @@
 export type ModelCategory = 'video' | 'asr'
-export type ProviderType = 'built-in' | 'custom'
+export type ProviderScope = 'global' | 'personal'
 export type ProviderProtocol = 'openai_compat' | 'dashscope_filetrans'
 
 export type ModelProvider = {
   id: string
+  scope: ProviderScope
   category: ModelCategory
-  provider_type: ProviderType
   name: string
   enabled: boolean
   global_enabled: boolean
   can_edit: boolean
   can_delete: boolean
-  // Present for regular users on built-in providers:
+  // Present for regular users on global shared providers:
   selected_model_count?: number
-  // Present for editable providers (owner custom or admin built-in):
+  // Present for editable providers (owner personal or admin global):
   protocol?: ProviderProtocol
   base_url?: string
   api_key_hint?: string
@@ -29,6 +29,7 @@ export type ModelProvider = {
 }
 
 export type ProviderCreatePayload = {
+  scope?: ProviderScope
   category: ModelCategory
   name: string
   protocol?: ProviderProtocol
@@ -58,7 +59,7 @@ export type ProviderTestResult = {
 export type AvailableModelGroup = {
   provider_id: string
   provider_name: string
-  provider_type: ProviderType
+  scope: ProviderScope
   models: string[]
 }
 

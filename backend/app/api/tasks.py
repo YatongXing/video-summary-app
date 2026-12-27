@@ -5,16 +5,10 @@ from __future__ import annotations
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query
-from pydantic import BaseModel, ConfigDict
 
 from app.services import auth_service, cleanup_service, quota_service, task_service
 
 router = APIRouter()
-
-
-class RetryBody(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    request_key: UUID
 
 
 @router.get("/quota")
@@ -43,8 +37,8 @@ def cancel_task_route(task_id: UUID, user: auth_service.Principal = Depends(auth
 
 
 @router.post("/tasks/{task_id}/retry")
-def retry_task_route(task_id: UUID, body: RetryBody, user: auth_service.Principal = Depends(auth_service.mutation_user)):
-    return task_service.request_retry(task_id, user.id, str(body.request_key), "USER")
+def retry_task_route(task_id: UUID, user: auth_service.Principal = Depends(auth_service.mutation_user)):
+    return task_service.request_retry(task_id, user.id)
 
 
 @router.delete("/tasks/{task_id}", status_code=202)

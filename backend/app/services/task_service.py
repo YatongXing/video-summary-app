@@ -1,4 +1,4 @@
-"""Task lifecycle service: metadata, listing, cancellation, retry, and admin queries."""
+"""Task lifecycle service: metadata, bulk listing, cancellation, retry, and admin queries."""
 
 from __future__ import annotations
 
@@ -56,26 +56,14 @@ def assert_lease_fence(task: dict, user: dict, generation: int, worker_id: str |
         raise ConflictError("LEASE_EXPIRED", "任务租约已失效，禁止写入。")
 
 
-def record_audit(connection, task: dict, reason: str, result: str, now, *, event_type: str = "TASK_STATE", retention_class: str = "TASK_30D", actor_id=None) -> None:
-    connection.execute(
-        "INSERT INTO audit_events (actor_user_id, target_user_id, task_id, event_type, reason_code, result, retention_class, created_at) "
-        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
-        (actor_id, task["user_id"], task["id"], event_type, reason, result, retention_class, now),
-    )
+def _retry_backoff_seconds(next_retry_count: int) -> int:
+    """0s for the first 3 retries; exponential backoff (30s..300s) from the 4th retry onward."""
+    if next_retry_count < 4:
+        return 0
+    return min(300, 30 * (2 ** (next_retry_count - 4)))
 
 
-def _retry_block_reason(connection, task: dict) -> str | None:
-    if not model_provider_service.is_task_model_enabled(connection, task):
-        return "MODEL_DISABLED"
-    pending = connection.execute(
-        """SELECT 1 FROM model_calls WHERE task_id=%s AND user_id=%s
-           AND execution_phase IN ('ASR_SUBMITTING', 'ASR_WAITING', 'SUMMARY_SUBMITTING') LIMIT 1""",
-        (task["id"], task["user_id"]),
-    ).fetchone()
-    return "MODEL_REQUEST_UNCONFIRMED" if pending else None
-
-
-def _asr_used(connection, task: dict) -> bool:
+def _asr_used_from_preloaded(task: dict, has_asr_call: bool, has_audio_asset: bool) -> bool:
     mode = task.get("evidence_mode")
     if mode == "PLATFORM_SUBTITLES":
         return False
@@ -83,40 +71,82 @@ def _asr_used(connection, task: dict) -> bool:
         return True
     if task.get("transcript"):
         return True
-    asr_call = connection.execute(
-        """SELECT 1 FROM model_calls WHERE task_id=%s
-           AND (asr_provider_task_id IS NOT NULL OR execution_phase IN ('ASR_SUBMITTING', 'ASR_WAITING', 'ASR_COMPLETE'))
-           LIMIT 1""",
-        (task["id"],),
-    ).fetchone()
-    if asr_call:
+    if has_asr_call:
         return True
-    assets = connection.execute(
-        "SELECT asset_kind, has_audio FROM media_assets WHERE task_id=%s",
-        (task["id"],),
-    ).fetchall()
-    if task.get("source_type") == "URL" and any(a["asset_kind"] == "SUBTITLES" for a in assets):
-        return False
-    original = next((a for a in assets if a["asset_kind"] == "ORIGINAL"), None)
-    return bool(original and original.get("has_audio") is True)
+    return has_audio_asset
 
 
-def serialize_task(connection, task: dict, user: dict, now) -> dict:
+def _model_enabled_from_available(task: dict, enabled_by_provider: dict[str, set[str]]) -> bool:
+    pid = task.get("requested_model_provider_id")
+    model_id = task.get("requested_model")
+    if pid is not None:
+        return model_id in enabled_by_provider.get(str(pid), set())
+    return any(model_id in models for models in enabled_by_provider.values())
+
+
+def _load_task_relations(connection, tasks: list[dict], user: dict) -> dict:
+    if not tasks:
+        return {"quota_events": {}, "asr_calls": set(), "audio_assets": set(), "enabled_video_models": {}}
+    tids = [t["id"] for t in tasks]
+
+    quota_map: dict = {tid: set() for tid in tids}
+    for row in connection.execute(
+        "SELECT task_id, event_type FROM quota_events WHERE task_id = ANY(%s)",
+        (tids,),
+    ).fetchall():
+        quota_map[row["task_id"]].add(row["event_type"])
+
+    asr_calls: set = set()
+    for row in connection.execute(
+        """SELECT DISTINCT task_id FROM model_calls
+           WHERE task_id = ANY(%s)
+             AND (asr_provider_task_id IS NOT NULL
+                  OR execution_phase IN ('ASR_SUBMITTING', 'ASR_WAITING', 'ASR_COMPLETE'))""",
+        (tids,),
+    ).fetchall():
+        asr_calls.add(row["task_id"])
+
+    audio_assets: set = set()
+    for row in connection.execute(
+        """SELECT DISTINCT task_id FROM media_assets
+           WHERE task_id = ANY(%s) AND asset_kind = 'ORIGINAL' AND has_audio = true""",
+        (tids,),
+    ).fetchall():
+        audio_assets.add(row["task_id"])
+
+    available = model_provider_service.available_models_from_connection(connection, user["id"], user["role"])
+    enabled_video_models = {
+        g["provider_id"]: set(g["models"]) for g in available["video"]["providers"]
+    }
+    return {
+        "quota_events": quota_map,
+        "asr_calls": asr_calls,
+        "audio_assets": audio_assets,
+        "enabled_video_models": enabled_video_models,
+    }
+
+
+def serialize_task(connection, task: dict, user: dict, now, *, preloaded: dict | None = None) -> dict:
+    settings = get_settings()
+    if preloaded is None:
+        preloaded = _load_task_relations(connection, [task], user)
+    tid = task["id"]
     cooldown = max(0, math.ceil((task["cooldown_until"] - now).total_seconds())) if task["cooldown_until"] else 0
+    model_ok = _model_enabled_from_available(task, preloaded["enabled_video_models"])
     reason = (
         "TERMINAL"
         if task["status"] in ("SUCCEEDED", "CANCELLED")
         else "NOT_FAILED"
         if task["status"] != "FAILED"
         else "RETRY_LIMIT"
-        if task["retry_count"] >= 20
+        if task["retry_count"] >= settings.task_max_retries
         else "COOLDOWN"
         if cooldown
-        else _retry_block_reason(connection, task)
+        else None
+        if model_ok
+        else "MODEL_DISABLED"
     )
-    events = {r["event_type"] for r in connection.execute("SELECT event_type FROM quota_events WHERE task_id=%s", (task["id"],)).fetchall()}
-    latest_retry = connection.execute("SELECT max(accepted_at) AS at FROM retry_events WHERE task_id=%s", (task["id"],)).fetchone()["at"]
-    queued_at = max(task["submitted_at"], latest_retry) if latest_retry else task["submitted_at"]
+    events = preloaded["quota_events"].get(tid, set())
     refund = (
         "UNLIMITED"
         if user["role"] == "ADMIN"
@@ -126,19 +156,21 @@ def serialize_task(connection, task: dict, user: dict, now) -> dict:
         if "SPEND" in events
         else "NOT_CHARGED"
     )
+    queued_at = task["submitted_at"]
     return {
-        "id": str(task["id"]),
+        "id": str(tid),
         "status": task["status"],
         "stage": task.get("stage") or "QUEUED",
         "filename": task["display_filename"] or task.get("source_url") or "video",
         "source_type": task["source_type"],
         "source_platform": task.get("source_platform"),
         "evidence_mode": task.get("evidence_mode", "FULL_MEDIA"),
+        "combine_visual": bool(task.get("combine_visual", False)),
         "requested_model": task["requested_model"],
         "requested_model_provider_id": str(task["requested_model_provider_id"]) if task.get("requested_model_provider_id") else None,
         "requested_asr_model": task.get("requested_asr_model"),
         "requested_asr_provider_id": str(task["requested_asr_provider_id"]) if task.get("requested_asr_provider_id") else None,
-        "asr_used": _asr_used(connection, task),
+        "asr_used": _asr_used_from_preloaded(task, tid in preloaded["asr_calls"], tid in preloaded["audio_assets"]),
         "output_language": task.get("output_language", "zh"),
         "note_style": task.get("note_style", "detailed"),
         "created_at": task["created_at"],
@@ -152,7 +184,6 @@ def serialize_task(connection, task: dict, user: dict, now) -> dict:
         "failure_category": task["failure_category"],
         "failure_code": task["failure_code"],
         "refund_status": refund,
-        "api_fee_warning": task["timeout_retry_count"] >= 4,
         "generation": task["lease_generation"],
         "lease_owner": task["lease_owner"],
         "lease_expires_at": task["lease_expires_at"],
@@ -194,7 +225,8 @@ def list_tasks(user_id: UUID, limit: int = 50, offset: int = 0, filename: str = 
                    ORDER BY created_at DESC, id DESC LIMIT %s OFFSET %s""",
                 (user_id, limit, offset),
             ).fetchall()
-        return [serialize_task(connection, task, user, now) for task in rows]
+        preloaded = _load_task_relations(connection, rows, user)
+        return [serialize_task(connection, task, user, now, preloaded=preloaded) for task in rows]
 
 
 def cancel_task(task_id: UUID, user_id: UUID) -> dict:
@@ -208,7 +240,7 @@ def cancel_task(task_id: UUID, user_id: UUID) -> dict:
         connection.execute(
             """UPDATE tasks
                SET status='CANCELLED', failure_category='USER_CANCELLED', failure_code='USER_CANCELLED',
-                   finished_at=%s, lease_owner=NULL, lease_expires_at=NULL, next_retry_at=NULL
+                   finished_at=%s, lease_owner=NULL, lease_expires_at=NULL, cooldown_until=NULL
                WHERE id=%s""",
             (now, task_id),
         )
@@ -218,54 +250,34 @@ def cancel_task(task_id: UUID, user_id: UUID) -> dict:
                WHERE task_id=%s AND status='PROCESSING'""",
             (now, task_id),
         )
-        record_audit(connection, task, "USER_CANCELLED", "CANCELLED", now)
         return serialize_task(connection, lock_task(connection, task_id, user_id), user, now)
 
 
-def request_retry(task_id: UUID, user_id: UUID, request_key: str, source: str = "USER") -> dict:
-    try:
-        key = str(UUID(str(request_key)))
-    except (ValueError, TypeError, AttributeError):
-        raise AppError("INVALID_REQUEST_KEY", "重试请求标识无效。", status=422) from None
+def request_retry(task_id: UUID, user_id: UUID) -> dict:
+    settings = get_settings()
     with database.connect(bounded=True) as connection:
         user, task = lock_user_and_task(connection, task_id, user_id)
         now = quota_service.utcnow()
-        if connection.execute("SELECT id FROM retry_events WHERE task_id=%s AND request_key=%s", (task_id, key)).fetchone():
-            return serialize_task(connection, task, user, now)
-        if task["retry_count"] >= 20:
-            raise ConflictError("RETRY_LIMIT", "已达到累计 20 次重试上限。")
+        if task["retry_count"] >= settings.task_max_retries:
+            raise ConflictError("RETRY_LIMIT", f"已达到累计 {settings.task_max_retries} 次重试上限。")
         if task["cooldown_until"] and now < task["cooldown_until"]:
             raise RateLimitError("COOLDOWN", "任务正在冷却，请稍后重试。")
         if task["status"] != "FAILED":
             raise ConflictError("NOT_FAILED", "当前任务状态不允许重试。")
-        reason = _retry_block_reason(connection, task)
-        if reason == "MODEL_DISABLED":
+        if not model_provider_service.is_task_model_enabled(connection, task):
             raise ConflictError("MODEL_DISABLED", "此任务的处理模型暂未启用。")
-        if reason == "MODEL_REQUEST_UNCONFIRMED":
-            raise ConflictError("MODEL_REQUEST_UNCONFIRMED", "上次模型调用状态未确认，请联系管理员核对后再重试。")
 
-        recent = connection.execute(
-            "SELECT count(*) AS n FROM retry_events WHERE task_id=%s AND accepted_at > %s AND accepted_at <= %s",
-            (task_id, now - timedelta(minutes=5), now),
-        ).fetchone()["n"]
-        triggered = recent >= 4
-        level = task["cooldown_level"] + int(triggered)
-        until = now + timedelta(minutes=(1, 5, 15, 30)[min(level - 1, 3)]) if triggered else None
-        timeout_count = task["timeout_retry_count"] + int(task["failure_category"] == "EXTERNAL_TIMEOUT")
-        connection.execute(
-            "INSERT INTO retry_events (task_id, user_id, request_key, source, accepted_at, cooldown_triggered) "
-            "VALUES (%s, %s, %s, %s, %s, %s)",
-            (task_id, user_id, key, source, now, triggered),
-        )
+        next_retry_count = task["retry_count"] + 1
+        backoff = _retry_backoff_seconds(next_retry_count)
+        cooldown_until = now + timedelta(seconds=backoff) if backoff > 0 else None
         connection.execute(
             """UPDATE tasks
-               SET status='QUEUED', stage='QUEUED', retry_count=retry_count+1, cooldown_level=%s,
-                   cooldown_until=%s, next_retry_at=%s, timeout_retry_count=%s,
-                   failure_category=NULL, failure_code=NULL, started_at=NULL, finished_at=NULL
+               SET status='QUEUED', stage='QUEUED', retry_count=%s,
+                   cooldown_until=%s, failure_category=NULL, failure_code=NULL,
+                   submitted_at=%s, started_at=NULL, finished_at=NULL
                WHERE id=%s""",
-            (level, until, until, timeout_count, task_id),
+            (next_retry_count, cooldown_until, now, task_id),
         )
-        record_audit(connection, task, "RETRY_" + source, "QUEUED", now)
         return serialize_task(connection, lock_task(connection, task_id, user_id), user, now)
 
 
@@ -292,7 +304,6 @@ def finish_locked_attempt(connection, user: dict, task: dict, now, category: str
            WHERE task_id=%s AND lease_generation=%s AND status='PROCESSING'""",
         (status, category, code, now, task_id, generation),
     )
-    record_audit(connection, task, category or "OUTPUT_VALIDATED", status, now)
     return serialize_task(connection, lock_task(connection, task_id, user["id"]), user, now)
 
 
@@ -343,8 +354,7 @@ def list_admin_tasks(actor_id: UUID, actor_role: str, source_ip: str, *, task_id
             """SELECT t.id, t.user_id, t.source_type, t.source_platform, t.status, t.stage,
                       t.created_at, t.submitted_at, t.started_at, t.finished_at,
                       t.failure_category, t.failure_code, t.retry_count, u.credits_available, u.role,
-                      EXTRACT(EPOCH FROM (COALESCE(t.started_at, t.finished_at, now())
-                          - GREATEST(t.submitted_at, COALESCE((SELECT max(r.accepted_at) FROM retry_events r WHERE r.task_id=t.id), t.submitted_at)))) AS queue_seconds,
+                      EXTRACT(EPOCH FROM (COALESCE(t.started_at, t.finished_at, now()) - t.submitted_at)) AS queue_seconds,
                       CASE WHEN t.started_at IS NOT NULL THEN EXTRACT(EPOCH FROM (COALESCE(t.finished_at, now()) - t.started_at)) END AS processing_seconds
                FROM tasks t JOIN users u ON u.id = t.user_id
                WHERE t.deletion_requested_at IS NULL AND t.deleted_at IS NULL
@@ -364,16 +374,15 @@ def list_admin_tasks(actor_id: UUID, actor_role: str, source_ip: str, *, task_id
                     grouped[tid].append(item)
                 return grouped
 
-            retries = group("SELECT task_id, source, accepted_at, cooldown_triggered FROM retry_events WHERE task_id=ANY(%s) ORDER BY accepted_at, id")
             quotas = group("SELECT task_id, event_type, delta, created_at FROM quota_events WHERE task_id=ANY(%s) ORDER BY created_at, id")
             calls = group(
-                "SELECT task_id, status, model_version, adapter_version, prompt_version, "
-                "input_tokens, output_tokens, cached_tokens, estimated_cost, currency, "
-                "error_category, diagnostic_reason, created_at, finished_at "
+                "SELECT task_id, status, model_version, execution_phase, asr_provider_task_id, "
+                "input_tokens, output_tokens, cached_tokens, error_category, diagnostic_reason, "
+                "created_at, finished_at "
                 "FROM model_calls WHERE task_id=ANY(%s) ORDER BY created_at, id"
             )
         else:
-            retries = quotas = calls = {}
+            quotas = calls = {}
         credit_limit = settings.user_credit_limit
         for row in rows:
             row["queue_seconds"] = max(0.0, float(row["queue_seconds"] or 0.0))
@@ -381,7 +390,6 @@ def list_admin_tasks(actor_id: UUID, actor_role: str, source_ip: str, *, task_id
                 row["processing_seconds"] = max(0.0, float(row["processing_seconds"]))
             row["quota_unlimited"] = row.pop("role") == "ADMIN"
             row["credits_available"] = None if row["quota_unlimited"] else min(row["credits_available"], credit_limit)
-            row["retry_records"] = retries[row["id"]]
             row["quota_events"] = quotas[row["id"]]
             row["model_calls"] = calls[row["id"]]
         return rows

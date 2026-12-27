@@ -1,12 +1,7 @@
 import { useEffect, useState } from 'react'
 import { apiFetch } from '../api/client'
 import type { PublicConfig } from '../types/result'
-import {
-  DEFAULT_ASR_MODEL,
-  DEFAULT_MAX_UPLOAD_BYTES,
-  DEFAULT_SUPPORTED_EXTENSIONS,
-  QWEN_MODEL,
-} from '../utils/format'
+import { DEFAULT_MAX_UPLOAD_BYTES, DEFAULT_SUPPORTED_EXTENSIONS } from '../utils/format'
 
 export function usePublicConfig() {
   const [config, setConfig] = useState<PublicConfig>({})
@@ -26,23 +21,9 @@ export function usePublicConfig() {
     return () => controller.abort()
   }, [])
 
-  const availableModels = Array.isArray(config.available_models) && config.available_models.length > 0
-    ? config.available_models.filter((item): item is string => typeof item === 'string' && item.length > 0)
-    : [QWEN_MODEL]
-  const defaultModel = typeof config.default_model === 'string' && availableModels.includes(config.default_model)
-    ? config.default_model
-    : availableModels[0]
-
-  const availableAsrModels = Array.isArray(config.available_asr_models) && config.available_asr_models.length > 0
-    ? config.available_asr_models.filter((item): item is string => typeof item === 'string' && item.length > 0)
-    : [DEFAULT_ASR_MODEL]
-  const defaultAsrModel = typeof config.default_asr_model === 'string' && availableAsrModels.includes(config.default_asr_model)
-    ? config.default_asr_model
-    : availableAsrModels[0]
-
   const enabledPlatforms = Array.isArray(config.enabled_platforms) ? config.enabled_platforms : []
   const urlImportEnabled = Boolean(
-    config.url_import_enabled ?? config.bilibili_import_enabled ?? config.youtube_import_enabled
+    config.url_import_enabled ?? config.bilibili_import_enabled ?? config.youtube_import_enabled,
   )
   const supportedExtensions = Array.isArray(config.supported_extensions) && config.supported_extensions.length > 0
     ? config.supported_extensions
@@ -53,10 +34,6 @@ export function usePublicConfig() {
 
   return {
     config,
-    availableModels,
-    defaultModel,
-    availableAsrModels,
-    defaultAsrModel,
     enabledPlatforms,
     urlImportEnabled,
     supportedExtensions,

@@ -1,30 +1,23 @@
 import { useEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import {
-  ChevronDown,
-  ChevronUp,
   Cpu,
   Database,
   Languages,
   ListChecks,
   LogIn,
   LogOut,
-  Plus,
   RefreshCw,
   Settings,
   Upload,
-  User,
 } from 'lucide-react'
-import type { AccountUser, Health, SignedInAccount, SignedOutAccount, WorkspaceView } from '../types/auth'
+import type { AccountUser, Health, WorkspaceView } from '../types/auth'
 import { useI18n } from '../i18n'
-import { MAX_SIGNED_IN_ACCOUNTS } from '../utils/accounts'
 import FeedbackFooter from './FeedbackFooter'
 
 export default function AppShell({
   user,
   checkingSession = false,
-  signedInAccounts,
-  signedOutAccounts,
   view,
   onView,
   newTasks,
@@ -34,19 +27,12 @@ export default function AppShell({
   onOpenAuth,
   onOpenSettings,
   onToggleGuestLanguage,
-  onSwitchAccount,
-  onLogoutAccount,
-  onAddAccount,
-  onSignInKnownAccount,
-  onRemoveSignedOutAccount,
   onLogout,
   supportEmail,
   children,
 }: {
   user: AccountUser | null
   checkingSession?: boolean
-  signedInAccounts: SignedInAccount[]
-  signedOutAccounts: SignedOutAccount[]
   view: WorkspaceView
   onView: (view: WorkspaceView) => void
   newTasks: boolean
@@ -56,42 +42,14 @@ export default function AppShell({
   onOpenAuth: () => void
   onOpenSettings: () => void
   onToggleGuestLanguage: () => void
-  onSwitchAccount: (userId: string) => void
-  onLogoutAccount: (userId: string) => void
-  onAddAccount: () => void
-  onSignInKnownAccount: (email: string) => void
-  onRemoveSignedOutAccount: (userId: string) => void
   onLogout: () => void
   supportEmail: unknown
   children: ReactNode
 }) {
   const { t } = useI18n()
   const [menuOpen, setMenuOpen] = useState(false)
-  const [listExpanded, setListExpanded] = useState(true)
-  const [menuNotice, setMenuNotice] = useState('')
   const accountWrapRef = useRef<HTMLDivElement>(null)
   const admin = user?.role === 'ADMIN'
-
-  const otherSignedIn = signedInAccounts.filter(account => account.id !== user?.id)
-  const visibleSignedOut = signedOutAccounts.filter(
-    account => !signedInAccounts.some(
-      signed => signed.id === account.id || signed.email.toLowerCase() === account.email.toLowerCase(),
-    ),
-  )
-  const hasKnownAccounts = signedInAccounts.length > 0 || visibleSignedOut.length > 0
-  const atAccountLimit = signedInAccounts.length >= MAX_SIGNED_IN_ACCOUNTS
-
-  useEffect(() => {
-    if (!menuOpen) setMenuNotice('')
-  }, [menuOpen])
-
-  useEffect(() => {
-    if (!atAccountLimit) setMenuNotice('')
-  }, [atAccountLimit])
-
-  useEffect(() => {
-    if (!hasKnownAccounts && !user) setMenuOpen(false)
-  }, [hasKnownAccounts, user])
 
   useEffect(() => {
     if (!menuOpen) return
@@ -114,16 +72,6 @@ export default function AppShell({
     checking: t.shell.healthChecking,
     healthy: t.shell.healthHealthy,
     unavailable: t.shell.healthUnavailable,
-  }
-
-  function handleLimitAction(action: () => void) {
-    if (atAccountLimit) {
-      setMenuNotice(t.shell.maxAccountsNotice(MAX_SIGNED_IN_ACCOUNTS))
-      return
-    }
-    setMenuNotice('')
-    setMenuOpen(false)
-    action()
   }
 
   return (
@@ -163,96 +111,21 @@ export default function AppShell({
           </div>
           <FeedbackFooter configured={supportEmail} />
           <div className="account-wrap" ref={accountWrapRef}>
-            {menuOpen && (user || hasKnownAccounts) && (
+            {menuOpen && user && (
               <div className="account-popover" role="dialog" aria-label={t.shell.accountMenuAria}>
                 <div className="account-popover-current">
-                  {user ? (
-                    <>
-                      <div className="account-avatar account-avatar-lg" aria-hidden="true">{displayName.slice(0, 1).toUpperCase()}</div>
-                      <div className="account-popover-head">
-                        <strong title={displayName}>{displayName}</strong>
-                        <span title={user.email}>{user.email}</span>
-                        <span className="account-role-pill">{admin ? t.shell.roleAdmin : t.shell.roleUser}</span>
-                      </div>
-                    </>
-                  ) : (
-                    <>
-                      <div className="account-avatar account-avatar-lg account-avatar-muted" aria-hidden="true"><User size={16} aria-hidden="true" /></div>
-                      <div className="account-popover-head">
-                        <strong>{t.shell.guestTitle}</strong>
-                        <span>{t.shell.guestSubtitle}</span>
-                      </div>
-                    </>
-                  )}
-                  <button
-                    type="button"
-                    className="account-collapse-btn"
-                    aria-expanded={listExpanded}
-                    aria-label={listExpanded ? t.shell.collapseAccounts : t.shell.expandAccounts}
-                    onClick={() => setListExpanded(value => !value)}
-                  >
-                    {listExpanded ? <ChevronUp size={16} aria-hidden="true" /> : <ChevronDown size={16} aria-hidden="true" />}
-                  </button>
-                </div>
-
-                {menuNotice && <p className="account-popover-notice" role="alert">{menuNotice}</p>}
-
-                {listExpanded && (otherSignedIn.length > 0 || visibleSignedOut.length > 0) && (
-                  <div className="account-popover-list">
-                    {otherSignedIn.map(account => {
-                      const accountName = account.username || account.email
-                      return (
-                        <div key={account.id} className="account-list-row">
-                          <button type="button" className="account-switch-btn" disabled={busy} onClick={() => { setMenuNotice(''); setMenuOpen(false); onSwitchAccount(account.id) }}>
-                            <span className="account-avatar" aria-hidden="true">{accountName.slice(0, 1).toUpperCase()}</span>
-                            <span className="account-list-meta">
-                              <strong title={accountName}>{accountName}</strong>
-                              <span title={account.email}>{account.email}</span>
-                            </span>
-                          </button>
-                          <button type="button" className="account-row-action" disabled={busy} aria-label={t.shell.logoutAccountAria(accountName)} onClick={() => { setMenuNotice(''); onLogoutAccount(account.id) }}>
-                            {t.shell.logoutBtn}
-                          </button>
-                        </div>
-                      )
-                    })}
-                    {visibleSignedOut.map(account => {
-                      const accountName = account.username || account.email
-                      return (
-                        <div key={account.id} className="account-signedout-card">
-                          <div className="account-signedout-head">
-                            <span className="account-avatar account-avatar-muted" aria-hidden="true">{accountName.slice(0, 1).toUpperCase()}</span>
-                            <span className="account-list-meta">
-                              <strong title={accountName}>{accountName}</strong>
-                              <span title={account.email}>{account.email}</span>
-                            </span>
-                            <span className="account-status-pill">{t.shell.signedOutPill}</span>
-                          </div>
-                          <div className="account-signedout-actions">
-                            <button type="button" className="account-pill-btn account-pill-primary" disabled={busy} onClick={() => handleLimitAction(() => onSignInKnownAccount(account.email))}>
-                              {t.shell.signInBtn}
-                            </button>
-                            <button type="button" className="account-pill-btn" disabled={busy} onClick={() => { setMenuNotice(''); onRemoveSignedOutAccount(account.id) }}>
-                              {t.shell.removeBtn}
-                            </button>
-                          </div>
-                        </div>
-                      )
-                    })}
+                  <div className="account-avatar account-avatar-lg" aria-hidden="true">{displayName.slice(0, 1).toUpperCase()}</div>
+                  <div className="account-popover-head">
+                    <strong title={displayName}>{displayName}</strong>
+                    <span title={user.email}>{user.email}</span>
+                    <span className="account-role-pill">{admin ? t.shell.roleAdmin : t.shell.roleUser}</span>
                   </div>
-                )}
-
+                </div>
                 <div className="account-popover-footer">
-                  <button type="button" className="account-footer-action" disabled={busy} onClick={() => handleLimitAction(onAddAccount)}>
-                    <Plus size={15} aria-hidden="true" />
-                    <span>{t.shell.addOtherAccount}</span>
+                  <button type="button" className="account-footer-action account-footer-logout" onClick={() => { setMenuOpen(false); onLogout() }} disabled={busy}>
+                    <LogOut size={15} aria-hidden="true" />
+                    <span>{busy ? t.shell.loggingOut : t.shell.logOut}</span>
                   </button>
-                  {user && (
-                    <button type="button" className="account-footer-action account-footer-logout" onClick={() => { setMenuOpen(false); onLogout() }} disabled={busy}>
-                      <LogOut size={15} aria-hidden="true" />
-                      <span>{busy ? t.shell.loggingOut : t.shell.logOut}</span>
-                    </button>
-                  )}
                 </div>
               </div>
             )}
@@ -273,7 +146,7 @@ export default function AppShell({
               </div>
             ) : (
               <div className="account-guest-row">
-                <button type="button" className="account-guest-button" aria-expanded={hasKnownAccounts ? menuOpen : undefined} aria-haspopup={hasKnownAccounts ? 'dialog' : undefined} onClick={() => (hasKnownAccounts ? setMenuOpen(value => !value) : onOpenAuth())} disabled={busy}>
+                <button type="button" className="account-guest-button" onClick={onOpenAuth} disabled={busy}>
                   <LogIn size={16} aria-hidden="true" />
                   <span>{checkingSession ? t.shell.checkingSession : t.shell.signInOrRegister}</span>
                 </button>

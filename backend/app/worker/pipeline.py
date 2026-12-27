@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
 import logging
 from pathlib import Path
 import tempfile
@@ -11,10 +10,9 @@ import time
 
 from psycopg.types.json import Jsonb
 
-from app.ai.asr.base import ASR_SECONDS, build_asr_adapter
+from app.ai.asr.base import ASR_SECONDS
 from app.ai.contracts import (
     AdapterError,
-    AudioEvidence,
     ModelRequest,
     ModelResponse,
     TokenUsage,
@@ -24,16 +22,15 @@ from app.ai.contracts import (
     validate_usage,
 )
 from app.ai.http_transport import valid_identifier
-from app.ai.models.offline import FakeModelAdapter
-from app.ai.models.registry import model_calls_enabled
 from app.ai.result_contract import OutputError
 from app.ai.visual_batch import summarize_visual
 from app.core import storage
 from app.core.config import get_settings
 from app.media.exec import PreprocessError
 from app.media.pipeline import PreparedAudio, prepare_audio_only, prepare_media
+from app.media.probe import probe_media
 from app.media.subtitles import extract_embedded_subtitles, normalize_segments
-from app.services import model_provider_service, result_service
+from app.services import provider_factory, result_service
 from app.sources.base import AUDIO_ONLY, FULL_MEDIA, PLATFORM_SUBTITLES, ParsedSource, SourceError
 from app.sources.registry import get_provider
 
@@ -82,7 +79,7 @@ def _record_finish(context, status: str, response: ModelResponse | None = None, 
     try:
         validate_usage(usage)
         if request_id is not None:
-            request_id = valid_identifier(request_id)
+            request_id = request_id.strip()[:128] or None
     except AdapterError:
         usage = TokenUsage()
         request_id = None
@@ -92,8 +89,7 @@ def _record_finish(context, status: str, response: ModelResponse | None = None, 
         conn.execute(
             """UPDATE model_calls
                SET status=%s, request_id=%s, input_tokens=%s, output_tokens=%s, cached_tokens=%s,
-                   estimated_cost=%s, currency=%s, model_version=COALESCE(%s, model_version),
-                   adapter_version=COALESCE(%s, adapter_version), error_category=%s,
+                   model_version=COALESCE(%s, model_version), error_category=%s,
                    diagnostic_reason=%s, finished_at=now()
                WHERE task_id=%s AND lease_generation=%s""",
             (
@@ -102,10 +98,7 @@ def _record_finish(context, status: str, response: ModelResponse | None = None, 
                 usage.input_tokens,
                 usage.output_tokens,
                 usage.cached_tokens,
-                usage.estimated_cost,
-                usage.currency,
                 response.model_version if response else None,
-                response.adapter_version if response else None,
                 error.failure_category if error else None,
                 reason,
                 task["id"],
@@ -140,9 +133,8 @@ def _to_transcript_segments(raw_cues) -> tuple[TranscriptSegment, ...]:
     return tuple(TranscriptSegment(float(s), float(e), str(t)) for s, e, t in raw_cues)
 
 
-def _ensure_model_call(context, adapter, prompt_version: str, policy_version: str) -> None:
+def _ensure_model_call(context, adapter) -> None:
     model_ver = valid_identifier(adapter.model_version)
-    adapter_ver = valid_identifier(adapter.adapter_version)
 
     def write(conn, current_task):
         attempt = conn.execute(
@@ -151,30 +143,18 @@ def _ensure_model_call(context, adapter, prompt_version: str, policy_version: st
         ).fetchone()
         conn.execute(
             """INSERT INTO model_calls (
-                   task_id, user_id, attempt_id, lease_generation, status,
-                   model_version, adapter_version, prompt_version, policy_version
-               ) VALUES (%s, %s, %s, %s, 'RUNNING', %s, %s, %s, %s)
-               ON CONFLICT (task_id, lease_generation) DO UPDATE
-               SET prompt_version = EXCLUDED.prompt_version,
-                   policy_version = EXCLUDED.policy_version""",
-            (
-                current_task["id"],
-                current_task["user_id"],
-                attempt["id"],
-                context.generation,
-                model_ver,
-                adapter_ver,
-                prompt_version,
-                policy_version,
-            ),
+                   task_id, user_id, attempt_id, lease_generation, status, model_version
+               ) VALUES (%s, %s, %s, %s, 'RUNNING', %s)
+               ON CONFLICT (task_id, lease_generation) DO NOTHING""",
+            (current_task["id"], current_task["user_id"], attempt["id"], context.generation, model_ver),
         )
 
     context.fenced_write(write)
 
 
 def _run_asr(context, adapter, audio: PreparedAudio, duration: float, task: dict) -> tuple[TranscriptSegment, ...]:
-    _ensure_model_call(context, adapter, adapter.prompt_version, "asr-transcription-v1")
-    asr = model_provider_service.build_task_asr_adapter(task)
+    _ensure_model_call(context, adapter)
+    asr = provider_factory.build_task_asr_adapter(task)
     url = asr.upload_audio(audio.path, lambda: _check(context))
     check = _deadline_checkpoint(context, time.monotonic() + ASR_SECONDS)
     transcribed = asr.transcribe(url, audio, duration, check, lambda p, j=None: _record_phase(context, p, j))
@@ -182,23 +162,36 @@ def _run_asr(context, adapter, audio: PreparedAudio, duration: float, task: dict
         return ()
     cues = normalize_segments([[s.start_seconds, s.end_seconds, s.text] for s in transcribed], duration)
     context.fenced_write(
-        lambda conn, task: conn.execute(
+        lambda conn, t: conn.execute(
             "UPDATE tasks SET transcript=%s WHERE id=%s AND user_id=%s",
-            (Jsonb(cues), task["id"], task["user_id"]),
+            (Jsonb(cues), t["id"], t["user_id"]),
         )
     )
     return _to_transcript_segments(cues)
 
 
-def _prepare_evidence(context, adapter, task: dict, original_asset: dict | None, work_dir: Path, evidence_adapter: bool):
+def _load_visual_frames(prepared) -> tuple[VisualEvidence, ...]:
+    return tuple(
+        VisualEvidence(
+            timestamp_seconds=f.timestamp_seconds,
+            data=f.path.read_bytes(),
+            track_index=f.track_index,
+            sampled_seconds=f.sampled_seconds,
+        )
+        for f in prepared.frames
+    )
+
+
+def _prepare_evidence(context, adapter, task: dict, original_asset: dict | None, work_dir: Path):
     settings = get_settings()
     output_language = task.get("output_language") or "zh"
     note_style = task.get("note_style") or "detailed"
     extra_prompt = task.get("extra_prompt") or ""
-    timeout = float(settings.summary_timeout_seconds if evidence_adapter else settings.model_adapter_timeout_seconds)
+    timeout = float(settings.summary_timeout_seconds)
 
     source_type = task["source_type"]
     media_path: Path | None = None
+    media_info = None
     duration = float(task["duration_seconds"]) if task.get("duration_seconds") is not None else None
     evidence_mode = task.get("evidence_mode") or FULL_MEDIA
     cached_transcript = task.get("transcript")
@@ -251,6 +244,9 @@ def _prepare_evidence(context, adapter, task: dict, original_asset: dict | None,
             max_bytes=settings.media_max_bytes,
             checkpoint=lambda: _check(context),
         )
+        media_info = probe_media(media_path)
+        duration = media_info.duration_seconds
+        has_audio = media_info.has_audio
 
     if duration is None or duration <= 0:
         raise AdapterError("input")
@@ -258,50 +254,63 @@ def _prepare_evidence(context, adapter, task: dict, original_asset: dict | None,
     context.set_stage("PREPARING")
     transcript_segs = _to_transcript_segments(cached_transcript)
     frames: tuple[VisualEvidence, ...] = ()
-    audio_tracks: tuple[AudioEvidence, ...] = ()
     limitations: tuple[str, ...] = ()
-    policy_version = getattr(adapter, "policy_version", "unified-evidence-v1")
-    embedded_subtitles: tuple[TranscriptSegment, ...] = ()
 
-    # Case 1: Platform subtitles only (text-only summary, zero FFmpeg work!).
+    # Try embedded subtitles for local uploads before paying for ASR.
+    if source_type == "LOCAL" and not transcript_segs and media_path is not None:
+        raw_subs = extract_embedded_subtitles(media_path, duration, checkpoint=lambda: _check(context))
+        if raw_subs:
+            transcript_segs = _to_transcript_segments(raw_subs)
+
     if evidence_mode == PLATFORM_SUBTITLES:
         if not transcript_segs:
             raise AdapterError("no_speech")
-        policy_version = "platform-subtitles-v1"
         limitations = ("Use only the supplied platform subtitles. Visuals were not analyzed.",)
 
-    # Case 2: Audio-only (URL source without combine_visual and without platform subtitles).
     elif evidence_mode == AUDIO_ONLY:
         if not transcript_segs and media_path is not None:
-            if not evidence_adapter:
-                # Offline mode fallback: synthetic transcript metadata so offline flow completes cleanly.
-                transcript_segs = (TranscriptSegment(0.0, min(duration, 1.0), "OFFLINE TEST: audio-only source verified."),)
-            else:
-                context.set_stage("TRANSCRIBING")
-                audio, silent, _ = prepare_audio_only(media_path, work_dir, compressed=True, checkpoint=lambda: _check(context))
-                if silent or audio is None:
-                    raise AdapterError("no_speech")
+            context.set_stage("TRANSCRIBING")
+            audio, silent, _ = prepare_audio_only(
+                media_path,
+                work_dir,
+                media_info=media_info,
+                checkpoint=lambda: _check(context),
+            )
+            if not silent and audio is not None:
                 transcript_segs = _run_asr(context, adapter, audio, duration, task)
-                if not transcript_segs:
+            if not transcript_segs:
+                # For local videos (e.g. silent screen recordings), fall back to visual contact sheets.
+                if source_type == "LOCAL":
+                    evidence_mode = FULL_MEDIA
+                    context.fenced_write(
+                        lambda conn, t: conn.execute(
+                            "UPDATE tasks SET evidence_mode=%s, combine_visual=true WHERE id=%s",
+                            (FULL_MEDIA, t["id"]),
+                        )
+                    )
+                    prepared = prepare_media(
+                        media_path,
+                        work_dir,
+                        media_info=media_info,
+                        extract_audio=False,
+                        checkpoint=lambda: _check(context),
+                    )
+                    frames = _load_visual_frames(prepared)
+                    limitations = prepared.limitations
+                else:
                     raise AdapterError("no_speech")
-        policy_version = "audio-only-transcript-v1"
-        limitations = ("Use only the speech transcription. Visuals were not analyzed.",)
+        if evidence_mode == AUDIO_ONLY:
+            limitations = ("Use only the speech transcription. Visuals were not analyzed.",)
 
-    # Case 3: Full media (local upload or URL with combine_visual=True).
     else:
         assert media_path is not None
-        visual_mode = "contact_sheets" if source_type == "URL" else "keyframes"
-        max_frames = None if visual_mode == "contact_sheets" else getattr(adapter, "max_summary_images", 12)
-        needs_asr = evidence_adapter and has_audio and not transcript_segs
-
+        needs_asr = has_audio and not transcript_segs
         if needs_asr:
-            # Parallelize visual preparation and audio extraction + ASR transcription.
             def do_visual():
                 return prepare_media(
                     media_path,
                     work_dir,
-                    mode=visual_mode,
-                    max_frames=max_frames,
+                    media_info=media_info,
                     extract_audio=False,
                     checkpoint=lambda: _check(context),
                 )
@@ -310,7 +319,7 @@ def _prepare_evidence(context, adapter, task: dict, original_asset: dict | None,
                 audio, silent, _ = prepare_audio_only(
                     media_path,
                     work_dir,
-                    compressed=True,
+                    media_info=media_info,
                     checkpoint=lambda: _check(context),
                 )
                 if silent or audio is None:
@@ -327,43 +336,17 @@ def _prepare_evidence(context, adapter, task: dict, original_asset: dict | None,
             prepared = prepare_media(
                 media_path,
                 work_dir,
-                mode=visual_mode,
-                max_frames=max_frames,
-                extract_audio=(not evidence_adapter and has_audio),
-                compressed_audio=False,
+                media_info=media_info,
+                extract_audio=False,
                 checkpoint=lambda: _check(context),
             )
-            audio_tracks = tuple(
-                AudioEvidence(
-                    a.start_seconds,
-                    a.end_seconds,
-                    lambda p=a.path: p.open("rb"),
-                    track_index=a.track_index,
-                )
-                for a in prepared.audio_tracks
-            )
-
-        policy_version = prepared.policy_version
         limitations = prepared.limitations
-        frames = tuple(
-            VisualEvidence(
-                timestamp_seconds=f.timestamp_seconds,
-                data=f.path.read_bytes(),
-                track_index=f.track_index,
-                sampled_seconds=f.sampled_seconds,
-            )
-            for f in prepared.frames
-        )
-        if not transcript_segs and media_path.exists():
-            raw_subs = extract_embedded_subtitles(media_path, duration, checkpoint=lambda: _check(context))
-            embedded_subtitles = _to_transcript_segments(raw_subs)
+        frames = _load_visual_frames(prepared)
 
     request = ModelRequest(
         duration_seconds=duration,
         frames=frames,
-        audio_tracks=audio_tracks,
         limitations=limitations,
-        prompt_version=adapter.prompt_version,
         language=output_language,
         note_style=note_style,
         extra_prompt=extra_prompt,
@@ -371,13 +354,11 @@ def _prepare_evidence(context, adapter, task: dict, original_asset: dict | None,
         task_id=str(context.id),
         transcript=transcript_segs,
     )
-    return request, policy_version, embedded_subtitles, (evidence_mode == FULL_MEDIA and source_type == "URL")
+    return request, (evidence_mode == FULL_MEDIA)
 
 
-def execute_task(context, adapter=None) -> dict:
+def execute_task(context, adapter) -> dict:
     """Execute one claimed task attempt end-to-end."""
-    adapter = adapter if adapter is not None else FakeModelAdapter()
-    evidence_adapter = bool(getattr(adapter, "uses_evidence_pipeline", False))
     settings = get_settings()
     settings.work_dir.mkdir(parents=True, exist_ok=True)
 
@@ -386,19 +367,15 @@ def execute_task(context, adapter=None) -> dict:
         task, original_asset = _load_attempt_context(context)
         with tempfile.TemporaryDirectory(prefix="task-", dir=settings.work_dir) as tmp:
             work_dir = Path(tmp)
-            # Register model_call record once we are ready to analyze.
-            request, policy_version, embedded_subtitles, visual_url_mode = _prepare_evidence(
-                context, adapter, task, original_asset, work_dir, evidence_adapter
-            )
-
-            _ensure_model_call(context, adapter, request.prompt_version, policy_version)
+            request, visual_mode = _prepare_evidence(context, adapter, task, original_asset, work_dir)
+            _ensure_model_call(context, adapter)
             context.set_stage("SUMMARIZING")
             deadline = time.monotonic() + request.timeout_seconds
             checkpoint = _deadline_checkpoint(context, deadline)
             phase = lambda value, job_id=None: _record_phase(context, value, job_id)
 
             try:
-                if visual_url_mode and evidence_adapter:
+                if visual_mode and request.frames:
                     cached = task.get("visual_facts_cache")
                     cache_state = dict(cached) if isinstance(cached, dict) else {}
                     cache_state["batches"] = dict(cache_state.get("batches") or {})
@@ -436,18 +413,12 @@ def execute_task(context, adapter=None) -> dict:
                                 (t["id"], t["user_id"]),
                             )
                         )
-                elif evidence_adapter:
-                    response = adapter.analyze(request, checkpoint, phase, deadline=deadline)
                 else:
-                    response = adapter.analyze(request, checkpoint=checkpoint)
+                    response = adapter.analyze(request, checkpoint, phase, deadline=deadline)
 
                 _check(context)
                 validate_response(response, request.duration_seconds)
                 _record_finish(context, "SUCCEEDED", response=response)
-                subtitles = request.transcript or embedded_subtitles
-                candidate = response.candidate
-                if not candidate and response.localized_candidates:
-                    candidate = next(iter(response.localized_candidates.values()))
                 with context._settle_lock:
                     if context.cancelled.is_set() or context.settled.is_set():
                         raise ProcessingCancelled("Processing cancelled")
@@ -455,9 +426,8 @@ def execute_task(context, adapter=None) -> dict:
                         context.id,
                         context.generation,
                         context.worker_id,
-                        candidate,
-                        synthetic=response.model_version.startswith("offline-fake-"),
-                        subtitles=subtitles,
+                        response.candidate,
+                        subtitles=request.transcript,
                     )
                     context.settled.set()
                     return metadata
@@ -498,6 +468,7 @@ def execute_task(context, adapter=None) -> dict:
             _record_finish(context, "FAILED", error=error)
         except Exception:
             pass
+        code = "ASR_PROVIDER_REQUIRED" if error.diagnostic_reason == "asr_provider_required" else "MODEL_" + error.kind.upper()
         logger.warning(
             "Task %s failed: kind=%s category=%s reason=%s",
             context.id,
@@ -505,7 +476,7 @@ def execute_task(context, adapter=None) -> dict:
             error.failure_category,
             error.diagnostic_reason,
         )
-        context.fail(error.failure_category, "MODEL_" + error.kind.upper())
+        context.fail(error.failure_category, code)
         raise
     except Exception:
         logger.exception("Unhandled worker processing error for task %s", context.id)

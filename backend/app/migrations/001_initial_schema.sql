@@ -1,5 +1,5 @@
--- Consolidated baseline schema for Video Summary App.
--- Platform-agnostic, shared-nothing, PostgreSQL-backed queue & metadata store.
+-- Clean baseline schema for Video Summary App.
+-- Platform-agnostic, shared-nothing, PostgreSQL-backed queue, dynamic model providers & metadata store.
 
 CREATE TABLE users (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -41,6 +41,45 @@ CREATE TABLE auth_limits (
 );
 CREATE INDEX auth_limits_expiry_idx ON auth_limits (window_started_at);
 
+CREATE TABLE model_providers (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    scope text NOT NULL DEFAULT 'personal' CHECK (scope IN ('global', 'personal')),
+    owner_user_id uuid REFERENCES users(id) ON DELETE CASCADE,
+    category text NOT NULL CHECK (category IN ('video', 'asr')),
+    name text NOT NULL CHECK (length(btrim(name)) BETWEEN 1 AND 64),
+    protocol text NOT NULL DEFAULT 'openai_compat'
+        CHECK (protocol IN ('openai_compat', 'dashscope_filetrans')),
+    base_url text NOT NULL DEFAULT '',
+    api_key_encrypted text,
+    api_key_hint text NOT NULL DEFAULT '',
+    supports_vision boolean NOT NULL DEFAULT true,
+    discovered_models jsonb NOT NULL DEFAULT '[]'::jsonb,
+    selected_models jsonb NOT NULL DEFAULT '[]'::jsonb,
+    enabled boolean NOT NULL DEFAULT false,
+    verified boolean NOT NULL DEFAULT false,
+    verified_at timestamptz,
+    last_test_error text,
+    sort_order integer NOT NULL DEFAULT 100,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    CHECK (
+        (scope = 'global' AND owner_user_id IS NULL)
+        OR (scope = 'personal' AND owner_user_id IS NOT NULL)
+    )
+);
+CREATE INDEX model_providers_owner_category_idx
+    ON model_providers (owner_user_id, category, sort_order, created_at);
+CREATE INDEX model_providers_scope_category_idx
+    ON model_providers (scope, category, sort_order, created_at);
+
+CREATE TABLE user_global_provider_prefs (
+    user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    provider_id uuid NOT NULL REFERENCES model_providers(id) ON DELETE CASCADE,
+    enabled boolean NOT NULL DEFAULT true,
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (user_id, provider_id)
+);
+
 CREATE TABLE tasks (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -51,10 +90,12 @@ CREATE TABLE tasks (
     combine_visual boolean NOT NULL DEFAULT false,
     display_filename text,
     duration_seconds numeric(12, 3) CHECK (duration_seconds IS NULL OR duration_seconds > 0),
-    requested_model text NOT NULL DEFAULT 'qwen3.8-omni-flash'
-        CHECK (requested_model ~ '^[A-Za-z0-9_.:-]{1,128}$'),
+    requested_model text NOT NULL
+        CHECK (requested_model ~ '^[A-Za-z0-9_.:/-]{1,128}$'),
+    requested_model_provider_id uuid REFERENCES model_providers(id) ON DELETE SET NULL,
     requested_asr_model text
-        CHECK (requested_asr_model IS NULL OR requested_asr_model ~ '^[A-Za-z0-9_.:-]{1,128}$'),
+        CHECK (requested_asr_model IS NULL OR requested_asr_model ~ '^[A-Za-z0-9_.:/-]{1,128}$'),
+    requested_asr_provider_id uuid REFERENCES model_providers(id) ON DELETE SET NULL,
     evidence_mode text NOT NULL DEFAULT 'FULL_MEDIA'
         CHECK (evidence_mode IN ('FULL_MEDIA', 'PLATFORM_SUBTITLES', 'AUDIO_ONLY')),
     output_language text NOT NULL DEFAULT 'zh'
@@ -74,10 +115,7 @@ CREATE TABLE tasks (
          'EXTERNAL_UNAVAILABLE', 'UNKNOWN', 'USER_CANCELLED')),
     failure_code text,
     retry_count integer NOT NULL DEFAULT 0 CHECK (retry_count >= 0),
-    timeout_retry_count integer NOT NULL DEFAULT 0 CHECK (timeout_retry_count >= 0),
-    cooldown_level integer NOT NULL DEFAULT 0 CHECK (cooldown_level >= 0),
     cooldown_until timestamptz,
-    next_retry_at timestamptz,
     lease_generation bigint NOT NULL DEFAULT 0 CHECK (lease_generation >= 0),
     lease_owner text,
     lease_expires_at timestamptz,
@@ -130,7 +168,6 @@ CREATE TABLE task_results (
     note_style text NOT NULL CHECK (note_style IN ('detailed', 'minimal', 'tutorial', 'meeting_minutes')),
     markdown text NOT NULL CHECK (length(markdown) > 0),
     export_document jsonb NOT NULL,
-    synthetic boolean NOT NULL DEFAULT false,
     created_at timestamptz NOT NULL DEFAULT now(),
     FOREIGN KEY (task_id, user_id) REFERENCES tasks(id, user_id) ON DELETE CASCADE,
     UNIQUE (task_id, language)
@@ -141,7 +178,7 @@ CREATE TABLE media_assets (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     task_id uuid NOT NULL,
     user_id uuid NOT NULL,
-    asset_kind text NOT NULL CHECK (asset_kind IN ('ORIGINAL', 'SUBTITLES')),
+    asset_kind text NOT NULL CHECK (asset_kind IN ('ORIGINAL')),
     storage_key text NOT NULL UNIQUE CHECK (length(storage_key) > 0),
     byte_size bigint CHECK (byte_size IS NULL OR byte_size >= 0),
     has_audio boolean,
@@ -162,17 +199,12 @@ CREATE TABLE model_calls (
     lease_generation bigint NOT NULL,
     status text NOT NULL CHECK (status IN ('RUNNING', 'SUCCEEDED', 'FAILED')),
     model_version text NOT NULL,
-    adapter_version text NOT NULL,
-    prompt_version text NOT NULL,
-    policy_version text NOT NULL,
     execution_phase text,
     asr_provider_task_id text,
     request_id text,
     input_tokens bigint CHECK (input_tokens IS NULL OR input_tokens >= 0),
     output_tokens bigint CHECK (output_tokens IS NULL OR output_tokens >= 0),
     cached_tokens bigint CHECK (cached_tokens IS NULL OR cached_tokens >= 0),
-    estimated_cost numeric CHECK (estimated_cost IS NULL OR estimated_cost >= 0),
-    currency text,
     error_category text,
     diagnostic_reason text CHECK (diagnostic_reason IS NULL OR length(diagnostic_reason) <= 512),
     created_at timestamptz NOT NULL DEFAULT now(),
@@ -200,30 +232,3 @@ CREATE UNIQUE INDEX quota_once_spend_idx ON quota_events (task_id)
 CREATE UNIQUE INDEX quota_once_refund_idx ON quota_events (task_id)
     WHERE event_type = 'REFUND';
 CREATE INDEX quota_events_user_time_idx ON quota_events (user_id, created_at);
-
-CREATE TABLE retry_events (
-    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-    task_id uuid NOT NULL,
-    user_id uuid NOT NULL,
-    request_key text NOT NULL CHECK (length(request_key) > 0),
-    source text NOT NULL CHECK (source IN ('USER', 'SYSTEM')),
-    accepted_at timestamptz NOT NULL DEFAULT now(),
-    cooldown_triggered boolean NOT NULL DEFAULT false,
-    FOREIGN KEY (task_id, user_id) REFERENCES tasks(id, user_id) ON DELETE CASCADE,
-    UNIQUE (task_id, request_key)
-);
-CREATE INDEX retry_events_window_idx ON retry_events (task_id, accepted_at DESC);
-
-CREATE TABLE audit_events (
-    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-    actor_user_id uuid REFERENCES users(id) ON DELETE SET NULL,
-    target_user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    task_id uuid,
-    event_type text NOT NULL CHECK (length(event_type) > 0),
-    reason_code text,
-    result text NOT NULL CHECK (result IN ('PROCESSING', 'SUCCEEDED', 'FAILED', 'CANCELLED', 'QUEUED', 'REQUESTED', 'COMPLETED', 'ALLOWED')),
-    retention_class text NOT NULL CHECK (retention_class IN ('TASK_30D', 'DELETION_90D')),
-    created_at timestamptz NOT NULL DEFAULT now()
-);
-CREATE INDEX audit_events_task_time_idx ON audit_events (task_id, created_at);
-CREATE INDEX audit_events_retention_idx ON audit_events (retention_class, created_at);

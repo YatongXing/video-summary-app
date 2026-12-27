@@ -8,8 +8,6 @@ from uuid import uuid4
 
 from psycopg.types.json import Jsonb
 
-from app.ai.asr.base import validate_asr_choice
-from app.ai.models.registry import validate_choice
 from app.ai.prompts import validate_note_preferences
 from app.core import database, storage
 from app.core.errors import InputError
@@ -41,6 +39,7 @@ def finalize_local_upload(
     requested_asr_model: str | None = None,
     requested_asr_provider_id: str | None = None,
     user_role: str = "USER",
+    combine_visual: bool = False,
     output_language: str = "zh",
     note_style: str = "detailed",
     extra_prompt: str = "",
@@ -50,13 +49,21 @@ def finalize_local_upload(
     info = probe_media(temp_path, filename=filename)
     display_name = filename or f"imported-video.{info.container}"
     object_key = f"originals/{user_id}/{uuid4()}"
+    effective_combine_visual = bool(combine_visual) or not info.has_audio
+    evidence_mode = FULL_MEDIA if effective_combine_visual else AUDIO_ONLY
 
     with database.connect(bounded=True) as connection:
         model, model_pid = model_provider_service.validate_user_model_choice(
             connection, user_id, user_role, "video", requested_model, requested_model_provider_id
         )
         asr_model, asr_pid = model_provider_service.validate_user_model_choice(
-            connection, user_id, user_role, "asr", requested_asr_model, requested_asr_provider_id
+            connection,
+            user_id,
+            user_role,
+            "asr",
+            requested_asr_model,
+            requested_asr_provider_id,
+            optional=True,
         )
 
     storage.upload_file(temp_path, object_key, content_type=mime_for_filename(display_name))
@@ -64,14 +71,27 @@ def finalize_local_upload(
         with database.connect(bounded=True) as connection:
             row = connection.execute(
                 """INSERT INTO tasks (
-                       user_id, source_type, display_filename, duration_seconds,
+                       user_id, source_type, combine_visual, display_filename, duration_seconds,
                        requested_model, requested_model_provider_id,
                        requested_asr_model, requested_asr_provider_id, evidence_mode,
                        output_language, note_style, extra_prompt, status, stage, submitted_at
-                   ) VALUES (%s, 'LOCAL', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'QUEUED', 'QUEUED', clock_timestamp())
-                   RETURNING id, status, stage, requested_model, requested_model_provider_id,
+                   ) VALUES (%s, 'LOCAL', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'QUEUED', 'QUEUED', clock_timestamp())
+                   RETURNING id, status, stage, combine_visual, requested_model, requested_model_provider_id,
                              requested_asr_model, requested_asr_provider_id, output_language, note_style""",
-                (user_id, display_name, info.duration_seconds, model, model_pid, asr_model, asr_pid, FULL_MEDIA, lang, style, cleaned_extra),
+                (
+                    user_id,
+                    effective_combine_visual,
+                    display_name,
+                    info.duration_seconds,
+                    model,
+                    model_pid,
+                    asr_model,
+                    asr_pid,
+                    evidence_mode,
+                    lang,
+                    style,
+                    cleaned_extra,
+                ),
             ).fetchone()
             connection.execute(
                 """INSERT INTO media_assets (task_id, user_id, asset_kind, storage_key, byte_size, has_audio)
@@ -90,6 +110,7 @@ def finalize_local_upload(
         "filename": display_name,
         "duration_seconds": info.duration_seconds,
         "has_audio": info.has_audio,
+        "combine_visual": bool(row["combine_visual"]),
         "requested_model": row["requested_model"],
         "requested_model_provider_id": str(row["requested_model_provider_id"]) if row.get("requested_model_provider_id") else None,
         "requested_asr_model": row["requested_asr_model"],
@@ -123,7 +144,13 @@ def submit_url_task(
             connection, user_id, user_role, "video", requested_model, requested_model_provider_id
         )
         asr_model, asr_pid = model_provider_service.validate_user_model_choice(
-            connection, user_id, user_role, "asr", requested_asr_model, requested_asr_provider_id
+            connection,
+            user_id,
+            user_role,
+            "asr",
+            requested_asr_model,
+            requested_asr_provider_id,
+            optional=True,
         )
         row = connection.execute(
             """INSERT INTO tasks (

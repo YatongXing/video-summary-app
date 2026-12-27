@@ -1,26 +1,23 @@
-"""Provider-neutral HTTP/HTTPS, SSE streaming, URL parsing, and token usage helpers."""
+"""Provider-neutral httpx transport, SSRF URL checks, SSE streaming, and usage helpers."""
 
 from __future__ import annotations
 
-from concurrent.futures import Future, wait
-import http.client
 import ipaddress
 import json
 import re
 import socket
-from threading import Thread
 import time
 from urllib.parse import urlsplit
 
-from app.ai.contracts import AdapterError, TokenUsage, validate_usage
+import httpx
+
+from app.ai.contracts import AdapterError, MODEL_ID_PATTERN, TokenUsage, validate_usage
 from app.ai.prompts import VALID_LANGUAGES, VALID_NOTE_STYLES
 from app.ai.result_contract import OutputError, sanitize_note_markdown
 from app.core.config import get_settings
 
-ID_PATTERN = r"[A-Za-z0-9_.:/-]{1,128}"
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 MAX_STREAM_BYTES = 8 * 1024 * 1024
-SUMMARY_CHECK_INTERVAL = 1.0
 
 
 class RequestTransportTimeout(AdapterError):
@@ -54,6 +51,12 @@ def parse_base_url(base_url: str) -> tuple[str, str, int | None, str]:
     return parsed.scheme, parsed.hostname, port, parsed.path.rstrip("/")
 
 
+def format_base_url(scheme: str, host: str, port: int | None, base_path: str) -> str:
+    formatted_host = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    port_part = f":{port}" if port is not None else ""
+    return f"{scheme}://{formatted_host}{port_part}{base_path}"
+
+
 def _is_disallowed_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
         return _is_disallowed_ip(ip_obj.ipv4_mapped)
@@ -74,7 +77,6 @@ def validate_outbound_url(base_url: str, *, allow_private: bool | None = None) -
     if effective_allow_private:
         return scheme, host, port, base_path
 
-    # Check literal IP first.
     try:
         ip_literal = ipaddress.ip_address(host)
     except ValueError:
@@ -105,14 +107,6 @@ def validate_outbound_url(base_url: str, *, allow_private: bool | None = None) -
     return scheme, host, port, base_path
 
 
-def open_connection(scheme: str, host: str, port: int | None, *, timeout: float = 8.0):
-    if scheme == "https":
-        return http.client.HTTPSConnection(host, timeout=timeout) if port is None else http.client.HTTPSConnection(host, port=port, timeout=timeout)
-    if scheme == "http":
-        return http.client.HTTPConnection(host, timeout=timeout) if port is None else http.client.HTTPConnection(host, port=port, timeout=timeout)
-    raise ValueError(f"Unsupported URL scheme: {scheme!r}")
-
-
 def encode_json_payload(value) -> bytes:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
 
@@ -126,7 +120,7 @@ def summary_max_tokens(duration_seconds: float) -> int:
 
 
 def valid_identifier(value) -> str:
-    if not isinstance(value, str) or not re.fullmatch(ID_PATTERN, value):
+    if not isinstance(value, str) or not MODEL_ID_PATTERN.fullmatch(value):
         raise AdapterError("invalid_response")
     return value
 
@@ -143,19 +137,82 @@ def classify_http_status(status: int, *, timeout_on_504: bool = False, client_er
     return "unavailable"
 
 
-def read_bounded_json(response, checkpoint, *, max_bytes: int) -> dict:
+def parse_token_usage(usage_dict) -> TokenUsage:
+    """Best-effort token usage extraction; never rejects missing or partial usage payloads."""
+    if not isinstance(usage_dict, dict):
+        return TokenUsage()
+    details = usage_dict.get("prompt_tokens_details")
+    cached = details.get("cached_tokens") if isinstance(details, dict) else None
+    raw = (usage_dict.get("prompt_tokens"), usage_dict.get("completion_tokens"), cached)
+
+    def valid(value):
+        return type(value) is int and 0 <= value <= 9223372036854775807
+
+    inputs, outputs, cached_val = (value if valid(value) else None for value in raw)
+    if cached_val is not None and (inputs is None or cached_val > inputs):
+        cached_val = None
+    counts = TokenUsage(inputs, outputs, cached_val)
+    try:
+        return validate_usage(counts)
+    except AdapterError:
+        return TokenUsage()
+
+
+def _read_bounded_bytes(response: httpx.Response, checkpoint, *, max_bytes: int) -> bytes:
     data = bytearray()
-    while True:
+    for chunk in response.iter_bytes(chunk_size=65536):
         checkpoint()
-        chunk = response.read1(min(65536, max_bytes - len(data) + 1))
         if not chunk:
-            break
+            continue
         data.extend(chunk)
         if len(data) > max_bytes:
             raise AdapterError("invalid_response")
     checkpoint()
+    return bytes(data)
+
+
+def request_json(
+    url: str,
+    method: str,
+    *,
+    headers: dict[str, str] | None = None,
+    json_body=None,
+    content: bytes | None = None,
+    data: dict | None = None,
+    files=None,
+    checkpoint=None,
+    timeout: float = 30.0,
+    max_bytes: int = MAX_RESPONSE_BYTES,
+) -> dict:
+    """Execute a bounded JSON HTTP request via httpx with cooperative checkpointing and no redirects."""
+    check = checkpoint or (lambda: True)
+    check()
+    httpx_timeout = httpx.Timeout(timeout, connect=min(10.0, timeout))
     try:
-        payload = json.loads(data)
+        with httpx.Client(timeout=httpx_timeout, follow_redirects=False) as client:
+            with client.stream(
+                method,
+                url,
+                headers=headers,
+                json=json_body,
+                content=content,
+                data=data,
+                files=files,
+            ) as response:
+                if not 200 <= response.status_code < 300:
+                    raise ProviderStatus(response.status_code)
+                raw = _read_bounded_bytes(response, check, max_bytes=max_bytes)
+    except ProviderStatus:
+        raise
+    except AdapterError:
+        raise
+    except httpx.TimeoutException:
+        raise RequestTransportTimeout() from None
+    except httpx.HTTPError:
+        raise AdapterError("unavailable") from None
+
+    try:
+        payload = json.loads(raw)
     except (UnicodeError, ValueError, RecursionError):
         raise AdapterError("invalid_response") from None
     if not isinstance(payload, dict):
@@ -163,188 +220,109 @@ def read_bounded_json(response, checkpoint, *, max_bytes: int) -> dict:
     return payload
 
 
-def parse_token_usage(usage_dict, *, strict: bool) -> tuple[TokenUsage, bool]:
-    if not isinstance(usage_dict, dict):
-        if strict:
+def _parse_sse_lines(response: httpx.Response, checkpoint, deadline: float) -> dict:
+    reply: dict = {}
+    text_parts: list[str] = []
+    finish_reason: str | None = None
+    received = 0
+    text_bytes = 0
+    saw_done = False
+
+    for line in response.iter_lines():
+        checkpoint()
+        if time.monotonic() >= deadline:
+            raise AdapterError("timeout")
+        if line is None:
+            continue
+        received += len(line.encode("utf-8", errors="ignore")) + 1
+        if received > MAX_STREAM_BYTES:
             raise AdapterError("invalid_response")
-        return TokenUsage(), False
-    details = usage_dict.get("prompt_tokens_details")
-    if strict:
-        details = details or {}
-        result = TokenUsage(usage_dict["prompt_tokens"], usage_dict["completion_tokens"], details.get("cached_tokens"))
-        validate_usage(result)
-        if result.input_tokens is None or result.output_tokens is None:
-            raise AdapterError("invalid_response")
-        if result.cached_tokens is not None and result.cached_tokens > result.input_tokens:
-            raise AdapterError("invalid_response")
-        return result, True
-    cached = details.get("cached_tokens") if isinstance(details, dict) else None
-    raw = (usage_dict.get("prompt_tokens"), usage_dict.get("completion_tokens"), cached)
-
-    def valid(value):
-        return type(value) is int and 0 <= value <= 9223372036854775807
-
-    inputs, outputs, cached = (value if valid(value) else None for value in raw)
-    if cached is not None and (inputs is None or cached > inputs):
-        cached = None
-    counts = TokenUsage(inputs, outputs, cached)
-    complete = (
-        inputs is not None
-        and outputs is not None
-        and (raw[2] is None or cached is not None)
-        and (details is None or isinstance(details, dict))
-    )
-    return counts, complete
-
-
-def _read_json(connection, checkpoint) -> dict:
-    response = connection.getresponse()
-    if not 200 <= response.status < 300:
-        raise ProviderStatus(response.status)
-    return read_bounded_json(response, checkpoint, max_bytes=MAX_RESPONSE_BYTES)
-
-
-def _read_summary_stream(connection, reply: dict) -> dict:
-    with connection.getresponse() as response:
-        if not 200 <= response.status < 300:
-            raise ProviderStatus(response.status)
-        media_type = response.getheader("Content-Type", "").split(";", 1)[0].strip().lower()
-        if media_type != "text/event-stream":
-            raise AdapterError("invalid_response")
-
-        text: list[str] = []
-        finish = None
-        received = text_bytes = 0
-        while True:
-            limit = min(MAX_RESPONSE_BYTES, MAX_STREAM_BYTES - received)
-            line = response.readline(limit + 1)
-            if not line:
-                raise AdapterError("unavailable")
-            if len(line) > limit:
-                raise AdapterError("invalid_response")
-            received += len(line)
-            if not line.endswith(b"\n"):
-                raise AdapterError("unavailable")
-            if not line.startswith(b"data:"):
-                continue
-            data = line[5:].strip()
-            if data == b"[DONE]":
-                if finish is None:
+        if not line.startswith("data:"):
+            continue
+        data = line[5:].strip()
+        if not data:
+            continue
+        if data == "[DONE]":
+            saw_done = True
+            break
+        try:
+            event = json.loads(data)
+        except (ValueError, RecursionError):
+            raise AdapterError("invalid_response") from None
+        if not isinstance(event, dict):
+            continue
+        if event.get("error"):
+            raise AdapterError("unavailable")
+        for key in ("id", "model"):
+            if event.get(key) is not None and isinstance(event.get(key), str):
+                reply.setdefault(key, event[key])
+        if event.get("usage") is not None:
+            reply["usage"] = event["usage"]
+        choices = event.get("choices")
+        if not isinstance(choices, list) or not choices:
+            continue
+        choice = choices[0]
+        if not isinstance(choice, dict):
+            continue
+        delta = choice.get("delta") or choice.get("message") or {}
+        if isinstance(delta, dict):
+            fragment = delta.get("content")
+            if isinstance(fragment, str):
+                text_bytes += len(fragment.encode("utf-8"))
+                if text_bytes > MAX_RESPONSE_BYTES:
                     raise AdapterError("invalid_response")
-                reply["choices"] = [{"finish_reason": finish, "message": {"content": "".join(text)}}]
-                return reply
-            try:
-                event = json.loads(data)
-                if not isinstance(event, dict):
-                    raise ValueError()
-                if event.get("error"):
-                    raise AdapterError("unavailable")
-                for key in ("id", "model"):
-                    if event.get(key) is not None:
-                        reply.setdefault(key, event[key])
-                if event.get("usage") is not None:
-                    reply["usage"] = event["usage"]
-                choices = event["choices"]
-                if choices == []:
-                    continue
-                (choice,) = choices
-                if finish is not None or choice.get("index", 0) != 0:
-                    raise ValueError()
-                delta = choice.get("delta") or {}
-                if delta.get("tool_calls"):
-                    raise ValueError()
-                fragment = delta.get("content")
-                if fragment is not None:
-                    if not isinstance(fragment, str):
-                        raise ValueError()
-                    text_bytes += len(fragment.encode())
-                    if text_bytes > MAX_RESPONSE_BYTES:
-                        raise ValueError()
-                    text.append(fragment)
-                finish = choice.get("finish_reason")
-            except (UnicodeError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
-                raise AdapterError("invalid_response") from None
+                text_parts.append(fragment)
+        if choice.get("finish_reason") is not None:
+            finish_reason = str(choice["finish_reason"])
+
+    content = "".join(text_parts)
+    if not saw_done and not content.strip():
+        raise AdapterError("unavailable")
+    reply["choices"] = [{"finish_reason": finish_reason, "message": {"content": content}}]
+    return reply
 
 
-def _summary_reply(connection, deadline: float, checkpoint) -> dict:
-    sock = connection.sock
-    remaining = deadline - time.monotonic()
+def stream_chat_completion(
+    url: str,
+    *,
+    headers: dict[str, str],
+    payload: bytes,
+    checkpoint,
+    deadline: float,
+) -> dict:
+    """POST a chat completion request via httpx, supporting both SSE streams and JSON fallback."""
     checkpoint()
+    remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise AdapterError("timeout")
-    sock.settimeout(remaining)
-    reply: Future = Future()
-    progress: dict = {}
+    connect_timeout = min(15.0, remaining)
+    read_timeout = min(max(remaining, 1.0), 300.0)
+    timeout = httpx.Timeout(connect=connect_timeout, read=read_timeout, write=min(remaining, 120.0), pool=connect_timeout)
 
-    def read():
-        try:
-            reply.set_result(_read_summary_stream(connection, progress))
-        except Exception as error:
-            reply.set_exception(error)
-
-    Thread(target=read, daemon=True).start()
     try:
-        while True:
-            checkpoint()
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise AdapterError("timeout")
-            if wait((reply,), timeout=min(SUMMARY_CHECK_INTERVAL, remaining)).done:
-                checkpoint()
-                if time.monotonic() >= deadline:
-                    raise AdapterError("timeout")
-                return reply.result()
+        with httpx.Client(timeout=timeout, follow_redirects=False) as client:
+            with client.stream("POST", url, headers=headers, content=payload) as response:
+                if not 200 <= response.status_code < 300:
+                    raise ProviderStatus(response.status_code)
+                media_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+                if media_type == "text/event-stream":
+                    return _parse_sse_lines(response, checkpoint, deadline)
+                raw = _read_bounded_bytes(response, checkpoint, max_bytes=MAX_RESPONSE_BYTES)
+                try:
+                    data = json.loads(raw)
+                except (UnicodeError, ValueError, RecursionError):
+                    raise AdapterError("invalid_response") from None
+                if not isinstance(data, dict):
+                    raise AdapterError("invalid_response")
+                return data
     except ProviderStatus:
         raise
-    except (AdapterError, TimeoutError, OSError, http.client.HTTPException) as error:
-        kind = error.kind if isinstance(error, AdapterError) else "timeout" if isinstance(error, TimeoutError) else "unavailable"
-        identifier = progress.get("id")
-        if not isinstance(identifier, str) or not re.fullmatch(ID_PATTERN, identifier):
-            identifier = None
-        usage, _ = parse_token_usage(progress.get("usage"), strict=False)
-        raise AdapterError(kind, request_id=identifier, usage=usage) from None
-    finally:
-        if not reply.done():
-            try:
-                sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-
-
-def json_request(
-    host: str,
-    method: str,
-    path: str,
-    headers: dict[str, str],
-    body: bytes | None,
-    checkpoint,
-    *,
-    scheme: str = "https",
-    port: int | None = None,
-    timeout: float = 8.0,
-    summary_deadline: float | None = None,
-) -> dict:
-    checkpoint()
-    connection = open_connection(scheme, host, port, timeout=timeout)
-    try:
-        if summary_deadline is not None and isinstance(connection, http.client.HTTPConnection):
-            remaining = summary_deadline - time.monotonic()
-            if remaining <= 0:
-                raise AdapterError("timeout")
-            if connection.sock is None:
-                connection.connect()
-            write_timeout = min(remaining, max(8.0, 5.0 + (len(body) if body else 0) / (64 * 1024)))
-            connection.sock.settimeout(write_timeout)
-        connection.request(method, path, body=body, headers=headers)
-        if summary_deadline is not None:
-            return _summary_reply(connection, summary_deadline, checkpoint)
-        return _read_json(connection, checkpoint)
-    except TimeoutError:
-        raise RequestTransportTimeout() from None
-    except (OSError, http.client.HTTPException):
+    except AdapterError:
+        raise
+    except httpx.TimeoutException:
+        raise AdapterError("timeout") from None
+    except httpx.HTTPError:
         raise AdapterError("unavailable") from None
-    finally:
-        connection.close()
 
 
 def validate_markdown_note(raw_content: str, language: str, note_style: str = "detailed") -> dict:

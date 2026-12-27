@@ -22,43 +22,72 @@ NO_SPEECH = {
 }
 
 
-def plan_batches(request, adapter) -> list:
+def _subsample_frames(frames: tuple, max_count: int) -> tuple:
+    if len(frames) <= max_count or max_count <= 0:
+        return frames
+    if max_count == 1:
+        return (frames[0],)
+    last_idx = len(frames) - 1
+    indices = sorted({round(i * last_idx / (max_count - 1)) for i in range(max_count)})
+    return tuple(frames[i] for i in indices)
+
+
+def _frame_bounds(frame) -> tuple[float, float]:
+    if frame.sampled_seconds:
+        return frame.sampled_seconds[0], frame.sampled_seconds[-1]
+    return frame.timestamp_seconds, frame.timestamp_seconds
+
+
+def plan_batches(request, adapter, *, max_batches: int | None = None) -> list:
     limit = getattr(adapter, "visual_batch_bytes", adapter.max_summary_bytes)
+    cap_batches = max_batches if max_batches is not None else get_settings().visual_max_batches
     frames = request.frames
+    if not frames:
+        return []
 
-    def make_batch(start: int, stop: int):
-        left = frames[start].timestamp_seconds if start else 0.0
-        right = frames[stop].timestamp_seconds if stop < len(frames) else request.duration_seconds
-        return replace(
-            request,
-            frames=frames[start:stop],
-            transcript=tuple(
-                seg for seg in request.transcript if seg.start_seconds < right and seg.end_seconds > left
-            ),
-            limitations=(*request.limitations, f"This batch covers {left:g}–{right:g} seconds on the original timeline."),
-        )
+    def build_for(selected_frames: tuple) -> list:
+        def make_batch(start: int, stop: int):
+            left = selected_frames[start].timestamp_seconds if start else 0.0
+            right = selected_frames[stop].timestamp_seconds if stop < len(selected_frames) else request.duration_seconds
+            return replace(
+                request,
+                frames=selected_frames[start:stop],
+                transcript=tuple(
+                    seg for seg in request.transcript if seg.start_seconds < right and seg.end_seconds > left
+                ),
+                limitations=(*request.limitations, f"This batch covers {left:g}–{right:g} seconds on the original timeline."),
+            )
 
-    batches = []
-    start = 0
-    while start < len(frames):
-        low, high = start + 1, min(len(frames), start + adapter.max_summary_images)
-        best = None
-        while low <= high:
-            stop = (low + high) // 2
-            candidate = make_batch(start, stop)
-            size = len(adapter.summary_payload(candidate))
-            if getattr(adapter, "supports_visual_facts", False) and len(candidate.frames) < len(frames):
-                size = max(size, len(adapter.summary_payload(replace(candidate, visual_facts_only=True))))
-            if size <= limit:
-                best = candidate
-                low = stop + 1
-            else:
-                high = stop - 1
-        if best is None:
-            raise AdapterError("evidence_budget")
-        batches.append(best)
-        start += len(best.frames)
-    return batches
+        planned = []
+        start = 0
+        while start < len(selected_frames):
+            low, high = start + 1, min(len(selected_frames), start + adapter.max_summary_images)
+            best = None
+            while low <= high:
+                stop = (low + high) // 2
+                candidate = make_batch(start, stop)
+                size = len(adapter.summary_payload(candidate))
+                if getattr(adapter, "supports_visual_facts", False) and len(candidate.frames) < len(selected_frames):
+                    size = max(size, len(adapter.summary_payload(replace(candidate, visual_facts_only=True))))
+                if size <= limit:
+                    best = candidate
+                    low = stop + 1
+                else:
+                    high = stop - 1
+            if best is None:
+                raise AdapterError("evidence_budget")
+            planned.append(best)
+            start += len(best.frames)
+        return planned
+
+    batches = build_for(frames)
+    while len(batches) > cap_batches and len(frames) > cap_batches:
+        target = max(cap_batches, int(len(frames) * cap_batches / len(batches)))
+        if target >= len(frames):
+            target = len(frames) - 1
+        frames = _subsample_frames(frames, target)
+        batches = build_for(frames)
+    return batches[:cap_batches]
 
 
 def _sum_usage(uses: list[TokenUsage], *, known_only: bool = False) -> TokenUsage:
@@ -73,9 +102,11 @@ def _sum_usage(uses: list[TokenUsage], *, known_only: bool = False) -> TokenUsag
 def _compact(batch, response, *, max_chars: int = 6000) -> dict:
     candidate = response.candidate if isinstance(response.candidate, dict) else {}
     markdown = candidate.get("markdown", "")
+    first_sample, _ = _frame_bounds(batch.frames[0])
+    _, last_sample = _frame_bounds(batch.frames[-1])
     return {
-        "first_sample": batch.frames[0].sampled_seconds[0],
-        "last_sample": batch.frames[-1].sampled_seconds[-1],
+        "first_sample": first_sample,
+        "last_sample": last_sample,
         "language": candidate.get("language", batch.language),
         "markdown": markdown[:max_chars],
     }
@@ -94,17 +125,32 @@ def _fit_synthesis_request(base_request, summaries: list[dict], adapter):
         final = replace(base_request, batch_summaries=shrunk)
         if len(adapter.summary_payload(final)) <= limit:
             return final
+    # Final fallback: truncate text inside facts lists too.
+    shrunk_facts = []
+    for entry in summaries:
+        if isinstance(entry.get("facts"), (list, tuple)):
+            shrunk_facts.append({
+                **entry,
+                "facts": [
+                    {**f, "text": str(f.get("text", ""))[:120]} if isinstance(f, dict) else f
+                    for f in entry["facts"][:8]
+                ],
+            })
+        else:
+            shrunk_facts.append(entry)
+    final = replace(base_request, batch_summaries=tuple(shrunk_facts))
+    if len(adapter.summary_payload(final)) <= limit:
+        return final
     raise AdapterError("evidence_budget")
 
 
 def visual_cache_key(request, adapter, batches) -> str:
     material = {
         "model": getattr(adapter, "model_version", None),
-        "adapter": getattr(adapter, "adapter_version", None),
-        "prompt": getattr(request, "prompt_version", None),
+        "language": request.language,
         "batch_count": len(batches),
         "ranges": [
-            [batch.frames[0].sampled_seconds[0], batch.frames[-1].sampled_seconds[-1]]
+            [_frame_bounds(batch.frames[0])[0], _frame_bounds(batch.frames[-1])[1]]
             for batch in batches
         ],
     }
@@ -122,7 +168,7 @@ def summarize_visual(
     on_batch_complete=None,
     max_concurrency: int | None = None,
 ):
-    """Run visual batches with bounded concurrency, checkpointing, and deterministic synthesis."""
+    """Run visual batches with bounded concurrency, checkpointing, and synthesis."""
     batches = plan_batches(request, adapter)
     if not batches:
         raise AdapterError("visual_too_few")
@@ -172,8 +218,8 @@ def summarize_visual(
 
     pending: list[tuple[int, object]] = []
     for number, item in enumerate(batches, 1):
-        first_sample = item.frames[0].sampled_seconds[0]
-        last_sample = item.frames[-1].sampled_seconds[-1]
+        first_sample, _ = _frame_bounds(item.frames[0])
+        _, last_sample = _frame_bounds(item.frames[-1])
         cached_entry = cached_map.get(str(number)) if facts_mode else None
         if (
             isinstance(cached_entry, dict)
@@ -209,8 +255,8 @@ def summarize_visual(
                     except Exception:
                         abort_event.set()
                         raise
-                    first_sample = item.frames[0].sampled_seconds[0]
-                    last_sample = item.frames[-1].sampled_seconds[-1]
+                    first_sample, _ = _frame_bounds(item.frames[0])
+                    _, last_sample = _frame_bounds(item.frames[-1])
                     if facts_mode:
                         entry = {
                             "first_sample": first_sample,
@@ -233,20 +279,21 @@ def summarize_visual(
             response = single_response
         else:
             summaries = [results_by_index[i] for i in range(1, len(batches) + 1)]
-            last_picture = request.frames[-1].sampled_seconds[-1]
+            _, last_picture = _frame_bounds(request.frames[-1])
             speech_tail = tuple(cue for cue in request.transcript if cue.end_seconds > last_picture) if facts_mode else ()
             base_final = replace(request, frames=(), transcript=speech_tail)
             final = _fit_synthesis_request(base_final, summaries, adapter)
             response = run_call(final, len(batches) + 1)
     except AdapterError as error:
         known = _sum_usage([*usages, error.usage], known_only=True)
-        raise AdapterError(error.kind, request_id=error.request_id, usage=known, diagnostic_reason=error.diagnostic_reason or error.kind) from None
+        raise AdapterError(
+            error.kind,
+            request_id=error.request_id,
+            usage=known,
+            diagnostic_reason=error.diagnostic_reason or error.kind,
+        ) from None
 
-    if not request.transcript:
-        if isinstance(response.candidate, dict) and "markdown" in response.candidate:
+    if not request.transcript and isinstance(response.candidate, dict) and "markdown" in response.candidate:
+        if NO_SPEECH[request.language] not in response.candidate["markdown"]:
             response.candidate["markdown"] += "\n\n" + NO_SPEECH[request.language]
-        if response.localized_candidates:
-            for language, output in response.localized_candidates.items():
-                if output is not response.candidate and "markdown" in output:
-                    output["markdown"] += "\n\n" + NO_SPEECH[language]
     return replace(response, usage=_sum_usage(usages))

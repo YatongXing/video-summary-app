@@ -15,7 +15,6 @@ from app.api import account, admin, auth, health, inputs, models, public, result
 from app.core import database, migrations, storage
 from app.core.config import get_settings
 from app.core.errors import AppError
-from app.services import model_provider_service
 
 logger = logging.getLogger(__name__)
 
@@ -26,8 +25,6 @@ async def lifespan(_app: FastAPI):
     if settings.database_url:
         try:
             migrations.ensure_migrated()
-            with database.connect(bounded=True) as connection:
-                model_provider_service.ensure_builtin_providers(connection)
         except Exception as exc:
             logger.warning("Startup migration check deferred: %s", type(exc).__name__)
     if settings.s3_endpoint_url or settings.s3_access_key:

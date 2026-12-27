@@ -10,15 +10,9 @@ import threading
 import time
 from uuid import uuid4
 
-from app.ai.models.registry import (
-    available_models,
-    build_adapter,
-    default_model_id,
-    resolve_model_alias,
-)
 from app.core import database, migrations, storage
 from app.core.config import get_settings
-from app.services import cleanup_service, model_provider_service, task_service
+from app.services import cleanup_service, provider_factory, task_service
 from app.worker import queue as task_queue
 from app.worker.pipeline import execute_task
 
@@ -80,35 +74,17 @@ class WorkerContext:
                 logger.warning("Task settlement deferred to lease recovery")
 
 
-def build_configured_processor():
-    settings = get_settings()
-    mode = settings.worker_processor_mode
-    enabled = settings.model_calls_enabled_raw
-    if mode == "disabled" and enabled == "false":
-        return None
-    if mode == "offline" and enabled == "false":
-        return lambda context: execute_task(context, adapter=None)
-    if mode not in ("auto", "real", "qwen") or enabled not in ("auto", "true", "false"):
-        raise ValueError("WORKER_PROCESSOR_MODE and MODEL_CALLS_ENABLED do not match")
-    if enabled == "false":
-        return lambda context: execute_task(context, adapter=None)
-
-    def process(context: WorkerContext):
-        # Always attempt dynamic DB resolution first so custom user/admin providers work
-        # even when .env has no DASHSCOPE_API_KEY configured.
-        try:
-            adapter = model_provider_service.build_task_video_adapter(context.task)
-        except Exception as exc:
-            logger.warning("Failed to build model adapter for task=%s: %s", context.id, type(exc).__name__)
-            context.fail("EXTERNAL_UNAVAILABLE", "MODEL_DISABLED")
-            return
-        if adapter is not None:
-            return execute_task(context, adapter=adapter)
-        if mode == "auto" and enabled == "auto" and not settings.dashscope_api_key and not model_provider_service.has_any_enabled_provider_with_key():
-            return execute_task(context, adapter=None)
+def process_task(context: WorkerContext):
+    try:
+        adapter = provider_factory.build_task_video_adapter(context.task)
+    except Exception as exc:
+        logger.warning("Failed to build model adapter for task=%s: %s", context.id, type(exc).__name__)
         context.fail("EXTERNAL_UNAVAILABLE", "MODEL_DISABLED")
-
-    return process
+        return None
+    if adapter is None:
+        context.fail("EXTERNAL_UNAVAILABLE", "MODEL_DISABLED")
+        return None
+    return execute_task(context, adapter=adapter)
 
 
 def _run_slot(slot_name: str, stop_event: threading.Event, processor) -> None:
@@ -195,7 +171,6 @@ def main() -> int:
     storage.ensure_bucket()
     settings.work_dir.mkdir(parents=True, exist_ok=True)
 
-    processor = build_configured_processor()
     stop_event = threading.Event()
 
     def handle_stop(_signum, _frame):
@@ -209,15 +184,12 @@ def main() -> int:
 
     worker_prefix = f"{os.getenv('HOSTNAME', 'worker')[:32]}-{uuid4().hex[:8]}"
     slots: list[threading.Thread] = []
-    if processor is not None:
-        logger.info("Starting worker pool prefix=%s concurrency=%d", worker_prefix, settings.worker_concurrency)
-        for idx in range(settings.worker_concurrency):
-            slot_name = f"{worker_prefix}-{idx}"
-            t = threading.Thread(target=_run_slot, args=(slot_name, stop_event, processor), name=f"slot-{idx}", daemon=True)
-            t.start()
-            slots.append(t)
-    else:
-        logger.info("Worker running in maintenance-only mode (processor disabled)")
+    logger.info("Starting worker pool prefix=%s concurrency=%d", worker_prefix, settings.worker_concurrency)
+    for idx in range(settings.worker_concurrency):
+        slot_name = f"{worker_prefix}-{idx}"
+        t = threading.Thread(target=_run_slot, args=(slot_name, stop_event, process_task), name=f"slot-{idx}", daemon=True)
+        t.start()
+        slots.append(t)
 
     try:
         while not stop_event.is_set():

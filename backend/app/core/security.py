@@ -83,10 +83,6 @@ def csrf_token(session_token: str) -> str:
     return subject_digest("csrf:" + session_token)
 
 
-def accounts_csrf_token(tokens: list[str]) -> str:
-    return subject_digest("accounts_csrf:" + ".".join(sorted(tokens))) if tokens else ""
-
-
 def check_origin(request: Request) -> None:
     origin = request.headers.get("origin")
     if origin is None:

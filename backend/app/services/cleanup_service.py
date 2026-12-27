@@ -14,7 +14,7 @@ from app.services import quota_service, task_service
 logger = logging.getLogger(__name__)
 
 
-def request_delete(task_id: UUID, user_id: UUID, *, reason: str = "USER_DELETE") -> dict:
+def request_delete(task_id: UUID, user_id: UUID) -> dict:
     """Soft-delete task immediately and purge private bodies; physical S3 objects cleaned asynchronously."""
     with database.connect(bounded=True) as connection:
         task_service.lock_user(connection, user_id)
@@ -34,7 +34,7 @@ def request_delete(task_id: UUID, user_id: UUID, *, reason: str = "USER_DELETE")
                        lease_generation=lease_generation+1,
                        lease_owner=NULL,
                        lease_expires_at=NULL,
-                       next_retry_at=NULL,
+                       cooldown_until=NULL,
                        display_filename=NULL,
                        source_url=NULL,
                        source_meta=NULL,
@@ -53,27 +53,15 @@ def request_delete(task_id: UUID, user_id: UUID, *, reason: str = "USER_DELETE")
             )
             connection.execute("DELETE FROM task_results WHERE task_id=%s", (task_id,))
             connection.execute("DELETE FROM model_calls WHERE task_id=%s", (task_id,))
-            connection.execute("DELETE FROM audit_events WHERE task_id=%s AND retention_class='TASK_30D'", (task_id,))
-            task_service.record_audit(
-                connection,
-                task,
-                reason,
-                "REQUESTED",
-                now,
-                event_type="TASK_DELETION",
-                retention_class="DELETION_90D",
-                actor_id=user_id if reason == "USER_DELETE" else None,
-            )
         return {"task_id": str(task_id), "status": "DELETING"}
 
 
 def run_cleanup_pass() -> int:
-    """Expire old tasks, remove S3 assets for deleted tasks, and prune aged audit records."""
+    """Expire old tasks and remove S3 assets for deleted tasks."""
     settings = get_settings()
     now = quota_service.utcnow()
     cleaned_objects = 0
 
-    # 1. Mark tasks past retention window for deletion.
     retention_cutoff = now - timedelta(days=settings.task_retention_days)
     with database.connect(bounded=True) as connection:
         expired = connection.execute(
@@ -82,11 +70,10 @@ def run_cleanup_pass() -> int:
         ).fetchall()
     for row in expired:
         try:
-            request_delete(row["id"], row["user_id"], reason="RETENTION_EXPIRED")
+            request_delete(row["id"], row["user_id"])
         except Exception as exc:
             logger.warning("Failed to expire task %s: %s", row["id"], type(exc).__name__)
 
-    # 2. Delete S3 objects belonging to deletion-requested tasks.
     with database.connect(bounded=True) as connection:
         assets = connection.execute(
             """SELECT a.id, a.task_id, a.storage_key
@@ -111,7 +98,6 @@ def run_cleanup_pass() -> int:
                     (asset["id"],),
                 )
 
-    # 3. Mark tasks fully deleted once all registered media assets are deleted.
     with database.connect(bounded=True) as connection:
         connection.execute(
             """UPDATE tasks t
@@ -124,18 +110,8 @@ def run_cleanup_pass() -> int:
                  )""",
             (now,),
         )
-        # 4. Prune old deleted tasks and expired audit logs.
-        audit_cutoff = now - timedelta(days=settings.audit_deletion_retention_days)
-        connection.execute(
-            "DELETE FROM audit_events WHERE retention_class='DELETION_90D' AND created_at <= %s",
-            (audit_cutoff,),
-        )
-        connection.execute(
-            "DELETE FROM audit_events WHERE retention_class='TASK_30D' AND created_at <= %s",
-            (retention_cutoff,),
-        )
         connection.execute(
             "DELETE FROM tasks WHERE deleted_at IS NOT NULL AND deleted_at <= %s",
-            (audit_cutoff,),
+            (retention_cutoff,),
         )
     return cleaned_objects

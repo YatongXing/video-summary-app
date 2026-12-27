@@ -51,6 +51,7 @@ async def upload_local(request: Request, user: auth_service.Principal = Depends(
     requested_asr_provider_id = request.headers.get("x-asr-model-provider")
     output_language = request.headers.get("x-note-language", "zh")
     note_style = request.headers.get("x-note-style", "detailed")
+    combine_visual = request.headers.get("x-combine-visual") == "true"
 
     length_header = request.headers.get("content-length")
     expected_length: int | None = None
@@ -88,6 +89,7 @@ async def upload_local(request: Request, user: auth_service.Principal = Depends(
                 requested_asr_model=requested_asr_model,
                 requested_asr_provider_id=requested_asr_provider_id,
                 user_role=user.role,
+                combine_visual=combine_visual,
                 output_language=output_language,
                 note_style=note_style,
                 extra_prompt=decoded_extra,

@@ -3,20 +3,21 @@ import { apiFetch, parseJsonSafe } from './client'
 
 export type TransferResult = { status: number; body: unknown }
 
+export type ImportParams = {
+  csrfToken: string
+  combineVisual: boolean
+  model: string
+  modelProviderId?: string
+  asrModel: string
+  asrProviderId?: string
+  outputLanguage: NoteLanguage
+  noteStyle: NoteStyle
+  extraPrompt: string
+}
+
 export function uploadLocalVideo(
   file: File,
-  params: {
-    csrfToken: string
-    model: string
-    modelProviderId?: string
-    defaultModel: string
-    asrModel: string
-    asrProviderId?: string
-    defaultAsrModel: string
-    outputLanguage: NoteLanguage
-    noteStyle: NoteStyle
-    extraPrompt: string
-  },
+  params: ImportParams,
   onProgress: (percent: number) => void,
   onHandle: (handle: { abort: () => void }) => void,
 ): Promise<TransferResult> {
@@ -28,6 +29,7 @@ export function uploadLocalVideo(
     request.setRequestHeader('Content-Type', 'application/octet-stream')
     request.setRequestHeader('X-Video-Filename', encodeURIComponent(file.name))
     request.setRequestHeader('X-Upload-Authorized', 'true')
+    request.setRequestHeader('X-Combine-Visual', params.combineVisual ? 'true' : 'false')
     request.setRequestHeader('X-Note-Language', params.outputLanguage)
     request.setRequestHeader('X-Note-Style', params.noteStyle)
     if (params.extraPrompt) request.setRequestHeader('X-Note-Extra-Prompt', encodeURIComponent(params.extraPrompt))
@@ -49,20 +51,7 @@ export function uploadLocalVideo(
 }
 
 export async function submitUrlImport(
-  params: {
-    csrfToken: string
-    url: string
-    combineVisual: boolean
-    model: string
-    modelProviderId?: string
-    defaultModel: string
-    asrModel: string
-    asrProviderId?: string
-    defaultAsrModel: string
-    outputLanguage: NoteLanguage
-    noteStyle: NoteStyle
-    extraPrompt: string
-  },
+  params: ImportParams & { url: string },
   signal?: AbortSignal,
 ): Promise<TransferResult> {
   const response = await apiFetch('/api/inputs/url', {

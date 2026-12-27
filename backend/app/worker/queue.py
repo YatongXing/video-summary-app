@@ -47,7 +47,6 @@ def recover_expired_leases() -> list[str]:
                        WHERE task_id=%s AND status='PROCESSING'""",
                     (now, task["id"]),
                 )
-                task_service.record_audit(connection, task, "DELETION_REQUESTED", "CANCELLED", now)
             else:
                 task_service.finish_locked_attempt(connection, user, task, now, "INTERNAL", "WORKER_LOST")
             connection.execute("UPDATE tasks SET lease_generation=lease_generation+1 WHERE id=%s", (task["id"],))
@@ -60,8 +59,6 @@ def _block_reason(connection, user: dict, task: dict, now) -> str | None:
         return "ACCOUNT_DISABLED"
     if task["cooldown_until"] and task["cooldown_until"] > now:
         return "COOLDOWN"
-    if task["next_retry_at"] and task["next_retry_at"] > now:
-        return "RETRY_WAIT"
     quota_service.recover_credits(connection, user, now)
     spent = connection.execute(
         "SELECT id FROM quota_events WHERE task_id=%s AND event_type='SPEND'",
@@ -90,11 +87,10 @@ def claim_next(worker_id: str) -> dict | None:
                  AND deletion_requested_at IS NULL
                  AND deleted_at IS NULL
                  AND (cooldown_until IS NULL OR cooldown_until <= %s)
-                 AND (next_retry_at IS NULL OR next_retry_at <= %s)
                ORDER BY submitted_at ASC, id ASC
                LIMIT 25
                FOR UPDATE SKIP LOCKED""",
-            (now, now),
+            (now,),
         ).fetchall()
 
         blocked_users: set = set()
@@ -122,7 +118,6 @@ def claim_next(worker_id: str) -> dict | None:
                 blocked_users.add(user_id)
                 continue
 
-            # Re-check global concurrency inside lock.
             if connection.execute("SELECT count(*) AS n FROM tasks WHERE status='PROCESSING'").fetchone()["n"] >= settings.queue_global_concurrency:
                 return None
 
@@ -143,7 +138,6 @@ def claim_next(worker_id: str) -> dict | None:
                    WHERE id=%s""",
                 (generation, worker_id, now, now + timedelta(seconds=settings.worker_lease_seconds), now, task["id"]),
             )
-            task_service.record_audit(connection, task, "START", "PROCESSING", now)
             fresh = task_service.lock_task(connection, task["id"], user_id)
             serialized = task_service.serialize_task(connection, fresh, user, now)
             serialized["user_id"] = str(user_id)

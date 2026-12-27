@@ -262,13 +262,29 @@ def test_download_track_and_fallback(tmp_path: Path, monkeypatch):
     target = tmp_path / "stream.bin"
     payload = b"hello world" * 10
     ydl = _FakeYdl(lambda _req: _FakeResponse(payload, status=200, headers={}))
-    written = youtube._download_track(ydl, {"url": "https://r1.googlevideo.com/v1"}, target, len(payload))
+    written = youtube.download_any(
+        ydl,
+        [{"url": "https://r1.googlevideo.com/v1"}],
+        target,
+        len(payload),
+        validate_url=lambda u: youtube._validate_cdn_url(u, resolve_dns=True),
+        error_factory=youtube._failure,
+        too_large_code="YOUTUBE_TOO_LARGE",
+    )[0]
     assert written == len(payload)
     assert target.read_bytes() == payload
 
     target_over = tmp_path / "over.bin"
     with pytest.raises(base.SourceError) as exc_info:
-        youtube._download_track(ydl, {"url": "https://r1.googlevideo.com/v1"}, target_over, len(payload) - 1)
+        youtube.download_any(
+            ydl,
+            [{"url": "https://r1.googlevideo.com/v1"}],
+            target_over,
+            len(payload) - 1,
+            validate_url=lambda u: youtube._validate_cdn_url(u, resolve_dns=True),
+            error_factory=youtube._failure,
+            too_large_code="YOUTUBE_TOO_LARGE",
+        )
     assert exc_info.value.code == "YOUTUBE_TOO_LARGE"
 
     # _download_any falls back to smaller candidate when first returns TOO_LARGE.

@@ -22,10 +22,6 @@ export type PlatformInfo = {
 
 export type PublicConfig = {
   support_email?: string | null
-  default_model?: string
-  available_models?: string[]
-  default_asr_model?: string
-  available_asr_models?: string[]
   url_import_enabled?: boolean
   enabled_platforms?: PlatformInfo[]
   bilibili_import_enabled?: boolean

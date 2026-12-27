@@ -167,9 +167,8 @@ export default function AdminPanel({ onExpired }: { onExpired: () => void }) {
                 <details>
                   <summary>{t.admin.detailsSummary}</summary>
                   <pre>{JSON.stringify({
-                    retry_records: pickFields(row.retry_records, ['source', 'accepted_at', 'cooldown_triggered']),
                     quota_events: pickFields(row.quota_events, ['event_type', 'delta', 'created_at']),
-                    model_calls: pickFields(row.model_calls, ['status', 'model_version', 'adapter_version', 'prompt_version', 'input_tokens', 'output_tokens', 'cached_tokens', 'estimated_cost', 'currency', 'error_category', 'diagnostic_reason', 'created_at', 'finished_at']),
+                    model_calls: pickFields(row.model_calls, ['status', 'model_version', 'execution_phase', 'input_tokens', 'output_tokens', 'cached_tokens', 'error_category', 'diagnostic_reason', 'created_at', 'finished_at']),
                   }, null, 2)}</pre>
                 </details>
               </li>

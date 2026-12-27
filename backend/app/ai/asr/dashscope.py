@@ -1,4 +1,4 @@
-"""DashScope asynchronous file-transcription ASR adapter."""
+"""DashScope asynchronous file-transcription ASR adapter (via httpx)."""
 
 from __future__ import annotations
 
@@ -8,33 +8,22 @@ import time
 from urllib.parse import urlencode, urlsplit
 
 from app.ai import http_transport
-from app.ai.asr.base import ASR_MODEL_ID_PATTERN, DEFAULT_ASR_MODEL
 from app.ai.asr.temp_upload import upload_audio
-from app.ai.contracts import AdapterError, TranscriptSegment
+from app.ai.contracts import AdapterError, MODEL_ID_PATTERN, TranscriptSegment
 from app.ai.http_transport import (
     ProviderStatus,
     RequestTransportTimeout,
-    encode_json_payload,
+    format_base_url,
     parse_base_url,
     valid_identifier,
 )
-from app.core.config import get_settings
 
 logger = logging.getLogger(__name__)
 
-DASHSCOPE_HOST = "maas.qianwenaiapi.com"
 ASR_PATH = "/api/v1/services/audio/asr/transcription"
 ASR_NO_WORDS = "ASR_RESPONSE_HAVE_NO_WORDS"
 ASR_HTTP_TIMEOUT = 30.0
 MAX_TRANSCRIPT_BYTES = 512 * 1024
-
-
-def default_dashscope_host() -> str:
-    try:
-        _, host, _, _ = parse_base_url(get_settings().dashscope_base_url)
-        return host
-    except ValueError:
-        return DASHSCOPE_HOST
 
 
 def _is_transient_error(error: AdapterError) -> bool:
@@ -55,8 +44,7 @@ def _retry_transient(fn, checkpoint, *, attempts: int = 3):
             time.sleep(1.0 * (attempt + 1))
 
 
-def result_location(url: str, asr_model: str = DEFAULT_ASR_MODEL) -> tuple[str, str]:
-    del asr_model  # DashScope may archive results under a shared model directory (e.g. /prod/fun-asr/).
+def result_location(url: str) -> tuple[str, str]:
     if not isinstance(url, str):
         raise AdapterError("invalid_response", diagnostic_reason="asr_result_url")
     try:
@@ -111,7 +99,7 @@ def _parse_transcript(document: dict, audio, duration: float) -> tuple[Transcrip
             raise AdapterError("invalid_response", diagnostic_reason="asr_transcript_bounds")
         segments.append(TranscriptSegment(min(first, limit), min(last, limit), text.strip()))
         previous = start
-    if len(encode_json_payload([[s.start_seconds, s.end_seconds, s.text] for s in segments])) > MAX_TRANSCRIPT_BYTES:
+    if len(http_transport.encode_json_payload([[s.start_seconds, s.end_seconds, s.text] for s in segments])) > MAX_TRANSCRIPT_BYTES:
         raise AdapterError("evidence_budget")
     return tuple(segments)
 
@@ -127,41 +115,26 @@ def _has_no_words(reply: dict, output: dict) -> bool:
 
 
 class DashScopeFileTransAsrAdapter:
-    def __init__(
-        self,
-        api_key: str,
-        *,
-        model_version: str = DEFAULT_ASR_MODEL,
-        host: str | None = None,
-        base_url: str | None = None,
-    ):
-        if not isinstance(model_version, str) or not ASR_MODEL_ID_PATTERN.fullmatch(model_version):
+    def __init__(self, api_key: str, *, model_version: str, base_url: str):
+        if not isinstance(model_version, str) or not MODEL_ID_PATTERN.fullmatch(model_version):
             raise ValueError(f"Invalid ASR model ID: {model_version!r}")
+        if not isinstance(base_url, str) or not base_url.strip():
+            raise ValueError("base_url is required")
+        scheme, parsed_host, port, _ = parse_base_url(base_url)
         self.model_version = model_version
-        self._scheme = "https"
-        self._port: int | None = None
-        if base_url:
-            scheme, parsed_host, port, _ = parse_base_url(base_url)
-            self._scheme = scheme
-            self._host = parsed_host
-            self._port = port
-        else:
-            self._host = host if host is not None else default_dashscope_host()
+        self._root_url = format_base_url(scheme, parsed_host, port, "")
         self._headers = {"Authorization": "Bearer " + api_key, "Content-Type": "application/json"}
 
     def _api(self, method: str, path: str, checkpoint, body=None, *, temporary_audio: bool = False):
         headers = self._headers
         if temporary_audio:
             headers = {**headers, "X-DashScope-Async": "enable", "X-DashScope-OssResourceResolve": "enable"}
-        return http_transport.json_request(
-            self._host,
+        return http_transport.request_json(
+            self._root_url + path,
             method,
-            path,
-            headers,
-            None if body is None else encode_json_payload(body),
-            checkpoint,
-            scheme=self._scheme,
-            port=self._port,
+            headers=headers,
+            json_body=body,
+            checkpoint=checkpoint,
             timeout=ASR_HTTP_TIMEOUT,
         )
 
@@ -208,10 +181,7 @@ class DashScopeFileTransAsrAdapter:
                 try:
                     reply = self._api("GET", endpoint, checkpoint)
                 except AdapterError as error:
-                    transient = isinstance(error, RequestTransportTimeout) or (
-                        error.kind == "unavailable" and not getattr(error, "definitive", False)
-                    )
-                    if not transient:
+                    if not _is_transient_error(error):
                         raise
                     consecutive_transient += 1
                     checkpoint()
@@ -244,9 +214,14 @@ class DashScopeFileTransAsrAdapter:
                 or results[0].get("subtask_status") != "SUCCEEDED"
             ):
                 raise AdapterError("invalid_response")
-            host, path = result_location(results[0].get("transcription_url"), asr_model=self.model_version)
+            host, path = result_location(results[0].get("transcription_url"))
             document = _retry_transient(
-                lambda: http_transport.json_request(host, "GET", path, {}, None, checkpoint, timeout=ASR_HTTP_TIMEOUT),
+                lambda: http_transport.request_json(
+                    f"https://{host}{path}",
+                    "GET",
+                    checkpoint=checkpoint,
+                    timeout=ASR_HTTP_TIMEOUT,
+                ),
                 checkpoint,
                 attempts=3,
             )

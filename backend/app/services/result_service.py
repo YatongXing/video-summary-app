@@ -49,7 +49,6 @@ def publish(
     owner: str,
     candidate: dict,
     *,
-    synthetic: bool = False,
     subtitles=(),
 ) -> dict:
     """Validate and atomically commit Markdown note result and SUCCEEDED task state."""
@@ -76,14 +75,13 @@ def publish(
             )
         connection.execute(
             """INSERT INTO task_results (
-                   task_id, user_id, language, lease_generation, note_style, markdown, export_document, synthetic
-               ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                   task_id, user_id, language, lease_generation, note_style, markdown, export_document
+               ) VALUES (%s, %s, %s, %s, %s, %s, %s)
                ON CONFLICT (task_id, language) DO UPDATE
                SET lease_generation = EXCLUDED.lease_generation,
                    note_style = EXCLUDED.note_style,
                    markdown = EXCLUDED.markdown,
                    export_document = EXCLUDED.export_document,
-                   synthetic = EXCLUDED.synthetic,
                    created_at = now()""",
             (
                 task_id,
@@ -93,7 +91,6 @@ def publish(
                 doc["note_style"],
                 doc["markdown"],
                 Jsonb(doc),
-                bool(synthetic),
             ),
         )
         return task_service.finish_locked_attempt(connection, user, task, quota_service.utcnow())
@@ -149,7 +146,6 @@ def get_result(task_id: UUID, user_id: UUID, language: str | None = None, *, dis
                 "schema_version": "2.0",
                 "filename": doc["video"]["filename"],
                 "duration_seconds": doc["video"]["duration_seconds"],
-                "offline_test": bool(row["synthetic"]),
             })
         return payload
 

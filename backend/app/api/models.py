@@ -12,6 +12,7 @@ router = APIRouter(prefix="/models")
 
 class CreateProviderRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    scope: str = Field(default="personal", pattern="^(global|personal)$")
     category: str = Field(pattern="^(video|asr)$")
     name: str = Field(min_length=1, max_length=64)
     protocol: str | None = Field(default=None, pattern="^(openai_compat|dashscope_filetrans)$")
@@ -50,6 +51,8 @@ def create_provider_route(
 ):
     return model_provider_service.create_provider(
         user.id,
+        user.role,
+        scope=data.scope,
         category=data.category,
         name=data.name,
         protocol=data.protocol,
@@ -99,7 +102,7 @@ def delete_provider_route(
     provider_id: str,
     user: auth_service.Principal = Depends(auth_service.mutation_user),
 ):
-    model_provider_service.delete_provider(user.id, provider_id)
+    model_provider_service.delete_provider(user.id, user.role, provider_id)
     return Response(status_code=204)
 
 

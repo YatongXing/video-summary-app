@@ -1,4 +1,4 @@
-"""OpenAI-compatible synchronous /audio/transcriptions ASR adapter with long-audio chunking."""
+"""OpenAI-compatible synchronous /audio/transcriptions ASR adapter (via httpx)."""
 
 from __future__ import annotations
 
@@ -7,24 +7,19 @@ import math
 from pathlib import Path
 import subprocess
 import tempfile
-from uuid import uuid4
 
 from app.ai import http_transport
-from app.ai.asr.base import ASR_MODEL_ID_PATTERN
-from app.ai.contracts import AdapterError, TranscriptSegment
+from app.ai.contracts import AdapterError, MODEL_ID_PATTERN, TranscriptSegment
 from app.ai.http_transport import (
-    MAX_RESPONSE_BYTES,
     ProviderStatus,
-    RequestTransportTimeout,
-    open_connection,
-    read_bounded_json,
+    format_base_url,
     validate_outbound_url,
 )
 from app.core.config import get_settings
 
 logger = logging.getLogger(__name__)
 
-MAX_SINGLE_AUDIO_BYTES = 20 * 1024 * 1024  # Leave headroom below OpenAI/Groq 25 MB limit.
+MAX_SINGLE_AUDIO_BYTES = 20 * 1024 * 1024  # Headroom below 25 MB limit.
 MAX_CHUNK_DURATION_SECONDS = 900.0  # 15 minutes per chunk.
 DEFAULT_ASR_TIMEOUT = 120.0
 MAX_TRANSCRIPT_BYTES = 512 * 1024
@@ -38,43 +33,6 @@ _MIME_BY_EXT = {
     ".ogg": "audio/ogg",
     ".flac": "audio/flac",
 }
-
-
-def encode_multipart_transcription(
-    filename: str,
-    file_bytes: bytes,
-    content_type: str,
-    model_version: str,
-    *,
-    response_format: str = "verbose_json",
-    boundary: str | None = None,
-) -> tuple[bytes, str]:
-    """Encode a multipart/form-data payload for /audio/transcriptions."""
-    bnd = boundary or f"----vsa-{uuid4().hex}"
-    safe_name = "".join(ch for ch in filename if ch.isprintable() and ch not in ('"', "\\", "\r", "\n")) or "audio.m4a"
-    parts: list[bytes] = []
-
-    def add_field(name: str, value: str) -> None:
-        parts.append(
-            f"--{bnd}\r\n"
-            f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
-            f"{value}\r\n".encode("utf-8")
-        )
-
-    add_field("model", model_version)
-    if response_format:
-        add_field("response_format", response_format)
-    if response_format == "verbose_json":
-        add_field("timestamp_granularities[]", "segment")
-
-    parts.append(
-        f"--{bnd}\r\n"
-        f'Content-Disposition: form-data; name="file"; filename="{safe_name}"\r\n'
-        f"Content-Type: {content_type}\r\n\r\n".encode("utf-8")
-    )
-    parts.append(file_bytes)
-    parts.append(f"\r\n--{bnd}--\r\n".encode("utf-8"))
-    return b"".join(parts), f"multipart/form-data; boundary={bnd}"
 
 
 def parse_transcription_response(
@@ -137,19 +95,15 @@ class OpenAICompatibleAsrAdapter:
         cleaned_key = api_key.strip() if isinstance(api_key, str) else ""
         if not cleaned_key or any(ch.isspace() or not ch.isprintable() for ch in cleaned_key):
             raise ValueError("Invalid API key")
-        if not isinstance(model_version, str) or not ASR_MODEL_ID_PATTERN.fullmatch(model_version):
+        if not isinstance(model_version, str) or not MODEL_ID_PATTERN.fullmatch(model_version):
             raise ValueError(f"Invalid ASR model ID: {model_version!r}")
         scheme, host, port, base_path = validate_outbound_url(base_url, allow_private=allow_private)
         self.model_version = model_version
-        self._scheme = scheme
-        self._host = host
-        self._port = port
-        self._path = f"{base_path}/audio/transcriptions" if base_path else "/audio/transcriptions"
+        self._url = format_base_url(scheme, host, port, base_path) + "/audio/transcriptions"
         self._api_key = cleaned_key
         self._timeout = float(timeout)
 
     def upload_audio(self, path, checkpoint) -> str:
-        """OpenAI-compatible ASR sends multipart audio directly; pass local path through."""
         checkpoint()
         return str(path)
 
@@ -172,7 +126,7 @@ class OpenAICompatibleAsrAdapter:
             ext = ".m4a"
         while offset < total_duration:
             length = min(chunk_seconds, total_duration - offset)
-            out_path = tmp_dir / f"chunk_{index:04d}{ext}"
+            out_path = tmp_dir / f"chunk_{index:04d}.m4a"
             cmd = [
                 settings.ffmpeg_bin,
                 "-hide_banner",
@@ -196,9 +150,6 @@ class OpenAICompatibleAsrAdapter:
                 "32k",
                 str(out_path),
             ]
-            if ext != ".m4a":
-                out_path = tmp_dir / f"chunk_{index:04d}.m4a"
-                cmd[-1] = str(out_path)
             proc = subprocess.run(cmd, capture_output=True, timeout=180, check=False)
             if proc.returncode != 0 or not out_path.exists() or out_path.stat().st_size == 0:
                 raise AdapterError("internal", diagnostic_reason="asr_chunk_split_failed")
@@ -209,35 +160,26 @@ class OpenAICompatibleAsrAdapter:
 
     def _post_chunk(self, chunk_path: Path, checkpoint) -> dict:
         checkpoint()
-        file_bytes = chunk_path.read_bytes()
         content_type = _MIME_BY_EXT.get(chunk_path.suffix.lower(), "audio/mp4")
-        body, multipart_ct = encode_multipart_transcription(
-            chunk_path.name,
-            file_bytes,
-            content_type,
-            self.model_version,
-            response_format="verbose_json",
-        )
         headers = {
             "Authorization": f"Bearer {self._api_key}",
-            "Content-Type": multipart_ct,
             "Accept": "application/json",
         }
-        connection = open_connection(self._scheme, self._host, self._port, timeout=self._timeout)
-        try:
-            connection.request("POST", self._path, body=body, headers=headers)
-            response = connection.getresponse()
-            if not 200 <= response.status < 300:
-                raise ProviderStatus(response.status)
-            return read_bounded_json(response, checkpoint, max_bytes=MAX_RESPONSE_BYTES)
-        except TimeoutError:
-            raise RequestTransportTimeout() from None
-        except (OSError, Exception) as err:
-            if isinstance(err, AdapterError):
-                raise
-            raise AdapterError("unavailable") from None
-        finally:
-            connection.close()
+        data = {
+            "model": self.model_version,
+            "response_format": "verbose_json",
+            "timestamp_granularities[]": "segment",
+        }
+        with chunk_path.open("rb") as fh:
+            return http_transport.request_json(
+                self._url,
+                "POST",
+                headers=headers,
+                data=data,
+                files={"file": (chunk_path.name, fh, content_type)},
+                checkpoint=checkpoint,
+                timeout=self._timeout,
+            )
 
     def transcribe(self, audio_url: str, audio, duration: float, checkpoint, phase) -> tuple[TranscriptSegment, ...]:
         source_path = Path(audio_url)

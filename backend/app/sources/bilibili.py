@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import http.client
 import json
 import logging
 from pathlib import Path
@@ -12,8 +11,6 @@ import subprocess
 from urllib.parse import parse_qs, urlsplit
 
 from app.core.config import get_settings
-from app.media.exec import run_media_command
-from app.media.formats import SAFE_FORMAT_WHITELIST
 from app.media.subtitles import (
     MAX_TRANSCRIPT_BYTES,
     encode_subtitle_document,
@@ -29,6 +26,7 @@ from app.sources.base import (
     SourceError,
     validate_public_https_url,
 )
+from app.sources.downloader import SilentYdlLogger, download_any, mux_video_audio
 
 logger = logging.getLogger(__name__)
 
@@ -37,7 +35,6 @@ CDN_SUFFIXES = ("bilivideo.com", "bilivideo.cn")
 MAX_AUDIO_BYTES = 64 * 1024 * 1024
 MAX_VISUAL_BYTES = 256 * 1024 * 1024
 MAX_VIEW_METADATA_BYTES = 8 * 1024 * 1024
-RANGE_BYTES = 4 * 1024 * 1024
 
 _ERRORS = {
     "PART_MISMATCH": (422, "所选分 P 不存在或视频身份无法确认。"),
@@ -182,54 +179,14 @@ def _fetch_platform_subtitles(ydl, bvid: str, cid: int, duration: float) -> list
     return None
 
 
-def _download_track(ydl, track: dict, target: Path, max_bytes: int, checkpoint=None) -> int:
-    from yt_dlp.networking.common import Request
-
-    url = track.get("url") or ""
-    validate_public_https_url(
+def _validate_cdn_url(url: str) -> str:
+    return validate_public_https_url(
         url,
         allowed_hosts=frozenset(),
         allowed_suffixes=CDN_SUFFIXES,
         resolve_dns=True,
         allow_high_ports=True,
     )
-    headers = dict(track.get("http_headers") or {})
-    headers["Accept-Encoding"] = "identity"
-    offset = 0
-    expected = None
-    with target.open("xb") as output:
-        while expected is None or offset < expected:
-            if checkpoint is not None and checkpoint() is False:
-                raise SourceError("IMPORT_CANCELLED", "任务已取消。", 499)
-            end = offset + RANGE_BYTES - 1 if expected is None else min(expected - 1, offset + RANGE_BYTES - 1)
-            req_headers = {**headers, "Range": f"bytes={offset}-{end}"}
-            with ydl.urlopen(Request(url, headers=req_headers)) as response:
-                if response.status == 206:
-                    match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", response.headers.get("Content-Range", ""))
-                    if match is None:
-                        raise _failure("NO_MEDIA")
-                    start, last, length = map(int, match.groups())
-                    if start != offset or last != min(end, length - 1) or expected not in (None, length):
-                        raise _failure("NO_MEDIA")
-                    count = last - start + 1
-                elif response.status == 200 and offset == 0:
-                    length = count = int(response.headers.get("Content-Length", 0))
-                else:
-                    raise _failure("NO_MEDIA")
-                if length <= 0 or length > max_bytes:
-                    raise _failure("TOO_LARGE" if length > max_bytes else "NO_MEDIA")
-                expected = length
-                remaining = count
-                while remaining:
-                    if checkpoint is not None and checkpoint() is False:
-                        raise SourceError("IMPORT_CANCELLED", "任务已取消。", 499)
-                    chunk = response.read(min(1024 * 1024, remaining))
-                    if not chunk:
-                        raise http.client.IncompleteRead(b"", remaining)
-                    output.write(chunk)
-                    remaining -= len(chunk)
-                    offset += len(chunk)
-    return offset
 
 
 def _candidate_tracks(primary: dict | None, formats: list[dict], predicate, sort_key, default_headers: dict) -> list[dict]:
@@ -248,34 +205,17 @@ def _candidate_tracks(primary: dict | None, formats: list[dict], predicate, sort
 
 
 def _download_any(ydl, candidates: list[dict], target: Path, max_bytes: int, checkpoint=None) -> int:
-    if not candidates:
-        raise _failure("NO_MEDIA")
-    last_error: Exception | None = None
-    for track in candidates:
-        target.unlink(missing_ok=True)
-        try:
-            return _download_track(ydl, track, target, max_bytes, checkpoint=checkpoint)
-        except SourceError as exc:
-            if exc.code in ("IMPORT_CANCELLED", "BILIBILI_TOO_LARGE"):
-                raise
-            last_error = exc
-        except Exception as exc:
-            last_error = exc
-    target.unlink(missing_ok=True)
-    if isinstance(last_error, SourceError):
-        raise last_error
-    raise _failure("UNAVAILABLE") from None
-
-
-class _SilentLogger:
-    def debug(self, _msg):
-        pass
-
-    def warning(self, _msg):
-        pass
-
-    def error(self, _msg):
-        pass
+    written, _ = download_any(
+        ydl,
+        candidates,
+        target,
+        max_bytes,
+        validate_url=_validate_cdn_url,
+        error_factory=_failure,
+        too_large_code="BILIBILI_TOO_LARGE",
+        checkpoint=checkpoint,
+    )
+    return written
 
 
 class BilibiliProvider:
@@ -320,7 +260,7 @@ class BilibiliProvider:
         url = f"https://www.bilibili.com/video/{bvid}/?p={part}"
 
         options = {
-            "logger": _SilentLogger(),
+            "logger": SilentYdlLogger(),
             "cachedir": False,
             "socket_timeout": 15,
             "retries": 2,
@@ -476,33 +416,7 @@ class BilibiliProvider:
                     min(MAX_AUDIO_BYTES, max(1, MAX_VISUAL_BYTES - video_bytes)),
                     checkpoint=checkpoint,
                 )
-                run_media_command(
-                    [
-                        settings.ffmpeg_bin,
-                        "-nostdin",
-                        "-v",
-                        "error",
-                        "-xerror",
-                        *SAFE_FORMAT_WHITELIST,
-                        "-i",
-                        str(video_tmp),
-                        *SAFE_FORMAT_WHITELIST,
-                        "-i",
-                        str(audio_tmp),
-                        "-map",
-                        "0:v:0",
-                        "-map",
-                        "1:a:0",
-                        "-c",
-                        "copy",
-                        "-y",
-                        str(target),
-                    ],
-                    checkpoint=checkpoint,
-                    capture_output=True,
-                    check=True,
-                    timeout=120.0,
-                )
+                mux_video_audio(video_tmp, audio_tmp, target, checkpoint=checkpoint)
                 video_tmp.unlink(missing_ok=True)
                 audio_tmp.unlink(missing_ok=True)
                 return FetchedSource(

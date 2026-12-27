@@ -16,6 +16,7 @@ export type Task = {
   source_type?: SourceType
   source_platform?: string | null
   evidence_mode?: EvidenceMode
+  combine_visual?: boolean
   status: string
   stage?: TaskStage | string
   filename: string | null
@@ -70,7 +71,6 @@ export type AdminTaskRow = {
   quota_unlimited: boolean
   queue_seconds?: number | null
   processing_seconds?: number | null
-  retry_records?: unknown[]
   quota_events?: unknown[]
   model_calls?: unknown[]
 }

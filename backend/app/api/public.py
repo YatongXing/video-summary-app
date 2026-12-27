@@ -6,8 +6,6 @@ import re
 
 from fastapi import APIRouter, Response
 
-from app.ai.asr.base import available_asr_models, default_asr_model_id
-from app.ai.models.registry import available_models, default_model_id
 from app.core.config import get_settings
 from app.media.formats import SUPPORTED_EXTENSIONS
 from app.sources.registry import enabled_platforms
@@ -26,10 +24,6 @@ def public_config(response: Response):
     response.headers["Cache-Control"] = "no-store"
     return {
         "support_email": email if valid_email else None,
-        "default_model": default_model_id(),
-        "available_models": available_models(),
-        "default_asr_model": default_asr_model_id(),
-        "available_asr_models": available_asr_models(),
         "url_import_enabled": bool(platforms),
         "enabled_platforms": platforms,
         "bilibili_import_enabled": any(p["id"] == "bilibili" for p in platforms),

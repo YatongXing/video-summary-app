@@ -1,4 +1,4 @@
-"""Smoke tests for FastAPI app routes, public config, and error serialization."""
+"""Smoke tests for FastAPI app routes, public config, and single-session auth."""
 
 from fastapi.testclient import TestClient
 
@@ -14,9 +14,10 @@ def test_health_and_public_config():
     cfg = client.get("/config/public")
     assert cfg.status_code == 200
     data = cfg.json()
-    assert "default_model" in data
-    assert "available_models" in data
-    assert "default_asr_model" in data
+    assert "default_model" not in data
+    assert "available_models" not in data
+    assert "default_asr_model" not in data
+    assert "available_asr_models" not in data
     assert "supported_extensions" in data
     assert ".mkv" in data["supported_extensions"]
     assert ".webm" in data["supported_extensions"]
@@ -24,6 +25,12 @@ def test_health_and_public_config():
     assert any(p["id"] == "bilibili" for p in data["enabled_platforms"])
     assert any(p["id"] == "youtube" for p in data["enabled_platforms"])
     assert data["youtube_import_enabled"] is True
+
+
+def test_removed_multi_account_routes_return_404():
+    client = TestClient(create_app())
+    assert client.get("/auth/accounts").status_code == 404
+    assert client.post("/auth/switch", json={"user_id": "00000000-0000-0000-0000-000000000000"}).status_code == 404
 
 
 def test_unauthenticated_routes_return_401():

@@ -18,14 +18,6 @@ export type Session = {
   csrf_token: string
 }
 
-export type SignedInAccount = AccountUser & { active: boolean }
-export type SignedOutAccount = {
-  id: string
-  email: string
-  username: string
-  role: string
-}
-
 export type AuthMode = 'login' | 'register'
 export type WorkspaceView = 'import' | 'tasks' | 'models' | 'metadata'
 export type Health = 'checking' | 'healthy' | 'unavailable'

@@ -50,7 +50,6 @@ export default function TaskPanel({
   const refreshing = useRef<AbortController | null>(null)
   const searchTimer = useRef<number | null>(null)
   const version = useRef(0)
-  const retryKeys = useRef(new Map<string, string>())
   const mutating = useRef(false)
 
   const refresh = useCallback(async () => {
@@ -156,16 +155,13 @@ export default function TaskPanel({
     setPending(task.id)
     setActionError('')
     setNotice('')
-    if (action === 'retry' && !retryKeys.current.has(task.id)) retryKeys.current.set(task.id, crypto.randomUUID())
     try {
       const response = await apiFetch(`/api/tasks/${task.id}/${action}`, {
         method: 'POST',
         csrfToken,
-        ...(action === 'retry' ? { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ request_key: retryKeys.current.get(task.id) }) } : {}),
       })
       if (!mounted.current) return
       if (response.status === 401) { onExpired(); return }
-      if (response.status < 500 && action === 'retry') retryKeys.current.delete(task.id)
       const m = MESSAGES[languageRef.current].tasks
       if (response.ok) setNotice(action === 'retry' ? m.retryAccepted : m.cancelAccepted)
       else if (response.status === 429) setActionError(m.actRateLimited)
@@ -375,7 +371,7 @@ export default function TaskPanel({
                   {task.failure_code && <p className="task-failure-code">{t.tasks.errorCodePrefix}<code>{task.failure_code}</code></p>}
                   {cooldown > 0 && <p className="task-wait tabular">{t.tasks.cooldownWait(formatDuration(cooldown, language))}</p>}
                   {task.status === 'FAILED' && !task.retry_allowed && cooldown <= 0 && (
-                    <p className="field-help">{task.retry_count >= 20 ? t.tasks.retryLimitReached : task.retry_reason === 'MODEL_DISABLED' ? t.tasks.retryModelDisabled : task.retry_reason === 'MODEL_REQUEST_UNCONFIRMED' ? t.tasks.retryModelUnconfirmed : t.tasks.retryUnavailable}</p>
+                    <p className="field-help">{task.retry_reason === 'RETRY_LIMIT' ? t.tasks.retryLimitReached : task.retry_reason === 'MODEL_DISABLED' ? t.tasks.retryModelDisabled : t.tasks.retryUnavailable}</p>
                   )}
                   {isExpanded && <ResultPanel key={`result-${task.id}`} taskId={task.id} onExpired={onExpired} />}
                 </div>

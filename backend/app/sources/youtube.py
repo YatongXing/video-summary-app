@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import http.client
 import json
 import logging
 import math
@@ -14,8 +13,6 @@ from typing import Callable
 from urllib.parse import parse_qs, urlsplit
 
 from app.core.config import get_settings
-from app.media.exec import run_media_command
-from app.media.formats import SAFE_FORMAT_WHITELIST
 from app.media.subtitles import (
     MAX_CUES,
     MAX_TRANSCRIPT_BYTES,
@@ -32,6 +29,7 @@ from app.sources.base import (
     SourceError,
     validate_public_https_url,
 )
+from app.sources.downloader import SilentYdlLogger, download_any, mux_video_audio
 
 logger = logging.getLogger(__name__)
 
@@ -60,7 +58,6 @@ MAX_VISUAL_BYTES = 256 * 1024 * 1024
 MAX_SUBTITLE_RAW_BYTES = 4 * 1024 * 1024
 MAX_DISPLAY_FILENAME_CHARS = 160
 MAX_VISUAL_HEIGHT = 720
-RANGE_BYTES = 4 * 1024 * 1024
 MAX_SUBTITLE_CANDIDATES = 4
 
 _ERRORS = {
@@ -605,91 +602,6 @@ def validate_video_metadata(info: dict, *, max_duration: float) -> float:
     return duration
 
 
-def _download_track(
-    ydl,
-    track: dict,
-    target: Path,
-    max_bytes: int,
-    *,
-    use_proxy: bool = False,
-    checkpoint: Callable[[], bool] | None = None,
-) -> int:
-    from yt_dlp.networking.common import Request
-
-    url = track.get("url") or ""
-    _validate_cdn_url(url, use_proxy=use_proxy, resolve_dns=True)
-    headers = dict(track.get("http_headers") or {})
-    headers["Accept-Encoding"] = "identity"
-    offset = 0
-    expected: int | None = None
-    with target.open("xb") as output:
-        while expected is None or offset < expected:
-            if checkpoint is not None and checkpoint() is False:
-                raise SourceError("IMPORT_CANCELLED", "任务已取消。", 499)
-            end = offset + RANGE_BYTES - 1 if expected is None else min(expected - 1, offset + RANGE_BYTES - 1)
-            req_headers = {**headers, "Range": f"bytes={offset}-{end}"}
-            with ydl.urlopen(Request(url, headers=req_headers)) as response:
-                status = getattr(response, "status", None)
-                if status == 206:
-                    match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", response.headers.get("Content-Range", ""))
-                    if match is None:
-                        raise _failure("NO_MEDIA")
-                    start, last, length = map(int, match.groups())
-                    if start != offset or last != min(end, length - 1) or expected not in (None, length):
-                        raise _failure("NO_MEDIA")
-                    if length <= 0 or length > max_bytes:
-                        raise _failure("TOO_LARGE" if length > max_bytes else "NO_MEDIA")
-                    expected = length
-                    remaining = last - start + 1
-                    while remaining:
-                        if checkpoint is not None and checkpoint() is False:
-                            raise SourceError("IMPORT_CANCELLED", "任务已取消。", 499)
-                        chunk = response.read(min(1024 * 1024, remaining))
-                        if not chunk:
-                            raise http.client.IncompleteRead(b"", remaining)
-                        output.write(chunk)
-                        remaining -= len(chunk)
-                        offset += len(chunk)
-                elif status == 200 and offset == 0:
-                    raw_len = response.headers.get("Content-Length")
-                    if raw_len is not None and str(raw_len).strip() != "":
-                        try:
-                            length = int(raw_len)
-                        except ValueError:
-                            raise _failure("NO_MEDIA") from None
-                        if length <= 0 or length > max_bytes:
-                            raise _failure("TOO_LARGE" if length > max_bytes else "NO_MEDIA")
-                        expected = length
-                        remaining = length
-                        while remaining:
-                            if checkpoint is not None and checkpoint() is False:
-                                raise SourceError("IMPORT_CANCELLED", "任务已取消。", 499)
-                            chunk = response.read(min(1024 * 1024, remaining))
-                            if not chunk:
-                                raise http.client.IncompleteRead(b"", remaining)
-                            output.write(chunk)
-                            remaining -= len(chunk)
-                            offset += len(chunk)
-                    else:
-                        # Streaming 200 response without Content-Length: enforce max_bytes while reading.
-                        while True:
-                            if checkpoint is not None and checkpoint() is False:
-                                raise SourceError("IMPORT_CANCELLED", "任务已取消。", 499)
-                            chunk = response.read(1024 * 1024)
-                            if not chunk:
-                                break
-                            offset += len(chunk)
-                            if offset > max_bytes:
-                                raise _failure("TOO_LARGE")
-                            output.write(chunk)
-                        if offset <= 0:
-                            raise _failure("NO_MEDIA")
-                        expected = offset
-                else:
-                    raise _failure("NO_MEDIA")
-    return offset
-
-
 def _download_any(
     ydl,
     candidates: list[dict],
@@ -699,37 +611,16 @@ def _download_any(
     use_proxy: bool = False,
     checkpoint: Callable[[], bool] | None = None,
 ) -> tuple[int, dict]:
-    if not candidates:
-        raise _failure("NO_MEDIA")
-    last_error: Exception | None = None
-    saw_too_large = False
-    for track in candidates:
-        target.unlink(missing_ok=True)
-        try:
-            written = _download_track(
-                ydl,
-                track,
-                target,
-                max_bytes,
-                use_proxy=use_proxy,
-                checkpoint=checkpoint,
-            )
-            return written, track
-        except SourceError as exc:
-            if exc.code == "IMPORT_CANCELLED":
-                target.unlink(missing_ok=True)
-                raise
-            if exc.code == "YOUTUBE_TOO_LARGE":
-                saw_too_large = True
-            last_error = exc
-        except Exception as exc:
-            last_error = exc
-    target.unlink(missing_ok=True)
-    if saw_too_large:
-        raise _failure("TOO_LARGE")
-    if isinstance(last_error, SourceError):
-        raise last_error
-    raise _failure("UNAVAILABLE") from None
+    return download_any(
+        ydl,
+        candidates,
+        target,
+        max_bytes,
+        validate_url=lambda u: _validate_cdn_url(u, use_proxy=use_proxy, resolve_dns=True),
+        error_factory=_failure,
+        too_large_code="YOUTUBE_TOO_LARGE",
+        checkpoint=checkpoint,
+    )
 
 
 def _classify_download_error(exc: Exception) -> SourceError:
@@ -757,17 +648,6 @@ def _classify_download_error(exc: Exception) -> SourceError:
     if "timed out" in msg or "timeout" in msg:
         return _failure("TIMEOUT")
     return _failure("UNAVAILABLE")
-
-
-class _SilentLogger:
-    def debug(self, _msg):
-        pass
-
-    def warning(self, _msg):
-        pass
-
-    def error(self, _msg):
-        pass
 
 
 class YouTubeProvider:
@@ -815,7 +695,7 @@ class YouTubeProvider:
         pot_url = (settings.youtube_pot_server_url or "").strip()
 
         options: dict = {
-            "logger": _SilentLogger(),
+            "logger": SilentYdlLogger(),
             "cachedir": False,
             "socket_timeout": 20,
             "retries": 2,
@@ -984,33 +864,7 @@ class YouTubeProvider:
 
                 mux_ext = choose_mux_extension(chosen_video, chosen_audio)
                 final_target = work_dir / f"{video_id}.{mux_ext}"
-                run_media_command(
-                    [
-                        settings.ffmpeg_bin,
-                        "-nostdin",
-                        "-v",
-                        "error",
-                        "-xerror",
-                        *SAFE_FORMAT_WHITELIST,
-                        "-i",
-                        str(video_named),
-                        *SAFE_FORMAT_WHITELIST,
-                        "-i",
-                        str(audio_named),
-                        "-map",
-                        "0:v:0",
-                        "-map",
-                        "1:a:0",
-                        "-c",
-                        "copy",
-                        "-y",
-                        str(final_target),
-                    ],
-                    checkpoint=checkpoint,
-                    capture_output=True,
-                    check=True,
-                    timeout=120.0,
-                )
+                mux_video_audio(video_named, audio_named, final_target, checkpoint=checkpoint)
                 video_named.unlink(missing_ok=True)
                 audio_named.unlink(missing_ok=True)
                 return FetchedSource(

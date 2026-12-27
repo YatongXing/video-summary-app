@@ -1,4 +1,4 @@
-"""Fast ffprobe-only media validation against the safe multi-format allowlist."""
+"""Fast single-pass ffprobe media validation against the safe multi-format allowlist."""
 
 from __future__ import annotations
 
@@ -19,6 +19,14 @@ from app.media.formats import (
 )
 
 
+def _finite(value, default: float = 0.0) -> float:
+    try:
+        parsed = float(value)
+        return parsed if math.isfinite(parsed) else default
+    except (ValueError, TypeError):
+        return default
+
+
 @dataclass(frozen=True)
 class MediaInfo:
     duration_seconds: float
@@ -26,10 +34,21 @@ class MediaInfo:
     container: str
     video_codec: str | None = None
     audio_codec: str | None = None
+    origin_seconds: float = 0.0
+    video_stream_count: int = 0
+    audio_stream_count: int = 0
+    primary_audio_start_time: float | None = None
 
 
-def probe_media(path: Path, *, filename: str | None = None, runner=None, max_bytes: int | None = None, max_duration: float | None = None) -> MediaInfo:
-    """Validate container, codecs, size, and duration using a single fast ffprobe call."""
+def probe_media(
+    path: Path,
+    *,
+    filename: str | None = None,
+    runner=None,
+    max_bytes: int | None = None,
+    max_duration: float | None = None,
+) -> MediaInfo:
+    """Validate container, codecs, size, duration, and stream timing using a single ffprobe call."""
     settings = get_settings()
     byte_limit = settings.media_max_bytes if max_bytes is None else max_bytes
     duration_limit = settings.media_max_duration_seconds if max_duration is None else max_duration
@@ -87,12 +106,21 @@ def probe_media(path: Path, *, filename: str | None = None, runner=None, max_byt
         if duration > duration_limit:
             raise InputError("VIDEO_TOO_LONG", "视频时长不能超过 2 小时。")
 
+        origin = _finite(fmt.get("start_time"), 0.0)
+        primary_audio_start = (
+            _finite(audios[0].get("start_time"), origin) if audios else None
+        )
+
         return MediaInfo(
             duration_seconds=duration,
             has_audio=bool(audios),
             container=container,
             video_codec=video_codec,
             audio_codec=audio_codec,
+            origin_seconds=origin,
+            video_stream_count=len(videos),
+            audio_stream_count=len(audios),
+            primary_audio_start_time=primary_audio_start,
         )
     except InputError:
         raise
@@ -120,7 +148,7 @@ def probe_audio_only(path: Path, *, expected_duration: float | None = None, runn
                 "error",
                 *SAFE_FORMAT_WHITELIST,
                 "-show_entries",
-                "format=format_name,duration:stream=codec_type,codec_name,duration",
+                "format=format_name,duration,start_time:stream=codec_type,codec_name,duration,start_time",
                 "-of",
                 "json",
                 str(path),
@@ -130,20 +158,30 @@ def probe_audio_only(path: Path, *, expected_duration: float | None = None, runn
             check=True,
         )
         data = json.loads(probe.stdout)
+        fmt = data.get("format") or {}
         streams = [s for s in (data.get("streams") or []) if s.get("codec_type") == "audio"]
         if not streams:
             raise ValueError("No audio stream")
         codec = (streams[0].get("codec_name") or "").lower()
         if codec not in ALLOWED_AUDIO_CODECS:
             raise ValueError("Unsupported audio codec")
-        raw_duration = streams[0].get("duration") or (data.get("format") or {}).get("duration")
+        raw_duration = streams[0].get("duration") or fmt.get("duration")
         duration = float(raw_duration)
         if not math.isfinite(duration) or not 0 < duration <= settings.media_max_duration_seconds:
             raise ValueError("Invalid audio duration")
         if expected_duration is not None and abs(duration - expected_duration) > 3.0:
             raise ValueError("Audio duration mismatch")
+        origin = _finite(fmt.get("start_time"), 0.0)
         container = "m4a" if codec == "aac" else ("webm" if codec in ("opus", "vorbis") else "mp3")
-        return MediaInfo(duration_seconds=duration, has_audio=True, container=container, audio_codec=codec)
+        return MediaInfo(
+            duration_seconds=duration,
+            has_audio=True,
+            container=container,
+            audio_codec=codec,
+            origin_seconds=origin,
+            audio_stream_count=len(streams),
+            primary_audio_start_time=_finite(streams[0].get("start_time"), origin),
+        )
     except InputError:
         raise
     except (subprocess.CalledProcessError, PreprocessError, ValueError, KeyError, TypeError, OSError):

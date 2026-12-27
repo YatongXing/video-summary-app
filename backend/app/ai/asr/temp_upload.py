@@ -1,10 +1,9 @@
-"""Provider-expiring DashScope temporary OSS uploads for audio."""
+"""Provider-expiring DashScope temporary OSS uploads for audio via httpx."""
 
 from __future__ import annotations
 
 import base64
 from datetime import datetime, timezone
-import http.client
 import json
 import logging
 import re
@@ -13,11 +12,12 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 from xml.etree import ElementTree
 
+import httpx
+
 from app.ai.contracts import AdapterError
 
 logger = logging.getLogger(__name__)
 UPLOAD_SECONDS = 300
-CHUNK_BYTES = 64 * 1024
 POLICY_FIELDS = {
     "OSSAccessKeyId": "oss_access_key_id",
     "policy": "policy",
@@ -61,38 +61,20 @@ def _upload_policy(reply: dict):
             raise ValueError
     except (KeyError, AttributeError, TypeError, ValueError, RecursionError):
         raise AdapterError("invalid_response") from None
-    return host.netloc, directory, fields, seconds, expires, minimum, maximum, limit * 1024**2
+    return f"https://{host.netloc}/", directory, fields, seconds, expires, minimum, maximum, limit * 1024**2
 
 
-def _multipart(media, fields, boundary, check, *, filename, content_type):
-    for key, value in fields.items():
-        yield (f'--{boundary}\r\nContent-Disposition: form-data; name="{key}"\r\n\r\n{value}\r\n').encode("ascii")
-    yield (
-        f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{filename}"\r\n'
-        f"Content-Type: {content_type}\r\n\r\n"
-    ).encode("ascii")
-    if media is not None:
-        while True:
-            check()
-            chunk = media.read(CHUNK_BYTES)
-            if not chunk:
-                break
-            yield chunk
-    yield f"\r\n--{boundary}--\r\n".encode("ascii")
-
-
-def _policy_expired(response) -> bool:
-    if response.status not in (400, 403):
+def _policy_expired(response: httpx.Response) -> bool:
+    if response.status_code not in (400, 403):
         return False
     try:
-        error = ElementTree.fromstring(response.read(4096))
+        error = ElementTree.fromstring(response.content[:4096])
     except ElementTree.ParseError:
         return False
     return error.findtext("Message", "").strip() == "Invalid according to Policy: Policy expired."
 
 
 def upload_audio(path, get_policy, checkpoint, *, upload_seconds: float = UPLOAD_SECONDS) -> str:
-    filename, content_type, extension = "audio.m4a", "audio/mp4", "m4a"
     deadline = time.monotonic() + upload_seconds
 
     def check():
@@ -101,60 +83,50 @@ def upload_audio(path, get_policy, checkpoint, *, upload_seconds: float = UPLOAD
         if time.monotonic() >= deadline:
             raise AdapterError("timeout")
 
-    with path.open("rb") as media:
-        size = path.stat().st_size
-        for attempt in range(2):
-            check()
-            issued = time.monotonic()
-            host, directory, fields, seconds, expires, minimum, maximum, file_limit = _upload_policy(get_policy(check))
-            policy_deadline = min(issued + seconds, time.monotonic() + (expires - datetime.now(timezone.utc)).total_seconds()) - 2
-            check()
-            if time.monotonic() >= policy_deadline:
-                continue
-            key = f"{directory}/{uuid4().hex}.{extension}"
-            fields.update(key=key, success_action_status="200")
-            boundary = uuid4().hex
-            length = size + sum(map(len, _multipart(None, fields, boundary, check, filename=filename, content_type=content_type)))
-            if not 0 < size <= file_limit or not minimum <= length <= maximum:
-                raise AdapterError("evidence_budget")
+    size = path.stat().st_size
+    for attempt in range(2):
+        check()
+        issued = time.monotonic()
+        upload_url, directory, fields, seconds, expires, minimum, maximum, file_limit = _upload_policy(get_policy(check))
+        policy_deadline = min(issued + seconds, time.monotonic() + (expires - datetime.now(timezone.utc)).total_seconds()) - 2
+        check()
+        if time.monotonic() >= policy_deadline:
+            continue
+        if not 0 < size <= file_limit or size > maximum:
+            raise AdapterError("evidence_budget")
 
-            def check_upload():
+        key = f"{directory}/{uuid4().hex}.m4a"
+        form_data = {**fields, "key": key, "success_action_status": "200"}
+        remaining = max(1.0, policy_deadline - time.monotonic())
+        timeout = httpx.Timeout(min(remaining, 120.0), connect=min(remaining, 15.0))
+        try:
+            with path.open("rb") as media:
+                with httpx.Client(timeout=timeout, follow_redirects=False) as client:
+                    response = client.post(
+                        upload_url,
+                        data=form_data,
+                        files={"file": ("audio.m4a", media, "audio/mp4")},
+                    )
+            if response.status_code in (200, 201, 204):
                 check()
-                if time.monotonic() >= policy_deadline:
-                    raise AdapterError("timeout")
-
-            media.seek(0)
-            check_upload()
-            connection = http.client.HTTPSConnection(host, timeout=30)
-            try:
-                connection.request(
-                    "POST",
-                    "/",
-                    body=_multipart(media, fields, boundary, check_upload, filename=filename, content_type=content_type),
-                    headers={
-                        "Content-Type": f"multipart/form-data; boundary={boundary}",
-                        "Content-Length": str(length),
-                    },
-                )
-                check_upload()
-                response = connection.getresponse()
-                if response.status in (200, 201, 204):
-                    check()
-                    return "oss://" + key
-                if _policy_expired(response):
-                    continue
-                if response.status == 429:
-                    raise AdapterError("rate_limit")
-                if response.status in (408, 504):
-                    raise AdapterError("timeout")
-                raise AdapterError("unavailable")
-            except AdapterError:
-                raise
-            except (OSError, http.client.HTTPException) as error:
-                if attempt == 0 and time.monotonic() < deadline:
-                    logger.warning("Retrying temporary audio upload after transient error: %s", type(error).__name__)
-                    continue
-                raise AdapterError("timeout" if isinstance(error, TimeoutError) else "unavailable") from None
-            finally:
-                connection.close()
+                return "oss://" + key
+            if _policy_expired(response):
+                continue
+            if response.status_code == 429:
+                raise AdapterError("rate_limit")
+            if response.status_code in (408, 504):
+                raise AdapterError("timeout")
+            raise AdapterError("unavailable")
+        except AdapterError:
+            raise
+        except httpx.TimeoutException:
+            if attempt == 0 and time.monotonic() < deadline:
+                logger.warning("Retrying temporary audio upload after timeout")
+                continue
+            raise AdapterError("timeout") from None
+        except httpx.HTTPError as error:
+            if attempt == 0 and time.monotonic() < deadline:
+                logger.warning("Retrying temporary audio upload after transient error: %s", type(error).__name__)
+                continue
+            raise AdapterError("unavailable") from None
     raise AdapterError("timeout")

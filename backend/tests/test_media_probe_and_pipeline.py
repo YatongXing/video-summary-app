@@ -1,4 +1,4 @@
-"""Unit & FFmpeg integration tests for multi-format media probing and unified preparation."""
+"""Unit & FFmpeg integration tests for single-pass media probing and contact sheets."""
 
 from pathlib import Path
 import subprocess
@@ -43,7 +43,7 @@ def test_probe_empty_file_rejected(tmp_path: Path):
     assert exc.value.code == "INVALID_MEDIA"
 
 
-def test_probe_and_prepare_mp4_and_mkv_keyframes(tmp_path: Path):
+def test_probe_and_prepare_unified_contact_sheets_single_ffprobe(tmp_path: Path):
     mp4 = tmp_path / "sample.mp4"
     mkv = tmp_path / "sample.mkv"
     _generate_synthetic_video(mp4, audio=True, duration=2.5)
@@ -53,28 +53,20 @@ def test_probe_and_prepare_mp4_and_mkv_keyframes(tmp_path: Path):
     assert mp4_info.container == "mp4"
     assert mp4_info.has_audio is True
     assert mp4_info.video_codec == "h264"
+    assert mp4_info.video_stream_count == 1
+    assert mp4_info.audio_stream_count == 1
 
     mkv_info = probe.probe_media(mkv)
     assert mkv_info.container == "mkv"
     assert mkv_info.has_audio is False
 
-    prepared = pipeline.prepare_media(mp4, tmp_path / "work-kf", mode="keyframes", max_frames=4, extract_audio=True, compressed_audio=True)
-    assert prepared.policy_version == pipeline.POLICY_KEYFRAMES
-    assert 1 <= len(prepared.frames) <= 4
-    assert all(f.path.is_file() and f.path.stat().st_size > 0 for f in prepared.frames)
-    assert prepared.audio is not None
-    assert prepared.audio.path.is_file()
-
-
-def test_unified_contact_sheets_single_pass(tmp_path: Path):
-    video = tmp_path / "sheet.mp4"
-    _generate_synthetic_video(video, audio=False, duration=3.0)
-
-    prepared = pipeline.prepare_media(video, tmp_path / "work-cs", mode="contact_sheets", extract_audio=False)
-    assert prepared.policy_version == pipeline.POLICY_CONTACT_SHEETS
+    # Passing pre-probed MediaInfo avoids re-probing the source file.
+    prepared = pipeline.prepare_media(mp4, tmp_path / "work-cs", media_info=mp4_info, extract_audio=True)
     assert len(prepared.frames) >= 1
     assert len(prepared.frames[0].sampled_seconds) >= 1
     assert prepared.frames[0].path.stat().st_size <= pipeline.MAX_FRAME_BYTES
+    assert prepared.audio is not None
+    assert prepared.audio.path.is_file()
 
 
 def test_webvtt_and_subtitle_validation():

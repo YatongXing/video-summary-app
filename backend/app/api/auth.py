@@ -1,10 +1,8 @@
-"""Authentication and multi-account session routes."""
+"""Authentication and single-session routes."""
 
 from __future__ import annotations
 
-from uuid import UUID
-
-from fastapi import APIRouter, Body, Depends, Request, Response
+from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.core import security
@@ -17,7 +15,6 @@ class Credentials(BaseModel):
     model_config = ConfigDict(extra="forbid")
     email: str = Field(max_length=254)
     password: str = Field(min_length=1, max_length=128)
-    add_account: bool = False
 
     @field_validator("email")
     @classmethod
@@ -45,16 +42,6 @@ class Registration(Credentials):
         return security.normalize_language(value)
 
 
-class SwitchAccountRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    user_id: UUID
-
-
-class LogoutRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    user_id: UUID | None = None
-
-
 @router.post("/register", status_code=201)
 def register(data: Registration, request: Request, response: Response):
     return auth_service.register_user(
@@ -64,7 +51,6 @@ def register(data: Registration, request: Request, response: Response):
         password=data.password,
         username=data.username,
         language_preference=data.language_preference,
-        add_account=data.add_account,
     )
 
 
@@ -75,18 +61,7 @@ def login(data: Credentials, request: Request, response: Response):
         response,
         email=data.email,
         password=data.password,
-        add_account=data.add_account,
     )
-
-
-@router.get("/accounts")
-def list_accounts(request: Request, response: Response):
-    return auth_service.list_accounts(request, response)
-
-
-@router.post("/switch")
-def switch_account(data: SwitchAccountRequest, request: Request, response: Response):
-    return auth_service.switch_account(request, response, data.user_id)
 
 
 @router.get("/me")
@@ -106,5 +81,5 @@ def me(request: Request, response: Response, user: auth_service.Principal = Depe
 
 
 @router.post("/logout", status_code=204)
-def logout(request: Request, response: Response, data: LogoutRequest | None = Body(default=None)):
-    auth_service.logout_account(request, response, data.user_id if data else None)
+def logout(request: Request, response: Response):
+    auth_service.logout_account(request, response)
