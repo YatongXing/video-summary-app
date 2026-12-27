@@ -156,7 +156,7 @@ def disable_code(code_id: UUID) -> dict:
 def redeem_code(request: Request, user, raw_code: str) -> dict:
     """Atomically redeem a code under global lock order: auth_limits -> users -> redemption_codes."""
     settings = get_settings()
-    source = request.client.host if request.client else "unknown"
+    source = security.client_ip(request)
     keys = [
         ("redeem_actor", security.subject_digest(str(user.id)), settings.auth_account_limit),
         ("redeem_source", security.subject_digest(source), settings.auth_source_limit),

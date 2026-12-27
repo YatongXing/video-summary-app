@@ -203,6 +203,9 @@ class _FakeBillingDB:
                     return _Cur(row={"?column?": 1} if found else None)
 
                 # users
+                if s.startswith("SELECT id, paid_credits FROM users WHERE id = %s FOR UPDATE"):
+                    row = db.users.get(params[0])
+                    return _Cur(row={"id": row["id"], "paid_credits": row["paid_credits"]} if row else None)
                 if s.startswith("SELECT id, role, email_verified_at, trial_credits, paid_credits FROM users WHERE id = %s"):
                     row = db.users.get(params[0])
                     return _Cur(row=dict(row) if row else None)
@@ -232,6 +235,9 @@ class _FakeBillingDB:
                 if s.startswith("UPDATE users SET paid_credits = paid_credits - 1"):
                     db.users[params[0]]["paid_credits"] -= 1
                     return _Cur()
+                if s.startswith("UPDATE users SET trial_credits = trial_credits + 1, updated_at = now() WHERE id = %s"):
+                    db.users[params[0]]["trial_credits"] += 1
+                    return _Cur(row=dict(db.users[params[0]]))
                 if s.startswith("UPDATE users SET trial_credits = trial_credits + %s"):
                     delta, uid = params
                     db.users[uid]["trial_credits"] += delta
@@ -242,6 +248,8 @@ class _FakeBillingDB:
                     return _Cur(row=dict(db.users[uid]))
 
                 # credit_ledger
+                if s.startswith("SELECT 1 FROM credit_ledger WHERE event_key = %s"):
+                    return _Cur(row={"?column?": 1} if params[0] in db.ledger else None)
                 if s.startswith("SELECT user_id, bucket, delta FROM credit_ledger WHERE event_key = %s"):
                     row = db.ledger.get(params[0])
                     return _Cur(
@@ -277,14 +285,21 @@ class _FakeBillingDB:
                     tids = set(params[0])
                     return _Cur(rows=[{"task_id": e["task_id"], "event_key": e["event_key"]} for e in db.ledger.values() if e.get("task_id") in tids])
                 if s.startswith("INSERT INTO credit_ledger (user_id, task_id, event_key, event_type, delta, bucket, meta)"):
-                    uid, tid, event_key, event_type, delta_or_bucket, *rest = params
+                    if "'SPEND_PAID', -1, 'PAID'" in s:
+                        uid, tid, event_key, meta = params
+                        event_type, delta, bucket = "SPEND_PAID", -1, "PAID"
+                    elif "'REFUND_TRIAL', 1, 'TRIAL'" in s:
+                        uid, tid, event_key, meta = params
+                        event_type, delta, bucket = "REFUND_TRIAL", 1, "TRIAL"
+                    else:
+                        uid, tid, event_key, event_type, delta_or_bucket, *rest = params
+                        if "VALUES (%s, %s, %s, %s, -1," in s:
+                            bucket, meta = delta_or_bucket, rest[0]
+                            delta = -1
+                        else:
+                            delta, bucket, meta = delta_or_bucket, rest[0], rest[1]
                     if event_key in db.ledger:
                         return _Cur(row=None)
-                    if "VALUES (%s, %s, %s, %s, -1," in s:
-                        bucket, meta = delta_or_bucket, rest[0]
-                        delta = -1
-                    else:
-                        delta, bucket, meta = delta_or_bucket, rest[0], rest[1]
                     entry = {
                         "id": uuid4(),
                         "user_id": uid,
@@ -422,6 +437,11 @@ class _FakeBillingDB:
                     bucket, amount, tid = params
                     db.tasks[tid]["billing_bucket"] = bucket
                     db.tasks[tid]["billing_amount"] = amount
+                    return _Cur()
+                if s.startswith("UPDATE tasks SET billing_bucket = 'PAID', billing_amount = 1 WHERE id = %s"):
+                    tid = params[0]
+                    db.tasks[tid]["billing_bucket"] = "PAID"
+                    db.tasks[tid]["billing_amount"] = 1
                     return _Cur()
                 if s.startswith("SELECT user_id FROM tasks WHERE id=%s"):
                     t = db.tasks.get(params[0])
@@ -923,7 +943,7 @@ def test_submit_url_task_enforces_trial_recent_fail_limit(monkeypatch):
                 if s.startswith("SELECT id, role, paid_credits FROM users WHERE id = %s FOR UPDATE"):
                     row = db.users.get(params[0])
                     return _Cur(row={"id": row["id"], "role": row["role"], "paid_credits": row["paid_credits"]} if row else None)
-                if s.startswith("SELECT count(*) AS n FROM tasks WHERE user_id = %s AND billing_bucket = 'TRIAL'"):
+                if "FROM task_attempts ta" in s:
                     return _Cur(row={"n": 3})
                 return orig_exec(sql, params)
 
@@ -985,6 +1005,47 @@ def test_list_admin_tasks_includes_credit_events(monkeypatch):
     rows = task_service.list_admin_tasks(uuid4(), "ADMIN", "127.0.0.1")
     assert len(rows) == 1
     assert rows[0]["credit_events"][0]["event_type"] == "SPEND_TRIAL"
+
+
+def test_dual_balance_upgrade_trial_to_paid_and_retry_guard(monkeypatch):
+    db = _FakeBillingDB()
+    global_pid = db.add_provider(scope="global")
+    u = db.add_user("dual@example.com", verified=True, trial_credits=0, paid_credits=1)
+    _stub_model_choices(monkeypatch, video_pid=global_pid)
+    monkeypatch.setattr(task_service.database, "connect", db.connect)
+
+    t = db.add_task(u["id"], status="PROCESSING", billing_bucket="TRIAL", billing_amount=1, model_provider_id=global_pid)
+    stale_t = dict(t)
+    with db.connect() as conn:
+        assert quota_service.upgrade_trial_task_to_paid(conn, stale_t) is True
+        # Idempotent replay with stale TRIAL snapshot does not double-charge PAID
+        assert quota_service.upgrade_trial_task_to_paid(conn, stale_t) is True
+    assert db.tasks[t["id"]]["billing_bucket"] == "PAID"
+    assert db.users[u["id"]]["trial_credits"] == 1
+    assert db.users[u["id"]]["paid_credits"] == 0
+    assert f"spend:{t['id']}:upgrade" in db.ledger
+    assert f"refund:{t['id']}:upgrade" in db.ledger
+
+    # Subsequent failure refunds PAID (not TRIAL!)
+    with db.connect() as conn:
+        assert quota_service.refund_task_credits(conn, db.tasks[t["id"]], reason="EXTERNAL_TIMEOUT") is True
+    assert db.users[u["id"]]["paid_credits"] == 1
+    assert db.users[u["id"]]["trial_credits"] == 1
+
+    # prefer_paid=True charges PAID even when TRIAL is available
+    t2 = db.add_task(u["id"], status="QUEUED", model_provider_id=global_pid)
+    with db.connect() as conn:
+        assert quota_service.charge_for_task_enqueue(conn, u["id"], t2["id"], uses_global=True, duration_seconds=60, prefer_paid=True) == ("PAID", 1)
+    assert db.users[u["id"]]["paid_credits"] == 0
+    assert db.users[u["id"]]["trial_credits"] == 1
+
+    # Trial-only retry of TRIAL_DURATION_EXCEEDED is blocked with ConflictError
+    db.assets.append({"task_id": t2["id"], "user_id": u["id"], "asset_kind": "ORIGINAL", "storage_key": "k/t2", "cleanup_state": "REGISTERED"})
+    db.tasks[t2["id"]]["status"] = "FAILED"
+    db.tasks[t2["id"]]["failure_code"] = "TRIAL_DURATION_EXCEEDED"
+    with pytest.raises(errors.ConflictError) as exc:
+        task_service.request_retry(t2["id"], u["id"])
+    assert exc.value.code == "TRIAL_DURATION_EXCEEDED"
 
 
 # ---------------------------------------------------------------------------

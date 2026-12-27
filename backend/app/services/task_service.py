@@ -175,6 +175,7 @@ def serialize_task(connection, task: dict, user: dict, now, *, preloaded: dict |
     events = preloaded["quota_events"].get(tid, set())
     ledger_keys = preloaded.get("credit_ledger_keys", {}).get(tid, set())
     spend_key = quota_service.spend_event_key(tid, task["retry_count"])
+    spend_upgrade_key = f"{spend_key}:upgrade"
     refund_key = quota_service.refund_event_key(tid, task["retry_count"])
     refund = (
         "UNLIMITED"
@@ -182,7 +183,7 @@ def serialize_task(connection, task: dict, user: dict, now, *, preloaded: dict |
         else "REFUNDED"
         if refund_key in ledger_keys
         else "CHARGED"
-        if spend_key in ledger_keys
+        if (spend_key in ledger_keys or spend_upgrade_key in ledger_keys)
         else "REFUNDED"
         if "REFUND" in events
         else "CHARGED"
@@ -342,6 +343,15 @@ def request_retry(task_id: UUID, user_id: UUID) -> dict:
             resolved_model_pid,
             resolved_asr_pid,
         )
+        was_trial_duration_exceeded = task.get("failure_code") == "TRIAL_DURATION_EXCEEDED"
+        if uses_global and user["role"] != "ADMIN" and int(user.get("paid_credits") or 0) <= 0:
+            if was_trial_duration_exceeded:
+                minutes = max(1, settings.trial_max_duration_seconds // 60)
+                raise ConflictError(
+                    "TRIAL_DURATION_EXCEEDED",
+                    f"体验额度仅支持 {minutes} 分钟以内的视频，请充值积分或使用自带 API Key。",
+                )
+            quota_service.enforce_trial_recent_fail_limit(connection, user_id)
         duration = float(task["duration_seconds"]) if task.get("duration_seconds") is not None else None
         billing_bucket, billing_amount = quota_service.charge_for_task_enqueue(
             connection,
@@ -350,6 +360,7 @@ def request_retry(task_id: UUID, user_id: UUID) -> dict:
             uses_global=uses_global,
             duration_seconds=duration,
             retry_count=next_retry_count,
+            prefer_paid=was_trial_duration_exceeded,
         )
         backoff = _retry_backoff_seconds(next_retry_count)
         cooldown_until = now + timedelta(seconds=backoff) if backoff > 0 else None

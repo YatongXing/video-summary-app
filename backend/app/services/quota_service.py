@@ -10,7 +10,10 @@ from psycopg.types.json import Jsonb
 
 from app.core import database
 from app.core.config import get_settings
-from app.core.errors import AppError, NotFoundError
+from app.core.errors import AppError, NotFoundError, RateLimitError
+
+TRIAL_RECENT_FAIL_WINDOW_MINUTES = 10
+TRIAL_RECENT_FAIL_LIMIT = 3
 
 
 def utcnow() -> datetime:
@@ -48,7 +51,37 @@ def uses_global_provider(connection, model_provider_id, asr_provider_id) -> bool
     return row is not None
 
 
-def check_enqueue_eligibility(user: dict, *, uses_global: bool, duration_seconds: float | None) -> str:
+def enforce_trial_recent_fail_limit(connection, user_id) -> None:
+    """Block repeated trial abuse using append-only task_attempts history (cannot be erased by retries)."""
+    fail_cutoff = utcnow() - timedelta(minutes=TRIAL_RECENT_FAIL_WINDOW_MINUTES)
+    recent_fails = int(
+        connection.execute(
+            """SELECT count(*) AS n
+               FROM task_attempts ta
+               JOIN tasks t ON t.id = ta.task_id
+               WHERE ta.user_id = %s
+                 AND ta.status = 'FAILED'
+                 AND ta.failure_category = 'USER_INPUT'
+                 AND ta.finished_at >= %s
+                 AND (t.billing_bucket = 'TRIAL' OR ta.failure_code = 'TRIAL_DURATION_EXCEEDED')""",
+            (user_id, fail_cutoff),
+        ).fetchone()["n"]
+    )
+    if recent_fails >= TRIAL_RECENT_FAIL_LIMIT:
+        raise RateLimitError(
+            "TRIAL_RATE_LIMITED",
+            "体验任务近期校验失败次数过多，请稍后再试或使用自带 API Key。",
+            retry_after=TRIAL_RECENT_FAIL_WINDOW_MINUTES * 60,
+        )
+
+
+def check_enqueue_eligibility(
+    user: dict,
+    *,
+    uses_global: bool,
+    duration_seconds: float | None,
+    prefer_paid: bool = False,
+) -> str:
     """Determine billing bucket ('NONE', 'TRIAL', 'PAID') or raise 402/403 before upload/enqueue."""
     if not uses_global or user.get("role") == "ADMIN":
         return "NONE"
@@ -57,6 +90,8 @@ def check_enqueue_eligibility(user: dict, *, uses_global: bool, duration_seconds
         raise AppError("EMAIL_NOT_VERIFIED", "请先验证邮箱后再使用平台模型。", status=403)
     trial_credits = int(user.get("trial_credits") or 0)
     paid_credits = int(user.get("paid_credits") or 0)
+    if prefer_paid and paid_credits > 0:
+        return "PAID"
     trial_allowed_by_duration = duration_seconds is None or duration_seconds <= settings.trial_max_duration_seconds
     if trial_allowed_by_duration and trial_credits > 0:
         return "TRIAL"
@@ -80,8 +115,9 @@ def charge_for_task_enqueue(
     uses_global: bool,
     duration_seconds: float | None,
     retry_count: int = 0,
+    prefer_paid: bool = False,
 ) -> tuple[str, int]:
-    """Atomically reserve/spend 1 credit (trial-first) for a task inside the caller's DB transaction."""
+    """Atomically reserve/spend 1 credit (trial-first unless prefer_paid) inside the caller's DB transaction."""
     if not uses_global:
         return ("NONE", 0)
     user = connection.execute(
@@ -90,7 +126,12 @@ def charge_for_task_enqueue(
     ).fetchone()
     if user is None:
         raise NotFoundError("ACCOUNT_NOT_FOUND", "账户不存在。")
-    bucket = check_enqueue_eligibility(user, uses_global=uses_global, duration_seconds=duration_seconds)
+    bucket = check_enqueue_eligibility(
+        user,
+        uses_global=uses_global,
+        duration_seconds=duration_seconds,
+        prefer_paid=prefer_paid,
+    )
     if bucket == "NONE":
         return ("NONE", 0)
 
@@ -110,6 +151,66 @@ def charge_for_task_enqueue(
             (user_id,),
         )
     return (bucket, 1)
+
+
+def upgrade_trial_task_to_paid(connection, task: dict) -> bool:
+    """Atomically swap an active TRIAL charge to PAID when a dual-balance user exceeds trial limits."""
+    if (task.get("billing_bucket") or "NONE") != "TRIAL":
+        return False
+    task_id = task["id"]
+    user_id = task["user_id"]
+    retry_count = int(task.get("retry_count") or 0)
+    user = connection.execute(
+        "SELECT id, paid_credits FROM users WHERE id = %s FOR UPDATE",
+        (user_id,),
+    ).fetchone()
+    if user is None:
+        return False
+
+    suffix = "" if retry_count == 0 else f":r{retry_count}"
+    spend_upgrade_key = f"spend:{task_id}{suffix}:upgrade"
+    refund_upgrade_key = f"refund:{task_id}{suffix}:upgrade"
+    already_upgraded = connection.execute(
+        "SELECT 1 FROM credit_ledger WHERE event_key = %s",
+        (spend_upgrade_key,),
+    ).fetchone()
+    if already_upgraded is not None:
+        return True
+    if int(user.get("paid_credits") or 0) <= 0:
+        return False
+    meta = Jsonb({"retry_count": retry_count, "reason": "TRIAL_UPGRADE_TO_PAID"})
+
+    spent = connection.execute(
+        """INSERT INTO credit_ledger (user_id, task_id, event_key, event_type, delta, bucket, meta)
+           VALUES (%s, %s, %s, 'SPEND_PAID', -1, 'PAID', %s)
+           ON CONFLICT (event_key) DO NOTHING
+           RETURNING id""",
+        (user_id, task_id, spend_upgrade_key, meta),
+    ).fetchone()
+    if spent is None:
+        return True
+
+    refunded = connection.execute(
+        """INSERT INTO credit_ledger (user_id, task_id, event_key, event_type, delta, bucket, meta)
+           VALUES (%s, %s, %s, 'REFUND_TRIAL', 1, 'TRIAL', %s)
+           ON CONFLICT (event_key) DO NOTHING
+           RETURNING id""",
+        (user_id, task_id, refund_upgrade_key, meta),
+    ).fetchone()
+    connection.execute(
+        "UPDATE users SET paid_credits = paid_credits - 1, updated_at = now() WHERE id = %s",
+        (user_id,),
+    )
+    if refunded is not None:
+        connection.execute(
+            "UPDATE users SET trial_credits = trial_credits + 1, updated_at = now() WHERE id = %s",
+            (user_id,),
+        )
+    connection.execute(
+        "UPDATE tasks SET billing_bucket = 'PAID', billing_amount = 1 WHERE id = %s",
+        (task_id,),
+    )
+    return True
 
 
 def refund_task_credits(connection, task: dict, *, reason: str = "") -> bool:

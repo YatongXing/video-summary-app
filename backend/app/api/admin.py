@@ -8,6 +8,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.core import security
 from app.core.errors import AppError
 from app.services import auth_service, redemption_service, task_service
 
@@ -44,7 +45,7 @@ def admin_tasks_route(
     offset: int = Query(0, ge=0, le=10000),
     user: auth_service.Principal = Depends(auth_service.current_user),
 ):
-    source_ip = request.client.host if request.client else "unknown"
+    source_ip = security.client_ip(request)
     return task_service.list_admin_tasks(user.id, user.role, source_ip, task_id=task_id, limit=limit, offset=offset)
 
 

@@ -25,8 +25,6 @@ MAX_PENDING_UPLOAD_INTENTS = 10
 MAX_PENDING_UPLOAD_BYTES_CAP = 4_000_000_000
 PRESIGN_ACTOR_LIMIT_PER_MIN = 10
 PRESIGN_SOURCE_LIMIT_PER_MIN = 20
-TRIAL_RECENT_FAIL_WINDOW_MINUTES = 10
-TRIAL_RECENT_FAIL_LIMIT = 3
 
 
 def safe_filename(value: str) -> str:
@@ -174,25 +172,6 @@ def finalize_local_upload(
     }
 
 
-def _enforce_trial_recent_fail_limit(connection, user_id) -> None:
-    fail_cutoff = datetime.now(timezone.utc) - timedelta(minutes=TRIAL_RECENT_FAIL_WINDOW_MINUTES)
-    recent_fails = int(
-        connection.execute(
-            """SELECT count(*) AS n FROM tasks
-               WHERE user_id = %s AND billing_bucket = 'TRIAL'
-                 AND status = 'FAILED' AND failure_category = 'USER_INPUT'
-                 AND finished_at >= %s""",
-            (user_id, fail_cutoff),
-        ).fetchone()["n"]
-    )
-    if recent_fails >= TRIAL_RECENT_FAIL_LIMIT:
-        raise RateLimitError(
-            "TRIAL_RATE_LIMITED",
-            "体验任务近期校验失败次数过多，请稍后再试或使用自带 API Key。",
-            retry_after=TRIAL_RECENT_FAIL_WINDOW_MINUTES * 60,
-        )
-
-
 def submit_url_task(
     user_id,
     url: str,
@@ -236,7 +215,7 @@ def submit_url_task(
             and user_row["role"] != "ADMIN"
             and int(user_row.get("paid_credits") or 0) <= 0
         ):
-            _enforce_trial_recent_fail_limit(connection, user_id)
+            quota_service.enforce_trial_recent_fail_limit(connection, user_id)
         row = connection.execute(
             """INSERT INTO tasks (
                    user_id, source_type, source_platform, source_url, source_meta,
@@ -367,29 +346,32 @@ def create_presigned_upload(
             connection.commit()
             raise RateLimitError("RATE_LIMITED", "请求过于频繁，请稍后重试。", retry_after=wait)
         user_row = connection.execute(
-            "SELECT id, role, paid_credits FROM users WHERE id = %s FOR UPDATE",
+            "SELECT id, role, email_verified_at, paid_credits FROM users WHERE id = %s FOR UPDATE",
             (user_id,),
         ).fetchone()
-        if (
-            user_row is not None
-            and user_row["role"] != "ADMIN"
-            and int(user_row.get("paid_credits") or 0) <= 0
-            and declared_bytes > settings.trial_max_upload_bytes
-        ):
-            has_personal_video = connection.execute(
-                """SELECT 1 FROM model_providers
-                   WHERE owner_user_id = %s AND scope = 'personal' AND category = 'video' AND enabled = true
-                   LIMIT 1""",
-                (user_id,),
-            ).fetchone()
-            if has_personal_video is None:
-                connection.commit()
-                max_mb = max(1, settings.trial_max_upload_bytes // 1_000_000)
-                raise InputError(
-                    "TRIAL_FILE_TOO_LARGE",
-                    f"体验额度单次上传不能超过 {max_mb} MB，请充值积分或使用自带 API Key。",
-                    413,
-                )
+        if user_row is not None and user_row["role"] != "ADMIN":
+            needs_verification = settings.email_verification_required and user_row.get("email_verified_at") is None
+            exceeds_trial_size = (
+                int(user_row.get("paid_credits") or 0) <= 0
+                and declared_bytes > settings.trial_max_upload_bytes
+            )
+            if needs_verification or exceeds_trial_size:
+                has_personal_video = connection.execute(
+                    """SELECT 1 FROM model_providers
+                       WHERE owner_user_id = %s AND scope = 'personal' AND category = 'video' AND enabled = true
+                       LIMIT 1""",
+                    (user_id,),
+                ).fetchone()
+                if has_personal_video is None:
+                    connection.commit()
+                    if needs_verification:
+                        raise AppError("EMAIL_NOT_VERIFIED", "请先完成邮箱验证后再上传视频。", status=403)
+                    max_mb = max(1, settings.trial_max_upload_bytes // 1_000_000)
+                    raise InputError(
+                        "TRIAL_FILE_TOO_LARGE",
+                        f"体验额度单次上传不能超过 {max_mb} MB，请充值积分或使用自带 API Key。",
+                        413,
+                    )
         pending_row = connection.execute(
             """SELECT count(*) AS n, COALESCE(sum(declared_bytes), 0) AS total_bytes
                FROM upload_intents
@@ -543,7 +525,7 @@ def complete_presigned_upload(
                         f"体验额度单次上传不能超过 {max_mb} MB，请充值积分或使用自带 API Key。",
                         413,
                     )
-                _enforce_trial_recent_fail_limit(connection, user_id)
+                quota_service.enforce_trial_recent_fail_limit(connection, user_id)
             row = connection.execute(
                 """INSERT INTO tasks (
                        user_id, source_type, combine_visual, display_filename, duration_seconds,
@@ -575,6 +557,7 @@ def complete_presigned_upload(
                 uses_global=uses_global,
                 duration_seconds=None,
                 retry_count=0,
+                prefer_paid=(actual_size > settings.trial_max_upload_bytes),
             )
             connection.execute(
                 "UPDATE upload_intents SET status = 'COMPLETED' WHERE id = %s",

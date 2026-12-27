@@ -12,6 +12,7 @@ from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 from starlette.concurrency import run_in_threadpool
 
+from app.core import security
 from app.core.config import get_settings
 from app.core.errors import AppError, InputError
 from app.services import auth_service, ingest_service
@@ -62,7 +63,7 @@ def presign_local_upload(
 ):
     if data.rights_confirmed is not True:
         raise InputError("RIGHTS_REQUIRED", "请先确认拥有上传和处理授权。", 400)
-    source_ip = request.client.host if request.client else "unknown"
+    source_ip = security.client_ip(request)
     return ingest_service.create_presigned_upload(
         user.id,
         filename=data.filename,

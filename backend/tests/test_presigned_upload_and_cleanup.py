@@ -10,7 +10,7 @@ import os
 from types import SimpleNamespace
 from uuid import uuid4
 
-from botocore.exceptions import ClientError
+from botocore.exceptions import BotoCoreError, ClientError
 from fastapi import Response
 from fastapi.testclient import TestClient
 import pytest
@@ -137,6 +137,14 @@ def test_presigned_put_url_uses_public_endpoint_and_object_metadata(monkeypatch)
 
     assert storage.object_metadata("missing.mp4") is None
     assert storage.object_metadata("uploads/u1/abc.mp4") == {"ContentLength": 1234}
+
+    # delete_object catches BotoCoreError and returns False
+    class _BrokenS3:
+        def delete_object(self, **_kw):
+            raise BotoCoreError()
+
+    monkeypatch.setattr(storage.boto3, "client", lambda *_a, **_kw: _BrokenS3())
+    assert storage.delete_object("uploads/u1/abc.mp4") is False
     config.reset_settings_cache()
 
 
@@ -206,12 +214,24 @@ class _FakeUploadDB:
                 if s.startswith("UPDATE auth_limits SET failure_count=failure_count+1"):
                     db.limits[(params[0], params[1])]["failure_count"] += 1
                     return _Cur()
+                if s.startswith("SELECT id, role, email_verified_at, paid_credits FROM users WHERE id = %s FOR UPDATE"):
+                    u = db.users.get(params[0])
+                    return _Cur(
+                        row={
+                            "id": u["id"],
+                            "role": u["role"],
+                            "email_verified_at": u["email_verified_at"],
+                            "paid_credits": u["paid_credits"],
+                        }
+                        if u
+                        else None
+                    )
                 if s.startswith("SELECT id, role, paid_credits FROM users WHERE id = %s FOR UPDATE"):
                     u = db.users.get(params[0])
                     return _Cur(row={"id": u["id"], "role": u["role"], "paid_credits": u["paid_credits"]} if u else None)
                 if s.startswith("SELECT 1 FROM model_providers WHERE owner_user_id = %s"):
                     return _Cur(row=None)
-                if s.startswith("SELECT count(*) AS n FROM tasks WHERE user_id = %s AND billing_bucket = 'TRIAL'"):
+                if "FROM task_attempts ta" in s:
                     uid, cutoff = params
                     n = sum(
                         1 for t in db.tasks.values()
@@ -503,9 +523,17 @@ def test_presign_validation_and_pending_cap(monkeypatch):
     assert exc.value.code == "PRESIGNED_UPLOAD_DISABLED"
     assert exc.value.status == 403
 
+    # Unverified user without personal video provider blocked with 403 EMAIL_NOT_VERIFIED
+    monkeypatch.setenv("PRESIGNED_UPLOAD_ENABLED", "true")
+    config.reset_settings_cache()
+    u_unv = db.add_user(trial_credits=0, paid_credits=0, verified=False)
+    with pytest.raises(errors.AppError) as exc_unv:
+        ingest_service.create_presigned_upload(u_unv["id"], filename="u.mp4", declared_bytes=500)
+    assert exc_unv.value.code == "EMAIL_NOT_VERIFIED"
+    assert exc_unv.value.status == 403
+
     # Trial-only upload size cap
     u_trial = db.add_user(trial_credits=1, paid_credits=0)
-    monkeypatch.setenv("PRESIGNED_UPLOAD_ENABLED", "true")
     monkeypatch.setenv("TRIAL_MAX_UPLOAD_BYTES", "2000")
     config.reset_settings_cache()
     with pytest.raises(errors.InputError) as exc_sz:

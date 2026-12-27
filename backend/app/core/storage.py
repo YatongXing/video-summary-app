@@ -9,7 +9,7 @@ import time
 import boto3
 from boto3.s3.transfer import TransferConfig
 from botocore.config import Config
-from botocore.exceptions import ClientError
+from botocore.exceptions import BotoCoreError, ClientError
 
 from app.core.config import get_settings
 from app.core.errors import InputError
@@ -249,4 +249,7 @@ def delete_object(key: str) -> bool:
         if code in _NOT_FOUND_CODES:
             return True
         logger.warning("Failed to delete S3 object key=%s code=%s", safe_key, code)
+        return False
+    except BotoCoreError as exc:
+        logger.warning("Failed to delete S3 object key=%s err=%s", safe_key, type(exc).__name__)
         return False

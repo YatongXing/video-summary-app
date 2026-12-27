@@ -121,7 +121,7 @@ def set_session_cookie(response: Response, token: str) -> None:
 
 def limit_keys(request: Request, email: str | None = None, *, register: bool = False):
     settings = get_settings()
-    source = request.client.host if request.client else "unknown"
+    source = security.client_ip(request)
     if register:
         return [("register_source", security.subject_digest(source), settings.auth_register_source_limit)]
     return [
@@ -336,8 +336,8 @@ def register_user(
 ) -> dict:
     security.check_origin(request)
     settings = get_settings()
-    source = request.client.host if request.client else "unknown"
-    turnstile_service.verify_turnstile(turnstile_token, remote_ip=request.client.host if request.client else None)
+    resolved_ip = security.client_ip(request)
+    turnstile_service.verify_turnstile(turnstile_token, remote_ip=None if resolved_ip == "unknown" else resolved_ip)
     display_name = security.normalize_username(username, fallback_email=email)
     keys = limit_keys(request, register=True)
     verification_code: str | None = None
@@ -382,7 +382,7 @@ def register_user(
 
 def verify_email_code(request: Request, response: Response, user: Principal, code: str) -> dict:
     settings = get_settings()
-    source = request.client.host if request.client else "unknown"
+    source = security.client_ip(request)
     keys = [
         ("verify_email_actor", security.subject_digest(str(user.id)), settings.auth_account_limit),
         ("verify_email_source", security.subject_digest(source), settings.auth_source_limit),
@@ -451,7 +451,7 @@ def verify_email_code(request: Request, response: Response, user: Principal, cod
 
 def resend_verification_code(request: Request, response: Response, user: Principal) -> dict:
     settings = get_settings()
-    source = request.client.host if request.client else "unknown"
+    source = security.client_ip(request)
     keys = [
         ("resend_verify_actor", security.subject_digest(str(user.id)), settings.auth_account_limit),
         ("resend_verify_source", security.subject_digest(source), settings.auth_source_limit),
@@ -501,8 +501,8 @@ def forgot_password(
 ) -> dict:
     security.check_origin(request)
     settings = get_settings()
-    source = request.client.host if request.client else "unknown"
-    turnstile_service.verify_turnstile(turnstile_token, remote_ip=request.client.host if request.client else None)
+    source = security.client_ip(request)
+    turnstile_service.verify_turnstile(turnstile_token, remote_ip=None if source == "unknown" else source)
     keys = [
         ("forgot_account", security.subject_digest(email), settings.auth_account_limit),
         ("forgot_source", security.subject_digest(source), settings.auth_source_limit),
@@ -556,12 +556,15 @@ def reset_password(
 ) -> dict:
     security.check_origin(request)
     settings = get_settings()
-    source = request.client.host if request.client else "unknown"
+    source = security.client_ip(request)
+    email_digest = security.subject_digest(email)
     keys = [
-        ("reset_account", security.subject_digest(email), settings.auth_account_limit),
+        ("reset_account", email_digest, settings.auth_account_limit),
         ("reset_source", security.subject_digest(source), settings.auth_source_limit),
     ]
     with database.connect() as connection:
+        # Lock login_account together with reset_* in sorted order to match login_user and avoid AB-BA deadlocks.
+        security.acquire_limit_locks(connection, [*keys, ("login_account", email_digest, 0)])
         if not security.check_sliding_block_limits(connection, keys, window_seconds=settings.auth_window_seconds):
             raise RateLimitError("RATE_LIMITED", "Please try again later")
         user_row = connection.execute(

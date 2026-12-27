@@ -212,6 +212,41 @@ def test_normalizers():
     assert not hasattr(security, "accounts_csrf_token")
 
 
+def test_client_ip_trusts_proxy_headers_only_with_valid_secret(monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("ORIGIN_PROXY_SECRET", "edge-secret-123")
+    config.reset_settings_cache()
+    try:
+        peer = SimpleNamespace(host="172.18.0.1")
+        # Missing/wrong secret ignores spoofed headers
+        req_untrusted = SimpleNamespace(client=peer, headers={"cf-connecting-ip": "203.0.113.9"})
+        assert security.client_ip(req_untrusted) == "172.18.0.1"
+        req_wrong = SimpleNamespace(
+            client=peer,
+            headers={"x-origin-proxy-secret": "bad", "cf-connecting-ip": "203.0.113.9"},
+        )
+        assert security.client_ip(req_wrong) == "172.18.0.1"
+        # Valid secret accepts CF-Connecting-IP
+        req_ok = SimpleNamespace(
+            client=peer,
+            headers={"x-origin-proxy-secret": "edge-secret-123", "cf-connecting-ip": "203.0.113.9"},
+        )
+        assert security.client_ip(req_ok) == "203.0.113.9"
+        # Invalid CF-Connecting-IP falls back to X-Real-IP / X-Forwarded-For
+        req_fallback = SimpleNamespace(
+            client=peer,
+            headers={
+                "x-origin-proxy-secret": "edge-secret-123",
+                "cf-connecting-ip": "not-an-ip",
+                "x-forwarded-for": "198.51.100.7, 10.0.0.1",
+            },
+        )
+        assert security.client_ip(req_fallback) == "198.51.100.7"
+    finally:
+        config.reset_settings_cache()
+
+
 def test_cli_promote_demote_protects_last_admin(monkeypatch, capsys):
     users = {
         "alice@example.com": {"id": "u1", "email_normalized": "alice@example.com", "username": "alice", "role": "USER", "disabled_at": None},

@@ -31,7 +31,7 @@ from app.media.exec import PreprocessError
 from app.media.pipeline import PreparedAudio, prepare_audio_only, prepare_media
 from app.media.probe import probe_media
 from app.media.subtitles import extract_embedded_subtitles, normalize_segments
-from app.services import provider_factory, result_service
+from app.services import provider_factory, quota_service, result_service
 from app.sources.base import AUDIO_ONLY, FULL_MEDIA, PLATFORM_SUBTITLES, ParsedSource, SourceError
 from app.sources.registry import get_provider
 
@@ -210,13 +210,30 @@ def _prepare_evidence(context, adapter, task: dict, original_asset: dict | None,
             meta=dict(task.get("source_meta") or {}),
         )
         trial_limit = float(settings.trial_max_duration_seconds) if task.get("billing_bucket") == "TRIAL" else None
-        fetched = provider.fetch(
-            parsed,
-            work_dir,
-            combine_visual=bool(task.get("combine_visual")),
-            checkpoint=lambda: _check(context),
-            max_duration_seconds=trial_limit,
-        )
+        try:
+            fetched = provider.fetch(
+                parsed,
+                work_dir,
+                combine_visual=bool(task.get("combine_visual")),
+                checkpoint=lambda: _check(context),
+                max_duration_seconds=trial_limit,
+            )
+        except SourceError as exc:
+            if exc.code == "TRIAL_DURATION_EXCEEDED" and task.get("billing_bucket") == "TRIAL":
+                upgraded = bool(context.fenced_write(lambda conn, t: quota_service.upgrade_trial_task_to_paid(conn, t)))
+                if upgraded:
+                    task["billing_bucket"] = "PAID"
+                    fetched = provider.fetch(
+                        parsed,
+                        work_dir,
+                        combine_visual=bool(task.get("combine_visual")),
+                        checkpoint=lambda: _check(context),
+                        max_duration_seconds=None,
+                    )
+                else:
+                    raise
+            else:
+                raise
         duration = fetched.duration_seconds
         evidence_mode = fetched.evidence_mode
         media_path = fetched.media_path
@@ -273,12 +290,16 @@ def _prepare_evidence(context, adapter, task: dict, original_asset: dict | None,
         task.get("billing_bucket") == "TRIAL"
         and duration > settings.trial_max_duration_seconds
     ):
-        minutes = max(1, settings.trial_max_duration_seconds // 60)
-        raise SourceError(
-            "TRIAL_DURATION_EXCEEDED",
-            f"体验额度仅支持 {minutes} 分钟以内的视频，请使用自带 API Key 或充值积分。",
-            422,
-        )
+        upgraded = bool(context.fenced_write(lambda conn, t: quota_service.upgrade_trial_task_to_paid(conn, t)))
+        if upgraded:
+            task["billing_bucket"] = "PAID"
+        else:
+            minutes = max(1, settings.trial_max_duration_seconds // 60)
+            raise SourceError(
+                "TRIAL_DURATION_EXCEEDED",
+                f"体验额度仅支持 {minutes} 分钟以内的视频，请使用自带 API Key 或充值积分。",
+                422,
+            )
 
     context.set_stage("PREPARING")
     transcript_segs = _to_transcript_segments(cached_transcript)

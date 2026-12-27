@@ -852,6 +852,43 @@ def test_reset_password_lockout_hides_account_existence(monkeypatch):
     config.reset_settings_cache()
 
 
+def test_reset_password_acquires_login_account_before_users(monkeypatch):
+    events: list[str] = []
+
+    class _Conn:
+        def commit(self):
+            pass
+
+        def execute(self, sql: str, params=()):
+            s = " ".join(sql.split())
+            if "pg_advisory_xact_lock" in s:
+                events.append("advisory_lock")
+                return _FakeCur()
+            if s.startswith("INSERT INTO auth_limits"):
+                events.append(f"limit:{params[0]}")
+                return _FakeCur()
+            if s.startswith("SELECT * FROM auth_limits"):
+                return _FakeCur(row={"window_started_at": datetime.now(timezone.utc), "failure_count": 0, "blocked_until": None})
+            if "FROM users WHERE email_normalized = %s FOR UPDATE" in s:
+                events.append("lock_user")
+                return _FakeCur(row=None)
+            if s.startswith("UPDATE auth_limits SET failure_count"):
+                return _FakeCur()
+            raise AssertionError(f"Unexpected SQL: {s}")
+
+    @contextmanager
+    def fake_connect():
+        yield _Conn()
+
+    monkeypatch.setattr(auth_service.database, "connect", fake_connect)
+    with pytest.raises(errors.AuthError) as exc:
+        auth_service.reset_password(_make_request(), Response(), email="ord@example.com", code="123456", new_password="StrongPassword!1")
+    assert exc.value.code == "INVALID_CODE"
+    limit_events = [e for e in events if e.startswith("limit:")]
+    assert limit_events[:3] == ["limit:login_account", "limit:reset_account", "limit:reset_source"]
+    assert events.index("limit:login_account") < events.index("lock_user")
+
+
 def test_public_config_exposes_saas_fields(monkeypatch):
     monkeypatch.setenv("TURNSTILE_ENABLED", "true")
     monkeypatch.setenv("TURNSTILE_SITE_KEY", "0xSiteKey")

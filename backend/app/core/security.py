@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
+import ipaddress
 import math
 import re
 import secrets
@@ -81,6 +82,23 @@ def subject_digest(value: str) -> str:
 
 def csrf_token(session_token: str) -> str:
     return subject_digest("csrf:" + session_token)
+
+
+def client_ip(request: Request) -> str:
+    """Resolve client IP from trusted proxy headers only when ORIGIN_PROXY_SECRET matches."""
+    secret = get_settings().origin_proxy_secret
+    supplied = request.headers.get("x-origin-proxy-secret", "")
+    if secret and hmac.compare_digest(supplied.encode("utf-8"), secret.encode("utf-8")):
+        for header_name in ("cf-connecting-ip", "x-real-ip", "x-forwarded-for"):
+            raw = request.headers.get(header_name, "")
+            if not raw:
+                continue
+            candidate = raw.split(",", 1)[0].strip()
+            try:
+                return str(ipaddress.ip_address(candidate))
+            except ValueError:
+                continue
+    return request.client.host if request.client else "unknown"
 
 
 def check_origin(request: Request) -> None:
