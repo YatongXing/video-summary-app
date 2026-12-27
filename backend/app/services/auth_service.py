@@ -337,7 +337,7 @@ def register_user(
     security.check_origin(request)
     settings = get_settings()
     source = request.client.host if request.client else "unknown"
-    turnstile_service.verify_turnstile(turnstile_token, remote_ip=source)
+    turnstile_service.verify_turnstile(turnstile_token, remote_ip=request.client.host if request.client else None)
     display_name = security.normalize_username(username, fallback_email=email)
     keys = limit_keys(request, register=True)
     verification_code: str | None = None
@@ -502,7 +502,7 @@ def forgot_password(
     security.check_origin(request)
     settings = get_settings()
     source = request.client.host if request.client else "unknown"
-    turnstile_service.verify_turnstile(turnstile_token, remote_ip=source)
+    turnstile_service.verify_turnstile(turnstile_token, remote_ip=request.client.host if request.client else None)
     keys = [
         ("forgot_account", security.subject_digest(email), settings.auth_account_limit),
         ("forgot_source", security.subject_digest(source), settings.auth_source_limit),

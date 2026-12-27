@@ -209,11 +209,13 @@ def _prepare_evidence(context, adapter, task: dict, original_asset: dict | None,
             display_name=task.get("display_filename") or provider.display_name,
             meta=dict(task.get("source_meta") or {}),
         )
+        trial_limit = float(settings.trial_max_duration_seconds) if task.get("billing_bucket") == "TRIAL" else None
         fetched = provider.fetch(
             parsed,
             work_dir,
             combine_visual=bool(task.get("combine_visual")),
             checkpoint=lambda: _check(context),
+            max_duration_seconds=trial_limit,
         )
         duration = fetched.duration_seconds
         evidence_mode = fetched.evidence_mode

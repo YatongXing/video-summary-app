@@ -788,11 +788,14 @@ def test_worker_url_trial_duration_gate(monkeypatch, tmp_path):
     monkeypatch.setenv("TRIAL_MAX_DURATION_SECONDS", "900")
     config.reset_settings_cache()
 
+    captured_limits: list[float | None] = []
+
     class _FakeProvider:
         platform = "youtube"
         display_name = "YouTube"
 
-        def fetch(self, parsed, work_dir, combine_visual, checkpoint):
+        def fetch(self, parsed, work_dir, combine_visual, checkpoint, max_duration_seconds=None):
+            captured_limits.append(max_duration_seconds)
             return FetchedSource(
                 display_filename="long.mp4",
                 duration_seconds=1200.0,
@@ -824,7 +827,164 @@ def test_worker_url_trial_duration_gate(monkeypatch, tmp_path):
         worker_pipeline._prepare_evidence(ctx, None, task, None, tmp_path)
     assert exc.value.code == "TRIAL_DURATION_EXCEEDED"
     assert exc.value.status == 422
+    assert captured_limits == [900.0]
     config.reset_settings_cache()
+
+
+def test_url_providers_reject_trial_duration_before_download(monkeypatch, tmp_path):
+    from types import ModuleType
+    import sys
+    from app.sources import bilibili, youtube
+
+    monkeypatch.setenv("MEDIA_MAX_DURATION_SECONDS", "7200")
+    config.reset_settings_cache()
+
+    # YouTube: fails on metadata before calling _fetch_platform_subtitles or downloading
+    called_sub = False
+    fake_yt_dlp = ModuleType("yt_dlp")
+    fake_yt_dlp_utils = ModuleType("yt_dlp.utils")
+
+    class _FakeDownloadError(Exception):
+        pass
+
+    class _FakeYoutubeDL:
+        def __init__(self, *_a, **_kw):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def extract_info(self, *_a, **_kw):
+            return {"duration": 1200, "live_status": "not_live", "formats": []}
+
+    fake_yt_dlp.YoutubeDL = _FakeYoutubeDL
+    fake_yt_dlp_utils.DownloadError = _FakeDownloadError
+    monkeypatch.setitem(sys.modules, "yt_dlp", fake_yt_dlp)
+    monkeypatch.setitem(sys.modules, "yt_dlp.utils", fake_yt_dlp_utils)
+    monkeypatch.setattr(youtube, "_fetch_platform_subtitles", lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("must not fetch subtitles")))
+    yt = youtube.YouTubeProvider()
+    parsed_yt = yt.parse_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+    with pytest.raises(SourceError) as exc_yt:
+        yt.fetch(parsed_yt, tmp_path, max_duration_seconds=900.0)
+    assert exc_yt.value.code == "TRIAL_DURATION_EXCEEDED"
+    assert exc_yt.value.status == 422
+
+    # Bilibili: fails on view metadata before instantiating extractor
+    fake_bili_mod = ModuleType("yt_dlp.extractor.bilibili")
+
+    class _FakeBiliIE:
+        def __init__(self, *_a, **_kw):
+            raise AssertionError("must not instantiate BiliBiliIE")
+
+    fake_bili_mod.BiliBiliIE = _FakeBiliIE
+    monkeypatch.setitem(sys.modules, "yt_dlp.extractor", ModuleType("yt_dlp.extractor"))
+    monkeypatch.setitem(sys.modules, "yt_dlp.extractor.bilibili", fake_bili_mod)
+    monkeypatch.setattr(
+        bilibili,
+        "_read_json",
+        lambda *_a, **_kw: ({"code": 0, "data": {"bvid": "BV1xx411c7mD", "rights": {}, "pages": [{"page": 1, "cid": 123, "duration": 1200}]}}, 100),
+    )
+    bili = bilibili.BilibiliProvider()
+    parsed_bili = bili.parse_url("https://www.bilibili.com/video/BV1xx411c7mD/?p=1")
+    with pytest.raises(SourceError) as exc_bili:
+        bili.fetch(parsed_bili, tmp_path, max_duration_seconds=900.0)
+    assert exc_bili.value.code == "TRIAL_DURATION_EXCEEDED"
+    assert exc_bili.value.status == 422
+    assert not called_sub
+    config.reset_settings_cache()
+
+
+def test_submit_url_task_enforces_trial_recent_fail_limit(monkeypatch):
+    db = _FakeBillingDB()
+    global_pid = db.add_provider(scope="global")
+    u = db.add_user("urltry@example.com", verified=True, trial_credits=1, paid_credits=0)
+    _stub_model_choices(monkeypatch, video_pid=global_pid)
+    monkeypatch.setattr(ingest_service.database, "connect", db.connect)
+    monkeypatch.setattr(
+        ingest_service,
+        "resolve_url",
+        lambda _url: (
+            SimpleNamespace(platform="youtube"),
+            SimpleNamespace(canonical_url="https://www.youtube.com/watch?v=dQw4w9WgXcQ", display_name="yt", meta={}),
+        ),
+    )
+    orig_connect = db.connect
+
+    @contextmanager
+    def fake_connect(bounded=True):
+        with orig_connect(bounded=bounded) as conn:
+            orig_exec = conn.execute
+
+            def wrapped_exec(sql, params=()):
+                s = " ".join(sql.split())
+                if s.startswith("SELECT id, role, paid_credits FROM users WHERE id = %s FOR UPDATE"):
+                    row = db.users.get(params[0])
+                    return _Cur(row={"id": row["id"], "role": row["role"], "paid_credits": row["paid_credits"]} if row else None)
+                if s.startswith("SELECT count(*) AS n FROM tasks WHERE user_id = %s AND billing_bucket = 'TRIAL'"):
+                    return _Cur(row={"n": 3})
+                return orig_exec(sql, params)
+
+            conn.execute = wrapped_exec
+            yield conn
+
+    monkeypatch.setattr(ingest_service.database, "connect", fake_connect)
+    with pytest.raises(errors.RateLimitError) as exc:
+        ingest_service.submit_url_task(u["id"], "https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+    assert exc.value.code == "TRIAL_RATE_LIMITED"
+    assert exc.value.status == 429
+
+
+def test_list_admin_tasks_includes_credit_events(monkeypatch):
+    tid = uuid4()
+    uid = uuid4()
+    now = datetime.now(timezone.utc)
+
+    class _Conn:
+        def execute(self, sql: str, params=()):
+            s = " ".join(sql.split())
+            if "FROM tasks t JOIN users u" in s:
+                return _Cur(rows=[{
+                    "id": tid,
+                    "user_id": uid,
+                    "source_type": "LOCAL",
+                    "source_platform": None,
+                    "status": "CANCELLED",
+                    "stage": "QUEUED",
+                    "billing_bucket": "TRIAL",
+                    "billing_amount": 1,
+                    "created_at": now,
+                    "submitted_at": now,
+                    "started_at": None,
+                    "finished_at": now,
+                    "failure_category": "USER_CANCELLED",
+                    "failure_code": "USER_CANCELLED",
+                    "retry_count": 0,
+                    "credits_available": 1,
+                    "trial_credits": 1,
+                    "paid_credits": 0,
+                    "role": "USER",
+                    "queue_seconds": 0.0,
+                    "processing_seconds": None,
+                }])
+            if "FROM quota_events" in s:
+                return _Cur(rows=[])
+            if "FROM credit_ledger" in s:
+                return _Cur(rows=[{"task_id": tid, "event_type": "SPEND_TRIAL", "delta": -1, "bucket": "TRIAL", "meta": {}, "created_at": now}])
+            if "FROM model_calls" in s:
+                return _Cur(rows=[])
+            raise AssertionError(f"Unexpected SQL: {s}")
+
+    @contextmanager
+    def fake_connect(bounded=True):
+        yield _Conn()
+
+    monkeypatch.setattr(task_service.database, "connect", fake_connect)
+    rows = task_service.list_admin_tasks(uuid4(), "ADMIN", "127.0.0.1")
+    assert len(rows) == 1
+    assert rows[0]["credit_events"][0]["event_type"] == "SPEND_TRIAL"
 
 
 # ---------------------------------------------------------------------------

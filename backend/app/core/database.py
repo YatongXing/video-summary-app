@@ -32,7 +32,17 @@ def get_pool(dsn: str | None = None) -> ConnectionPool:
             conninfo=target,
             min_size=settings.db_pool_min_size,
             max_size=max(settings.db_pool_min_size, settings.db_pool_max_size),
-            kwargs={"row_factory": dict_row},
+            check=ConnectionPool.check_connection,
+            max_idle=300,
+            max_lifetime=1800,
+            kwargs={
+                "row_factory": dict_row,
+                "connect_timeout": 5,
+                "keepalives": 1,
+                "keepalives_idle": 30,
+                "keepalives_interval": 10,
+                "keepalives_count": 3,
+            },
             open=True,
             timeout=float(settings.task_db_timeout_seconds),
         )

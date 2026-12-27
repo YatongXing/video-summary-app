@@ -682,6 +682,7 @@ class YouTubeProvider:
         *,
         combine_visual: bool = False,
         checkpoint: Callable[[], bool] | None = None,
+        max_duration_seconds: float | None = None,
     ) -> FetchedSource:
         from yt_dlp import YoutubeDL
         from yt_dlp.utils import DownloadError
@@ -722,6 +723,18 @@ class YouTubeProvider:
                     raise _classify_download_error(exc) from None
 
                 duration = validate_video_metadata(info, max_duration=settings.media_max_duration_seconds)
+                effective_max_duration = (
+                    float(settings.media_max_duration_seconds)
+                    if max_duration_seconds is None
+                    else float(max_duration_seconds)
+                )
+                if effective_max_duration < settings.media_max_duration_seconds and duration > effective_max_duration:
+                    minutes = max(1, int(effective_max_duration) // 60)
+                    raise SourceError(
+                        "TRIAL_DURATION_EXCEEDED",
+                        f"体验额度仅支持 {minutes} 分钟以内的视频，请使用自带 API Key 或充值积分。",
+                        422,
+                    )
                 title = info.get("title") if isinstance(info, dict) else None
                 transcript = _fetch_platform_subtitles(ydl, info, duration, use_proxy=use_proxy)
 

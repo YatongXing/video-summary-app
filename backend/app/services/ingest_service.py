@@ -8,6 +8,7 @@ import tempfile
 from urllib.parse import unquote
 from uuid import UUID, uuid4
 
+from botocore.exceptions import BotoCoreError, ClientError
 from psycopg.types.json import Jsonb
 
 from app.ai.prompts import validate_note_preferences
@@ -173,6 +174,25 @@ def finalize_local_upload(
     }
 
 
+def _enforce_trial_recent_fail_limit(connection, user_id) -> None:
+    fail_cutoff = datetime.now(timezone.utc) - timedelta(minutes=TRIAL_RECENT_FAIL_WINDOW_MINUTES)
+    recent_fails = int(
+        connection.execute(
+            """SELECT count(*) AS n FROM tasks
+               WHERE user_id = %s AND billing_bucket = 'TRIAL'
+                 AND status = 'FAILED' AND failure_category = 'USER_INPUT'
+                 AND finished_at >= %s""",
+            (user_id, fail_cutoff),
+        ).fetchone()["n"]
+    )
+    if recent_fails >= TRIAL_RECENT_FAIL_LIMIT:
+        raise RateLimitError(
+            "TRIAL_RATE_LIMITED",
+            "体验任务近期校验失败次数过多，请稍后再试或使用自带 API Key。",
+            retry_after=TRIAL_RECENT_FAIL_WINDOW_MINUTES * 60,
+        )
+
+
 def submit_url_task(
     user_id,
     url: str,
@@ -193,8 +213,8 @@ def submit_url_task(
     initial_evidence = FULL_MEDIA if combine_visual else AUDIO_ONLY
 
     with database.connect(bounded=True) as connection:
-        connection.execute(
-            "SELECT id FROM users WHERE id = %s FOR UPDATE",
+        user_row = connection.execute(
+            "SELECT id, role, paid_credits FROM users WHERE id = %s FOR UPDATE",
             (user_id,),
         ).fetchone()
         model, model_pid = model_provider_service.validate_user_model_choice(
@@ -210,6 +230,13 @@ def submit_url_task(
             optional=True,
         )
         uses_global = quota_service.uses_global_provider(connection, model_pid, asr_pid)
+        if (
+            uses_global
+            and user_row is not None
+            and user_row["role"] != "ADMIN"
+            and int(user_row.get("paid_credits") or 0) <= 0
+        ):
+            _enforce_trial_recent_fail_limit(connection, user_id)
         row = connection.execute(
             """INSERT INTO tasks (
                    user_id, source_type, source_platform, source_url, source_meta,
@@ -443,7 +470,10 @@ def complete_presigned_upload(
         raise AppError("UPLOAD_INTENT_EXPIRED", "上传链接已过期，请重新上传。", status=410)
 
     storage_key = intent["storage_key"]
-    meta = storage.object_metadata(storage_key)
+    try:
+        meta = storage.object_metadata(storage_key)
+    except (ClientError, BotoCoreError) as exc:
+        raise AppError("STORAGE_UNAVAILABLE", "对象存储暂不可用，请稍后重试。", status=503) from exc
     if meta is None:
         raise InputError("UPLOAD_NOT_FOUND", "未找到已上传的文件，请重试。", 400)
     actual_size = meta.get("ContentLength")
@@ -513,22 +543,7 @@ def complete_presigned_upload(
                         f"体验额度单次上传不能超过 {max_mb} MB，请充值积分或使用自带 API Key。",
                         413,
                     )
-                fail_cutoff = datetime.now(timezone.utc) - timedelta(minutes=TRIAL_RECENT_FAIL_WINDOW_MINUTES)
-                recent_fails = int(
-                    connection.execute(
-                        """SELECT count(*) AS n FROM tasks
-                           WHERE user_id = %s AND billing_bucket = 'TRIAL'
-                             AND status = 'FAILED' AND failure_category = 'USER_INPUT'
-                             AND finished_at >= %s""",
-                        (user_id, fail_cutoff),
-                    ).fetchone()["n"]
-                )
-                if recent_fails >= TRIAL_RECENT_FAIL_LIMIT:
-                    raise RateLimitError(
-                        "TRIAL_RATE_LIMITED",
-                        "体验任务近期校验失败次数过多，请稍后再试或使用自带 API Key。",
-                        retry_after=TRIAL_RECENT_FAIL_WINDOW_MINUTES * 60,
-                    )
+                _enforce_trial_recent_fail_limit(connection, user_id)
             row = connection.execute(
                 """INSERT INTO tasks (
                        user_id, source_type, combine_visual, display_filename, duration_seconds,

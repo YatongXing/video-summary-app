@@ -72,6 +72,7 @@ class SourceProvider(Protocol):
         *,
         combine_visual: bool = False,
         checkpoint: Callable[[], bool] | None = None,
+        max_duration_seconds: float | None = None,
     ) -> FetchedSource: ...
 
 

@@ -16,7 +16,7 @@ from fastapi.testclient import TestClient
 import pytest
 
 from app.api import health as health_api
-from app.core import config, errors, migrations, security, storage
+from app.core import config, database, errors, migrations, security, storage
 from app.main import create_app
 from app.services import (
     account_service,
@@ -285,10 +285,11 @@ class _FakeUploadDB:
                     return _Cur(row=None)
                 if s.startswith("SELECT id FROM upload_intents WHERE status = 'PENDING' AND expires_at < %s"):
                     now = params[0]
+                    skip = set(params[1]) if len(params) > 1 else set()
                     return _Cur(rows=[
                         {"id": it["id"]}
-                        for it in db.intents.values()
-                        if it["status"] == "PENDING" and it["expires_at"] < now
+                        for it in sorted(db.intents.values(), key=lambda x: x["expires_at"])
+                        if it["status"] == "PENDING" and it["expires_at"] < now and it["id"] not in skip
                     ])
                 if s.startswith("SELECT storage_key FROM upload_intents WHERE user_id=%s AND status='PENDING'"):
                     return _Cur(rows=[
@@ -389,7 +390,7 @@ class _FakeUploadDB:
                         for a in db.assets.values()
                         if a["user_id"] == params[0] and a["cleanup_state"] != "DELETED"
                     ])
-                if s.startswith("SELECT a.id, a.task_id, a.storage_key FROM media_assets a JOIN tasks t ON t.id = a.task_id WHERE a.cleanup_state IN ('REGISTERED', 'FAILED')"):
+                if s.startswith("SELECT a.id, a.task_id, a.user_id, a.storage_key FROM media_assets a JOIN tasks t ON t.id = a.task_id WHERE a.cleanup_state IN ('REGISTERED', 'FAILED')"):
                     cutoff = params[0]
                     rows = []
                     for a in db.assets.values():
@@ -401,8 +402,21 @@ class _FakeUploadDB:
                             and t["status"] in ("SUCCEEDED", "FAILED", "CANCELLED")
                             and (t["finished_at"] or t["created_at"]) <= cutoff
                         ):
-                            rows.append({"id": a["id"], "task_id": a["task_id"], "storage_key": a["storage_key"]})
+                            rows.append({"id": a["id"], "task_id": a["task_id"], "user_id": a["user_id"], "storage_key": a["storage_key"]})
                     return _Cur(rows=rows)
+                if s.startswith("SELECT id, status, deletion_requested_at, finished_at, created_at FROM tasks WHERE id = %s AND user_id = %s FOR UPDATE"):
+                    t = db.tasks.get(params[0])
+                    if t and t["user_id"] == params[1]:
+                        return _Cur(row=dict(t))
+                    return _Cur(row=None)
+                if s.startswith("SELECT id, storage_key, cleanup_state FROM media_assets WHERE id = %s AND cleanup_state IN ('REGISTERED', 'FAILED') FOR UPDATE"):
+                    a = db.assets.get(params[0])
+                    if a and a["cleanup_state"] in ("REGISTERED", "FAILED"):
+                        return _Cur(row=dict(a))
+                    return _Cur(row=None)
+                if s.startswith("UPDATE media_assets SET cleanup_state = 'FAILED' WHERE id = %s"):
+                    db.assets[params[0]]["cleanup_state"] = "FAILED"
+                    return _Cur()
                 if s.startswith("SELECT a.id, a.task_id, a.storage_key FROM media_assets a JOIN tasks t ON t.id = a.task_id WHERE t.deletion_requested_at IS NOT NULL"):
                     return _Cur(rows=[])
                 if s.startswith("UPDATE media_assets SET cleanup_state='DELETED'"):
@@ -577,6 +591,17 @@ def test_complete_presigned_upload_lifecycle_and_safety(monkeypatch):
     assert exc_fd.value.code == "SIZE_MISMATCH"
     assert db.intents[id_faildel]["status"] == "PENDING"
     assert db.intents[id_faildel]["expires_at"] < datetime.now(timezone.utc)
+
+    # S3 ClientError during object_metadata returns 503 STORAGE_UNAVAILABLE
+    monkeypatch.setattr(
+        ingest_service.storage,
+        "object_metadata",
+        lambda _k: (_ for _ in ()).throw(ClientError({"Error": {"Code": "500"}}, "HeadObject")),
+    )
+    with pytest.raises(errors.AppError) as exc_s3:
+        ingest_service.complete_presigned_upload(u1["id"], id1)
+    assert exc_s3.value.code == "STORAGE_UNAVAILABLE"
+    assert exc_s3.value.status == 503
     monkeypatch.setattr(ingest_service.storage, "object_metadata", lambda _k: {"ContentLength": 500})
     monkeypatch.setattr(ingest_service.storage, "delete_object", lambda key: deleted.append(key) or True)
 
@@ -855,3 +880,89 @@ def test_migrations_ready_and_cleanup_stale_work_dirs(monkeypatch, tmp_path):
     assert not old_dir.exists()
     assert fresh_dir.exists()
     assert other_dir.exists()
+
+
+def test_cleanup_intent_backoff_and_media_race_guard(monkeypatch):
+    cleanup_service.reset_intent_backoff()
+    db = _FakeUploadDB()
+    u = db.add_user()
+    monkeypatch.setattr(cleanup_service.database, "connect", db.connect)
+
+    # 1. Expired intent backoff prevents failing older intent from starving newer one.
+    iid_bad = uuid4()
+    iid_good = uuid4()
+    db.intents[iid_bad] = {
+        "id": iid_bad, "user_id": u["id"], "storage_key": "uploads/u/bad.mp4",
+        "filename": "bad.mp4", "content_type": "video/mp4", "declared_bytes": 10, "max_bytes": 100,
+        "status": "PENDING", "expires_at": datetime.now(timezone.utc) - timedelta(hours=2),
+    }
+    db.intents[iid_good] = {
+        "id": iid_good, "user_id": u["id"], "storage_key": "uploads/u/good.mp4",
+        "filename": "good.mp4", "content_type": "video/mp4", "declared_bytes": 10, "max_bytes": 100,
+        "status": "PENDING", "expires_at": datetime.now(timezone.utc) - timedelta(minutes=5),
+    }
+    calls: list[str] = []
+    monkeypatch.setattr(cleanup_service.storage, "delete_object", lambda k: (calls.append(k), k != "uploads/u/bad.mp4")[1])
+    assert cleanup_service.run_cleanup_pass() == 1
+    assert db.intents[iid_bad]["status"] == "PENDING"
+    assert db.intents[iid_good]["status"] == "EXPIRED"
+    # Second pass skips backed-off iid_bad!
+    calls.clear()
+    assert cleanup_service.run_cleanup_pass() == 0
+    assert calls == []
+    cleanup_service.reset_intent_backoff()
+
+    # 2. Media retention flips REGISTERED -> FAILED before S3 delete and skips task retried to QUEUED.
+    tid_raced = uuid4()
+    tid_ok = uuid4()
+    old = datetime.now(timezone.utc) - timedelta(hours=30)
+    db.tasks[tid_raced] = {"id": tid_raced, "user_id": u["id"], "source_type": "LOCAL", "status": "QUEUED", "deletion_requested_at": None, "deleted_at": None, "created_at": old, "finished_at": old}
+    db.tasks[tid_ok] = {"id": tid_ok, "user_id": u["id"], "source_type": "LOCAL", "status": "SUCCEEDED", "deletion_requested_at": None, "deleted_at": None, "created_at": old, "finished_at": old}
+    aid_raced = uuid4()
+    aid_ok = uuid4()
+    db.assets[aid_raced] = {"id": aid_raced, "task_id": tid_raced, "user_id": u["id"], "asset_kind": "ORIGINAL", "storage_key": "originals/u/raced.mp4", "cleanup_state": "REGISTERED", "deleted_at": None}
+    db.assets[aid_ok] = {"id": aid_ok, "task_id": tid_ok, "user_id": u["id"], "asset_kind": "ORIGINAL", "storage_key": "originals/u/ok.mp4", "cleanup_state": "REGISTERED", "deleted_at": None}
+    seen_state_during_delete: dict[str, str] = {}
+
+    def _delete_check(key):
+        if key == "originals/u/ok.mp4":
+            seen_state_during_delete[key] = db.assets[aid_ok]["cleanup_state"]
+        return True
+
+    monkeypatch.setattr(cleanup_service.storage, "delete_object", _delete_check)
+    cleanup_service.run_cleanup_pass()
+    assert seen_state_during_delete["originals/u/ok.mp4"] == "FAILED"
+    assert db.assets[aid_ok]["cleanup_state"] == "DELETED"
+    assert db.assets[aid_raced]["cleanup_state"] == "REGISTERED"
+
+
+def test_database_pool_health_and_keepalive_options(monkeypatch):
+    captured = {}
+
+    class _FakePool:
+        closed = False
+
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+        def close(self):
+            self.closed = True
+
+    monkeypatch.setenv("DATABASE_URL", "postgresql://u:p@localhost:5432/db")
+    config.reset_settings_cache()
+    monkeypatch.setattr(database, "ConnectionPool", _FakePool)
+    monkeypatch.setattr(database.ConnectionPool, "check_connection", staticmethod(lambda _c: None), raising=False)
+    try:
+        database.close_pool()
+        database.get_pool()
+        assert captured["max_idle"] == 300
+        assert captured["max_lifetime"] == 1800
+        assert "check" in captured
+        assert captured["kwargs"]["connect_timeout"] == 5
+        assert captured["kwargs"]["keepalives"] == 1
+        assert captured["kwargs"]["keepalives_idle"] == 30
+        assert captured["kwargs"]["keepalives_interval"] == 10
+        assert captured["kwargs"]["keepalives_count"] == 3
+    finally:
+        database.close_pool()
+        config.reset_settings_cache()

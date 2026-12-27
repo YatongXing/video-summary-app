@@ -6,6 +6,7 @@ from datetime import timedelta
 import logging
 from pathlib import Path
 import shutil
+import threading
 import time
 from uuid import UUID
 
@@ -16,6 +17,38 @@ from app.services import quota_service, task_service
 
 logger = logging.getLogger(__name__)
 _TEMP_WORK_PREFIXES = ("upload-", "task-", "complete-")
+_INTENT_BACKOFF_MAX_ENTRIES = 1000
+_intent_backoff_lock = threading.Lock()
+_intent_retry_after: dict[UUID, tuple[float, int]] = {}
+
+
+def reset_intent_backoff() -> None:
+    with _intent_backoff_lock:
+        _intent_retry_after.clear()
+
+
+def _backed_off_intent_ids(now_mono: float) -> list[UUID]:
+    with _intent_backoff_lock:
+        expired = [iid for iid, (until, _fails) in _intent_retry_after.items() if until <= now_mono]
+        for iid in expired:
+            _intent_retry_after.pop(iid, None)
+        return list(_intent_retry_after.keys())
+
+
+def _record_intent_delete_failure(intent_id: UUID, now_mono: float) -> None:
+    with _intent_backoff_lock:
+        if len(_intent_retry_after) >= _INTENT_BACKOFF_MAX_ENTRIES and intent_id not in _intent_retry_after:
+            oldest_key = min(_intent_retry_after, key=lambda k: _intent_retry_after[k][0])
+            _intent_retry_after.pop(oldest_key, None)
+        prev_fails = _intent_retry_after.get(intent_id, (0.0, 0))[1]
+        fails = prev_fails + 1
+        delay = min(300.0, 30.0 * (2 ** (fails - 1)))
+        _intent_retry_after[intent_id] = (now_mono + delay, fails)
+
+
+def _clear_intent_delete_failure(intent_id: UUID) -> None:
+    with _intent_backoff_lock:
+        _intent_retry_after.pop(intent_id, None)
 
 
 def cleanup_stale_work_dirs(work_dir: Path, *, max_age_seconds: int = 3600) -> int:
@@ -92,43 +125,59 @@ def run_cleanup_pass() -> int:
     now = quota_service.utcnow()
     cleaned_objects = 0
 
-    # 1. Clean expired PENDING upload intents (claim status='EXPIRED' before deleting S3 object)
+    # 1. Clean expired PENDING upload intents (claim status='EXPIRED' before deleting S3 object; backoff failing IDs)
+    now_mono = time.monotonic()
+    skipped_ids = _backed_off_intent_ids(now_mono)
     with database.connect(bounded=True) as connection:
-        expired_intents = connection.execute(
-            """SELECT id
-               FROM upload_intents
-               WHERE status = 'PENDING' AND expires_at < %s
-               ORDER BY expires_at ASC
-               LIMIT 50""",
-            (now,),
-        ).fetchall()
+        if skipped_ids:
+            expired_intents = connection.execute(
+                """SELECT id
+                   FROM upload_intents
+                   WHERE status = 'PENDING' AND expires_at < %s
+                     AND NOT (id = ANY(%s::uuid[]))
+                   ORDER BY expires_at ASC
+                   LIMIT 50""",
+                (now, skipped_ids),
+            ).fetchall()
+        else:
+            expired_intents = connection.execute(
+                """SELECT id
+                   FROM upload_intents
+                   WHERE status = 'PENDING' AND expires_at < %s
+                   ORDER BY expires_at ASC
+                   LIMIT 50""",
+                (now,),
+            ).fetchall()
     for intent in expired_intents:
+        iid = intent["id"]
         with database.connect(bounded=True) as connection:
             claimed = connection.execute(
                 """UPDATE upload_intents
                    SET status = 'EXPIRED'
                    WHERE id = %s AND status = 'PENDING' AND expires_at < %s
                    RETURNING storage_key""",
-                (intent["id"], now),
+                (iid, now),
             ).fetchone()
         if claimed is None:
             continue
         ok = storage.delete_object(claimed["storage_key"])
         if ok:
+            _clear_intent_delete_failure(iid)
             cleaned_objects += 1
         else:
-            logger.warning("Failed to delete expired upload intent %s object; reverting for retry", intent["id"])
+            _record_intent_delete_failure(iid, time.monotonic())
+            logger.warning("Failed to delete expired upload intent %s object; reverting for retry", iid)
             with database.connect(bounded=True) as connection:
                 connection.execute(
                     "UPDATE upload_intents SET status = 'PENDING' WHERE id = %s AND status = 'EXPIRED'",
-                    (intent["id"],),
+                    (iid,),
                 )
 
-    # 2. Enforce media retention hours on terminal tasks (preserve task_results; retry FAILED without starving REGISTERED)
+    # 2. Enforce media retention hours on terminal tasks (preserve task_results; lock users -> tasks -> media_assets)
     media_cutoff = now - timedelta(hours=settings.media_retention_hours)
     with database.connect(bounded=True) as connection:
         stale_media = connection.execute(
-            """SELECT a.id, a.task_id, a.storage_key
+            """SELECT a.id, a.task_id, a.user_id, a.storage_key
                FROM media_assets a
                JOIN tasks t ON t.id = a.task_id
                WHERE a.cleanup_state IN ('REGISTERED', 'FAILED')
@@ -140,19 +189,48 @@ def run_cleanup_pass() -> int:
             (media_cutoff,),
         ).fetchall()
     for asset in stale_media:
-        ok = storage.delete_object(asset["storage_key"])
+        delete_key: str | None = None
         with database.connect(bounded=True) as connection:
-            if ok:
+            connection.execute("SELECT id FROM users WHERE id = %s FOR UPDATE", (asset["user_id"],)).fetchone()
+            locked_task = connection.execute(
+                """SELECT id, status, deletion_requested_at, finished_at, created_at
+                   FROM tasks
+                   WHERE id = %s AND user_id = %s
+                   FOR UPDATE""",
+                (asset["task_id"], asset["user_id"]),
+            ).fetchone()
+            if (
+                locked_task is None
+                or locked_task["deletion_requested_at"] is not None
+                or locked_task["status"] not in ("SUCCEEDED", "FAILED", "CANCELLED")
+                or (locked_task["finished_at"] or locked_task["created_at"]) > media_cutoff
+            ):
+                continue
+            locked_asset = connection.execute(
+                """SELECT id, storage_key, cleanup_state
+                   FROM media_assets
+                   WHERE id = %s AND cleanup_state IN ('REGISTERED', 'FAILED')
+                   FOR UPDATE""",
+                (asset["id"],),
+            ).fetchone()
+            if locked_asset is None:
+                continue
+            # Flip to FAILED before calling S3 delete so concurrent request_retry sees MEDIA_EXPIRED immediately.
+            connection.execute(
+                "UPDATE media_assets SET cleanup_state = 'FAILED' WHERE id = %s",
+                (locked_asset["id"],),
+            )
+            delete_key = locked_asset["storage_key"]
+        if delete_key is None:
+            continue
+        ok = storage.delete_object(delete_key)
+        if ok:
+            with database.connect(bounded=True) as connection:
                 connection.execute(
                     "UPDATE media_assets SET cleanup_state='DELETED', deleted_at=%s WHERE id=%s",
                     (quota_service.utcnow(), asset["id"]),
                 )
-                cleaned_objects += 1
-            else:
-                connection.execute(
-                    "UPDATE media_assets SET cleanup_state='FAILED' WHERE id=%s",
-                    (asset["id"],),
-                )
+            cleaned_objects += 1
 
     retention_cutoff = now - timedelta(days=settings.task_retention_days)
     with database.connect(bounded=True) as connection:

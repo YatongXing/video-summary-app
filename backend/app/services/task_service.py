@@ -473,6 +473,10 @@ def list_admin_tasks(actor_id: UUID, actor_role: str, source_ip: str, *, task_id
                 return grouped
 
             quotas = group("SELECT task_id, event_type, delta, created_at FROM quota_events WHERE task_id=ANY(%s) ORDER BY created_at, id")
+            credits = group(
+                "SELECT task_id, event_type, delta, bucket, meta, created_at "
+                "FROM credit_ledger WHERE task_id=ANY(%s) ORDER BY created_at, id"
+            )
             calls = group(
                 "SELECT task_id, status, model_version, execution_phase, asr_provider_task_id, "
                 "input_tokens, output_tokens, cached_tokens, error_category, diagnostic_reason, "
@@ -480,7 +484,7 @@ def list_admin_tasks(actor_id: UUID, actor_role: str, source_ip: str, *, task_id
                 "FROM model_calls WHERE task_id=ANY(%s) ORDER BY created_at, id"
             )
         else:
-            quotas = calls = {}
+            quotas = credits = calls = {}
         credit_limit = settings.user_credit_limit
         for row in rows:
             row["queue_seconds"] = max(0.0, float(row["queue_seconds"] or 0.0))
@@ -489,5 +493,6 @@ def list_admin_tasks(actor_id: UUID, actor_role: str, source_ip: str, *, task_id
             row["quota_unlimited"] = row.pop("role") == "ADMIN"
             row["credits_available"] = None if row["quota_unlimited"] else min(row["credits_available"], credit_limit)
             row["quota_events"] = quotas[row["id"]]
+            row["credit_events"] = credits[row["id"]]
             row["model_calls"] = calls[row["id"]]
         return rows
