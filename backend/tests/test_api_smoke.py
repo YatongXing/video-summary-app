@@ -1,8 +1,10 @@
 """Smoke tests for FastAPI app routes, public config, and single-session auth."""
 
+import logging
+
 from fastapi.testclient import TestClient
 
-from app.main import create_app
+from app.main import _configure_logging, create_app
 
 
 def test_health_and_public_config():
@@ -39,3 +41,20 @@ def test_unauthenticated_routes_return_401():
     assert client.get("/tasks").status_code == 401
     assert client.get("/quota").status_code == 401
     assert client.post("/inputs/url", json={"url": "https://www.bilibili.com/video/BV1xx411c7mD/", "rights_confirmed": True}).status_code == 401
+
+
+def test_configure_logging_sets_info_without_duplicate_handlers():
+    app_logger = logging.getLogger("app")
+    prev_level = app_logger.level
+    prev_handlers = list(app_logger.handlers)
+    try:
+        app_logger.setLevel(logging.WARNING)
+        create_app()
+        assert app_logger.level <= logging.INFO
+        count_after_first = len(app_logger.handlers)
+        _configure_logging()
+        create_app()
+        assert len(app_logger.handlers) == count_after_first
+    finally:
+        app_logger.setLevel(prev_level)
+        app_logger.handlers[:] = prev_handlers

@@ -19,6 +19,17 @@ from app.core.errors import AppError
 logger = logging.getLogger(__name__)
 
 
+def _configure_logging() -> None:
+    root_logger = logging.getLogger()
+    app_logger = logging.getLogger("app")
+    if app_logger.level == logging.NOTSET or app_logger.level > logging.INFO:
+        app_logger.setLevel(logging.INFO)
+    if not root_logger.handlers and not app_logger.handlers:
+        handler = logging.StreamHandler()
+        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+        app_logger.addHandler(handler)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     settings = get_settings()
@@ -40,6 +51,7 @@ async def lifespan(_app: FastAPI):
 
 
 def create_app() -> FastAPI:
+    _configure_logging()
     settings = get_settings()
     application = FastAPI(
         title="Video Summary App",
