@@ -18,7 +18,7 @@ from app.core.config import get_settings
 from app.core.errors import AppError, ConflictError, InputError, NotFoundError, RateLimitError
 from app.media.formats import SUPPORTED_EXTENSIONS, mime_for_filename
 from app.media.probe import probe_media
-from app.services import model_provider_service, quota_service
+from app.services import model_provider_service, quota_service, task_service
 from app.sources.base import AUDIO_ONLY, FULL_MEDIA
 from app.sources.registry import resolve_url
 
@@ -28,30 +28,11 @@ MAX_PENDING_UPLOAD_INTENTS_PAID = 5
 MAX_PENDING_UPLOAD_BYTES_PAID = 2_000_000_000
 MAX_PENDING_UPLOAD_INTENTS_TRIAL = 2
 MAX_PENDING_UPLOAD_BYTES_TRIAL = 400_000_000
-MAX_QUEUED_TASKS_PER_USER = 10
+MAX_QUEUED_TASKS_PER_USER = task_service.MAX_QUEUED_TASKS_PER_USER
 PRESIGN_ACTOR_LIMIT_PER_MIN = 10
 PRESIGN_SOURCE_LIMIT_PER_MIN = 20
 
-
-def _enforce_user_queued_cap(connection, user_row: dict | None) -> None:
-    if user_row is None or user_row.get("role") == "ADMIN":
-        return
-    queued_count = int(
-        connection.execute(
-            """SELECT count(*) AS n FROM tasks
-               WHERE user_id = %s
-                 AND status = 'QUEUED'
-                 AND deletion_requested_at IS NULL
-                 AND deleted_at IS NULL""",
-            (user_row["id"],),
-        ).fetchone()["n"]
-    )
-    if queued_count >= MAX_QUEUED_TASKS_PER_USER:
-        raise RateLimitError(
-            "TOO_MANY_QUEUED_TASKS",
-            f"当前排队任务已达上限（{MAX_QUEUED_TASKS_PER_USER} 个），请等待部分任务完成后再提交。",
-            retry_after=60,
-        )
+_enforce_user_queued_cap = task_service.enforce_user_queued_cap
 
 
 def safe_filename(value: str) -> str:

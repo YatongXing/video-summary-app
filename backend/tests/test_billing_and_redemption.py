@@ -1365,3 +1365,11 @@ def test_user_queued_cap_blocks_non_admin(monkeypatch):
         assert exc.value.code == "TOO_MANY_QUEUED_TASKS"
         # ADMIN is exempt from per-user queued cap
         ingest_service._enforce_user_queued_cap(conn, admin)
+
+    # task_service.request_retry also enforces the queued cap for non-ADMIN users
+    failed_t = db.add_task(u["id"], status="FAILED", model_provider_id=global_pid)
+    db.assets.append({"task_id": failed_t["id"], "user_id": u["id"], "asset_kind": "ORIGINAL", "storage_key": "k/f", "cleanup_state": "REGISTERED"})
+    monkeypatch.setattr(task_service.database, "connect", db.connect)
+    with pytest.raises(errors.RateLimitError) as exc_retry:
+        task_service.request_retry(failed_t["id"], u["id"])
+    assert exc_retry.value.code == "TOO_MANY_QUEUED_TASKS"

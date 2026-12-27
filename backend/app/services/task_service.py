@@ -14,6 +14,28 @@ from app.services import model_provider_service, quota_service
 
 REFUNDABLE = frozenset({"INTERNAL", "EXTERNAL_TIMEOUT", "EXTERNAL_RATE_LIMIT", "EXTERNAL_UNAVAILABLE", "UNKNOWN"})
 CATEGORIES = REFUNDABLE | {"USER_INPUT", "USER_CANCELLED"}
+MAX_QUEUED_TASKS_PER_USER = 10
+
+
+def enforce_user_queued_cap(connection, user_row: dict | None) -> None:
+    if user_row is None or user_row.get("role") == "ADMIN":
+        return
+    queued_count = int(
+        connection.execute(
+            """SELECT count(*) AS n FROM tasks
+               WHERE user_id = %s
+                 AND status = 'QUEUED'
+                 AND deletion_requested_at IS NULL
+                 AND deleted_at IS NULL""",
+            (user_row["id"],),
+        ).fetchone()["n"]
+    )
+    if queued_count >= MAX_QUEUED_TASKS_PER_USER:
+        raise RateLimitError(
+            "TOO_MANY_QUEUED_TASKS",
+            f"当前排队任务已达上限（{MAX_QUEUED_TASKS_PER_USER} 个），请等待部分任务完成后再提交。",
+            retry_after=60,
+        )
 
 
 def lock_user(connection, user_id) -> dict:
@@ -301,6 +323,7 @@ def request_retry(task_id: UUID, user_id: UUID) -> dict:
             raise RateLimitError("COOLDOWN", "任务正在冷却，请稍后重试。")
         if task["status"] != "FAILED":
             raise ConflictError("NOT_FAILED", "当前任务状态不允许重试。")
+        enforce_user_queued_cap(connection, user)
         if task["source_type"] == "LOCAL":
             has_media = connection.execute(
                 """SELECT 1 FROM media_assets

@@ -250,6 +250,8 @@ def validate_settings(settings: Settings | None = None) -> None:
         parsed_s3 = urlparse(cfg.s3_public_endpoint_url)
         if parsed_s3.scheme not in ("http", "https") or not parsed_s3.netloc:
             raise ValueError("S3_PUBLIC_ENDPOINT_URL must be a valid http:// or https:// URL")
+    if cfg.auth_cookie_secure and not cfg.model_secret_encryption_key:
+        raise ValueError("MODEL_SECRET_ENCRYPTION_KEY is required when AUTH_COOKIE_SECURE=true")
     if cfg.auth_cookie_secure and not cfg.origin_proxy_secret and not cfg.allow_direct_origin_in_prod:
         raise RuntimeError(
             "ORIGIN_PROXY_SECRET is required when AUTH_COOKIE_SECURE=true (or set ALLOW_DIRECT_ORIGIN_IN_PROD=true)"

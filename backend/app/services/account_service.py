@@ -10,6 +10,23 @@ from app.core.config import get_settings
 from app.core.errors import AppError, AuthError, ConflictError, RateLimitError
 from app.services import auth_service
 
+ADMIN_MUTATION_LOCK_ID = 773509001
+
+
+def _collect_user_storage_keys(connection, user_id) -> list[str]:
+    assets = connection.execute(
+        "SELECT storage_key FROM media_assets WHERE user_id=%s AND cleanup_state<>'DELETED'",
+        (user_id,),
+    ).fetchall()
+    pending_intents = connection.execute(
+        """SELECT storage_key FROM upload_intents
+           WHERE user_id=%s
+             AND (status='PENDING'
+                  OR (status IN ('EXPIRED', 'ABORTED') AND object_deleted_at IS NULL))""",
+        (user_id,),
+    ).fetchall()
+    return list(dict.fromkeys([item["storage_key"] for item in assets] + [item["storage_key"] for item in pending_intents]))
+
 
 def _verify_current_password(connection, request: Request, user: auth_service.Principal, current_password: str) -> dict:
     settings = get_settings()
@@ -130,6 +147,8 @@ def update_preferences(
 def delete_account(user: auth_service.Principal, current_password: str, request: Request, response: Response) -> None:
     # Phase 1 (short tx): verify password, guards, and collect S3 object keys without holding locks across HTTP.
     with database.connect() as connection:
+        if user.role == "ADMIN":
+            connection.execute("SELECT pg_advisory_xact_lock(%s)", (ADMIN_MUTATION_LOCK_ID,))
         row = _verify_current_password(connection, request, user, current_password)
         saved_pw_hash = row["password_hash"]
         saved_email = row["email_normalized"]
@@ -140,23 +159,12 @@ def delete_account(user: auth_service.Principal, current_password: str, request:
             if len(admins) <= 1:
                 raise ConflictError("LAST_ADMIN_PROTECTED", "Cannot delete the last administrator account")
         active = connection.execute(
-            "SELECT 1 FROM tasks WHERE user_id=%s AND status='PROCESSING' LIMIT 1",
+            "SELECT 1 FROM tasks WHERE user_id=%s AND status IN ('QUEUED', 'PROCESSING') LIMIT 1",
             (user.id,),
         ).fetchone()
         if active:
-            raise ConflictError("ACTIVE_TASKS_EXIST", "Cancel or wait for processing tasks before deleting account")
-        assets = connection.execute(
-            "SELECT storage_key FROM media_assets WHERE user_id=%s AND cleanup_state<>'DELETED'",
-            (user.id,),
-        ).fetchall()
-        pending_intents = connection.execute(
-            """SELECT storage_key FROM upload_intents
-               WHERE user_id=%s
-                 AND (status='PENDING'
-                      OR (status IN ('EXPIRED', 'ABORTED') AND object_deleted_at IS NULL))""",
-            (user.id,),
-        ).fetchall()
-        keys = list(dict.fromkeys([item["storage_key"] for item in assets] + [item["storage_key"] for item in pending_intents]))
+            raise ConflictError("ACTIVE_TASKS_EXIST", "Cancel or wait for queued or processing tasks before deleting account")
+        keys = _collect_user_storage_keys(connection, user.id)
 
     # Phase 2 (no DB connection/locks held): delete S3 objects.
     if keys and get_settings().s3_bucket:
@@ -166,6 +174,8 @@ def delete_account(user: auth_service.Principal, current_password: str, request:
 
     # Phase 3 (short tx): re-verify guards and delete user row.
     with database.connect() as connection:
+        if user.role == "ADMIN":
+            connection.execute("SELECT pg_advisory_xact_lock(%s)", (ADMIN_MUTATION_LOCK_ID,))
         reloaded = connection.execute(
             "SELECT id, role, password_hash FROM users WHERE id=%s AND disabled_at IS NULL FOR UPDATE",
             (user.id,),
@@ -179,11 +189,14 @@ def delete_account(user: auth_service.Principal, current_password: str, request:
             if len(admins) <= 1:
                 raise ConflictError("LAST_ADMIN_PROTECTED", "Cannot delete the last administrator account")
         active = connection.execute(
-            "SELECT 1 FROM tasks WHERE user_id=%s AND status='PROCESSING' LIMIT 1",
+            "SELECT 1 FROM tasks WHERE user_id=%s AND status IN ('QUEUED', 'PROCESSING') LIMIT 1",
             (user.id,),
         ).fetchone()
         if active:
-            raise ConflictError("ACTIVE_TASKS_EXIST", "Cancel or wait for processing tasks before deleting account")
+            raise ConflictError("ACTIVE_TASKS_EXIST", "Cancel or wait for queued or processing tasks before deleting account")
+        current_keys = _collect_user_storage_keys(connection, user.id)
+        if set(current_keys) - set(keys):
+            raise ConflictError("CONCURRENT_UPLOAD_IN_PROGRESS", "检测到新的上传任务，请稍后重试注销。")
         connection.execute(
             "DELETE FROM auth_limits WHERE scope=%s AND subject_hash=%s",
             ("login_account", security.subject_digest(saved_email)),

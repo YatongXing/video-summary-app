@@ -860,6 +860,84 @@ def test_delete_account_cleans_pending_upload_intents(monkeypatch):
     assert u["id"] not in db.users
 
 
+def test_delete_account_guards_queued_concurrent_upload_and_admin_lock(monkeypatch):
+    db = _FakeUploadDB()
+    u = db.add_user()
+    # 1. QUEUED task blocks account deletion
+    tid = uuid4()
+    db.tasks[tid] = {"id": tid, "user_id": u["id"], "status": "QUEUED"}
+    orig_connect = db.connect
+
+    @contextmanager
+    def queued_connect(bounded=True):
+        with orig_connect(bounded=bounded) as conn:
+            orig_exec = conn.execute
+
+            def wrapped_exec(sql, params=()):
+                s = " ".join(sql.split())
+                if s.startswith("SELECT 1 FROM tasks WHERE user_id=%s AND status IN ('QUEUED', 'PROCESSING')"):
+                    found = any(t["user_id"] == params[0] and t["status"] in ("QUEUED", "PROCESSING") for t in db.tasks.values())
+                    return _Cur(row={"?column?": 1} if found else None)
+                return orig_exec(sql, params)
+
+            conn.execute = wrapped_exec
+            yield conn
+
+    monkeypatch.setattr(account_service.database, "connect", queued_connect)
+    monkeypatch.setattr(account_service, "_verify_current_password", lambda *_a: db.users[u["id"]])
+    p = auth_service.Principal(id=u["id"], email=u["email_normalized"], username="u", role="USER", theme_preference="system", language_preference="zh", session_id=uuid4())
+    with pytest.raises(errors.ConflictError) as exc_q:
+        account_service.delete_account(p, "Pass!1234", SimpleNamespace(headers={}, cookies={}), Response())
+    assert exc_q.value.code == "ACTIVE_TASKS_EXIST"
+    db.tasks.clear()
+
+    # 2. New upload intent appearing during Phase 2 aborts Phase 3 with CONCURRENT_UPLOAD_IN_PROGRESS
+    iid1 = uuid4()
+    db.intents[iid1] = {"id": iid1, "user_id": u["id"], "storage_key": "uploads/u/p1.mp4", "status": "PENDING", "object_deleted_at": None}
+
+    def _delete_and_race(_k):
+        iid2 = uuid4()
+        db.intents[iid2] = {"id": iid2, "user_id": u["id"], "storage_key": "uploads/u/race.mp4", "status": "PENDING", "object_deleted_at": None}
+        return True
+
+    monkeypatch.setattr(account_service.storage, "delete_object", _delete_and_race)
+    with pytest.raises(errors.ConflictError) as exc_race:
+        account_service.delete_account(p, "Pass!1234", SimpleNamespace(headers={}, cookies={}), Response())
+    assert exc_race.value.code == "CONCURRENT_UPLOAD_IN_PROGRESS"
+    assert u["id"] in db.users
+
+    # 3. ADMIN deletion acquires ADMIN_MUTATION_LOCK_ID at start of Phase 1 and Phase 3
+    adm = db.add_user()
+    adm["role"] = "ADMIN"
+    adm2 = db.add_user()
+    adm2["role"] = "ADMIN"
+    locks_seen: list[int] = []
+
+    @contextmanager
+    def admin_connect(bounded=True):
+        with orig_connect(bounded=bounded) as conn:
+            orig_exec = conn.execute
+
+            def wrapped_exec(sql, params=()):
+                s = " ".join(sql.split())
+                if "pg_advisory_xact_lock" in s:
+                    locks_seen.append(params[0])
+                    return _Cur()
+                if s.startswith("SELECT id FROM users WHERE role='ADMIN' AND disabled_at IS NULL ORDER BY id FOR UPDATE"):
+                    return _Cur(rows=[{"id": adm["id"]}, {"id": adm2["id"]}])
+                return orig_exec(sql, params)
+
+            conn.execute = wrapped_exec
+            yield conn
+
+    monkeypatch.setattr(account_service.database, "connect", admin_connect)
+    monkeypatch.setattr(account_service, "_verify_current_password", lambda *_a: db.users[adm["id"]])
+    monkeypatch.setattr(account_service.storage, "delete_object", lambda _k: True)
+    p_adm = auth_service.Principal(id=adm["id"], email=adm["email_normalized"], username="a", role="ADMIN", theme_preference="system", language_preference="zh", session_id=uuid4())
+    account_service.delete_account(p_adm, "Pass!1234", SimpleNamespace(headers={}, cookies={}), Response())
+    assert locks_seen == [account_service.ADMIN_MUTATION_LOCK_ID, account_service.ADMIN_MUTATION_LOCK_ID]
+
+
 def test_worker_idle_poll_seconds_used(monkeypatch):
     monkeypatch.setenv("WORKER_POLL_SECONDS", "0.2")
     monkeypatch.setenv("WORKER_IDLE_POLL_SECONDS", "3.5")

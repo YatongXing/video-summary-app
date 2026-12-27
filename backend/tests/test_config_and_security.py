@@ -127,6 +127,7 @@ def _make_settings(monkeypatch, **overrides):
         "PRESIGNED_UPLOAD_ENABLED",
         "LEGACY_DIRECT_UPLOAD_ENABLED",
         "S3_PUBLIC_ENDPOINT_URL",
+        "MODEL_SECRET_ENCRYPTION_KEY",
         "ORIGIN_PROXY_SECRET",
         "ALLOW_DIRECT_ORIGIN_IN_PROD",
     ):
@@ -162,9 +163,9 @@ def test_validate_settings_fail_closed(monkeypatch, env, match):
 @pytest.mark.parametrize(
     "env",
     [
-        {"AUTH_COOKIE_SECURE": "true", "EMAIL_VERIFICATION_REQUIRED": "true", "EMAIL_PROVIDER": "log", "ALLOW_LOG_EMAIL_IN_PROD": "true", "ORIGIN_PROXY_SECRET": "ops-sec"},
-        {"AUTH_COOKIE_SECURE": "true", "EMAIL_VERIFICATION_REQUIRED": "false", "EMAIL_PROVIDER": "log", "ALLOW_DIRECT_ORIGIN_IN_PROD": "true"},
-        {"AUTH_COOKIE_SECURE": "true", "EMAIL_VERIFICATION_REQUIRED": "true", "EMAIL_PROVIDER": "resend", "RESEND_API_KEY": "re_k", "EMAIL_FROM": "noreply@example.com", "ORIGIN_PROXY_SECRET": "ops-sec"},
+        {"AUTH_COOKIE_SECURE": "true", "EMAIL_VERIFICATION_REQUIRED": "true", "EMAIL_PROVIDER": "log", "ALLOW_LOG_EMAIL_IN_PROD": "true", "MODEL_SECRET_ENCRYPTION_KEY": "fernet-dummy", "ORIGIN_PROXY_SECRET": "ops-sec"},
+        {"AUTH_COOKIE_SECURE": "true", "EMAIL_VERIFICATION_REQUIRED": "false", "EMAIL_PROVIDER": "log", "MODEL_SECRET_ENCRYPTION_KEY": "fernet-dummy", "ALLOW_DIRECT_ORIGIN_IN_PROD": "true"},
+        {"AUTH_COOKIE_SECURE": "true", "EMAIL_VERIFICATION_REQUIRED": "true", "EMAIL_PROVIDER": "resend", "RESEND_API_KEY": "re_k", "EMAIL_FROM": "noreply@example.com", "MODEL_SECRET_ENCRYPTION_KEY": "fernet-dummy", "ORIGIN_PROXY_SECRET": "ops-sec"},
         {"PRESIGNED_UPLOAD_ENABLED": "true", "LEGACY_DIRECT_UPLOAD_ENABLED": "false"},
         {"PRESIGNED_UPLOAD_ENABLED": "false", "LEGACY_DIRECT_UPLOAD_ENABLED": "true"},
         {"S3_PUBLIC_ENDPOINT_URL": "http://127.0.0.1:9000"},
@@ -176,11 +177,21 @@ def test_validate_settings_valid_combinations(monkeypatch, env):
     config.reset_settings_cache()
 
 
-def test_validate_settings_requires_origin_proxy_secret_in_prod(monkeypatch):
+def test_validate_settings_requires_origin_proxy_secret_and_encryption_key_in_prod(monkeypatch):
+    no_key = _make_settings(
+        monkeypatch,
+        AUTH_COOKIE_SECURE="true",
+        EMAIL_VERIFICATION_REQUIRED="false",
+        ORIGIN_PROXY_SECRET="ops-sec",
+    )
+    with pytest.raises(ValueError, match="MODEL_SECRET_ENCRYPTION_KEY"):
+        config.validate_settings(no_key)
+
     settings = _make_settings(
         monkeypatch,
         AUTH_COOKIE_SECURE="true",
         EMAIL_VERIFICATION_REQUIRED="false",
+        MODEL_SECRET_ENCRYPTION_KEY="fernet-dummy",
     )
     with pytest.raises(RuntimeError, match="ORIGIN_PROXY_SECRET"):
         config.validate_settings(settings)
