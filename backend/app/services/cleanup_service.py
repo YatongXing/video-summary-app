@@ -373,6 +373,7 @@ def run_cleanup_pass() -> int:
                    SELECT scope, subject_hash FROM auth_limits
                    WHERE (blocked_until IS NULL OR blocked_until <= %s) AND window_started_at <= %s
                    LIMIT 500
+                   FOR UPDATE SKIP LOCKED
                )""",
             (now, ttl_1d),
         )

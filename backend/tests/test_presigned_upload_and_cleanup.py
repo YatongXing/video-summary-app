@@ -268,6 +268,7 @@ class _FakeUploadDB:
                     db.deleted_ttls.append("sessions")
                     return _Cur()
                 if s.startswith("DELETE FROM auth_limits WHERE (scope, subject_hash)"):
+                    assert "FOR UPDATE SKIP LOCKED" in s
                     db.deleted_ttls.append("auth_limits")
                     return _Cur()
                 if s.startswith("DELETE FROM upload_intents"):

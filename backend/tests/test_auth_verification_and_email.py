@@ -300,6 +300,7 @@ class _FakeAuthDB:
                 if "pg_advisory_xact_lock" in s:
                     return _FakeCur()
                 if s.startswith("INSERT INTO auth_limits"):
+                    assert "DO UPDATE SET scope = EXCLUDED.scope" in s
                     db.limits.setdefault(
                         (params[0], params[1]),
                         {

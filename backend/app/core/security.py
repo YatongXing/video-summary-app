@@ -116,7 +116,8 @@ def acquire_limit_locks(connection, keys) -> None:
         lock = int.from_bytes(hashlib.sha256((scope + subject).encode()).digest()[:8], "big", signed=True)
         connection.execute("SELECT pg_advisory_xact_lock(%s)", (lock,))
         connection.execute(
-            "INSERT INTO auth_limits (scope, subject_hash) VALUES (%s, %s) ON CONFLICT DO NOTHING",
+            "INSERT INTO auth_limits (scope, subject_hash) VALUES (%s, %s) "
+            "ON CONFLICT (scope, subject_hash) DO UPDATE SET scope = EXCLUDED.scope",
             (scope, subject),
         )
 
