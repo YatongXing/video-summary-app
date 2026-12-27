@@ -34,6 +34,7 @@ def recover_expired_leases() -> list[str]:
             if task["status"] != "PROCESSING" or (task["lease_expires_at"] and task["lease_expires_at"] > now):
                 continue
             if task["deletion_requested_at"] is not None or task["deleted_at"] is not None:
+                quota_service.refund_task_credits(connection, task, reason="DELETION_REQUESTED")
                 connection.execute(
                     """UPDATE tasks SET status='CANCELLED', failure_category='USER_CANCELLED',
                            failure_code='DELETION_REQUESTED', finished_at=%s,
@@ -54,18 +55,11 @@ def recover_expired_leases() -> list[str]:
         return recovered
 
 
-def _block_reason(connection, user: dict, task: dict, now) -> str | None:
+def _block_reason(_connection, user: dict, task: dict, now) -> str | None:
     if user["disabled_at"] is not None:
         return "ACCOUNT_DISABLED"
     if task["cooldown_until"] and task["cooldown_until"] > now:
         return "COOLDOWN"
-    quota_service.recover_credits(connection, user, now)
-    spent = connection.execute(
-        "SELECT id FROM quota_events WHERE task_id=%s AND event_type='SPEND'",
-        (task["id"],),
-    ).fetchone()
-    if user["role"] != "ADMIN" and not spent and user["credits_available"] <= 0:
-        return "NO_CREDITS"
     return None
 
 
@@ -114,9 +108,6 @@ def claim_next(worker_id: str) -> dict | None:
                 if has_active:
                     blocked_users.add(user_id)
                     continue
-            if not quota_service.spend_credit_if_needed(connection, user, task["id"], now):
-                blocked_users.add(user_id)
-                continue
 
             if connection.execute("SELECT count(*) AS n FROM tasks WHERE status='PROCESSING'").fetchone()["n"] >= settings.queue_global_concurrency:
                 return None

@@ -26,6 +26,8 @@ def request_delete(task_id: UUID, user_id: UUID) -> dict:
             raise NotFoundError("TASK_NOT_FOUND", "任务不存在。")
         now = quota_service.utcnow()
         if task["deletion_requested_at"] is None:
+            if task["status"] in ("QUEUED", "PROCESSING"):
+                quota_service.refund_task_credits(connection, task, reason="TASK_DELETED")
             connection.execute(
                 """UPDATE tasks
                    SET deletion_requested_at=%s,

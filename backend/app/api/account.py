@@ -4,11 +4,11 @@ from __future__ import annotations
 
 from typing import Literal
 
-from fastapi import APIRouter, Depends, Request, Response
+from fastapi import APIRouter, Depends, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.core import security
-from app.services import account_service, auth_service
+from app.services import account_service, auth_service, redemption_service
 
 router = APIRouter(prefix="/account")
 
@@ -57,6 +57,11 @@ class AccountDeleteRequest(BaseModel):
     current_password: str = Field(min_length=1, max_length=128)
 
 
+class RedeemCodeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    code: str = Field(min_length=1, max_length=64)
+
+
 @router.patch("/username")
 def update_username(data: UsernameUpdate, response: Response, user: auth_service.Principal = Depends(auth_service.mutation_user)):
     return account_service.update_username(user, data.username, response)
@@ -85,3 +90,25 @@ def update_preferences(data: PreferencesUpdate, response: Response, user: auth_s
 @router.delete("", status_code=204)
 def delete_account(data: AccountDeleteRequest, request: Request, response: Response, user: auth_service.Principal = Depends(auth_service.mutation_user)):
     account_service.delete_account(user, data.current_password, request, response)
+
+
+@router.post("/redeem")
+def redeem_code(
+    data: RedeemCodeRequest,
+    request: Request,
+    response: Response,
+    user: auth_service.Principal = Depends(auth_service.mutation_user),
+):
+    response.headers["Cache-Control"] = "no-store"
+    return redemption_service.redeem_code(request, user, data.code)
+
+
+@router.get("/credits")
+def account_credits(
+    response: Response,
+    limit: int = Query(20, ge=1, le=100),
+    offset: int = Query(0, ge=0, le=10000),
+    user: auth_service.Principal = Depends(auth_service.current_user),
+):
+    response.headers["Cache-Control"] = "no-store"
+    return redemption_service.get_account_credits(user.id, limit=limit, offset=offset)

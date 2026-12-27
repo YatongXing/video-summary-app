@@ -251,6 +251,17 @@ def _prepare_evidence(context, adapter, task: dict, original_asset: dict | None,
     if duration is None or duration <= 0:
         raise AdapterError("input")
 
+    if (
+        task.get("billing_bucket") == "TRIAL"
+        and duration > settings.trial_max_duration_seconds
+    ):
+        minutes = max(1, settings.trial_max_duration_seconds // 60)
+        raise SourceError(
+            "TRIAL_DURATION_EXCEEDED",
+            f"体验额度仅支持 {minutes} 分钟以内的视频，请使用自带 API Key 或充值积分。",
+            422,
+        )
+
     context.set_stage("PREPARING")
     transcript_segs = _to_transcript_segments(cached_transcript)
     frames: tuple[VisualEvidence, ...] = ()

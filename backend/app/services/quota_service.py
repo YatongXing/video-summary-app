@@ -4,14 +4,141 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import math
+from uuid import UUID
+
+from psycopg.types.json import Jsonb
 
 from app.core import database
 from app.core.config import get_settings
-from app.core.errors import NotFoundError
+from app.core.errors import AppError, NotFoundError
 
 
 def utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def spend_event_key(task_id, retry_count: int = 0) -> str:
+    n = int(retry_count or 0)
+    return f"spend:{task_id}" if n == 0 else f"spend:{task_id}:r{n}"
+
+
+def refund_event_key(task_id, retry_count: int = 0) -> str:
+    n = int(retry_count or 0)
+    return f"refund:{task_id}" if n == 0 else f"refund:{task_id}:r{n}"
+
+
+def uses_global_provider(connection, model_provider_id, asr_provider_id) -> bool:
+    """Return True if either the selected video or ASR provider has scope='global'."""
+    ids: list[UUID] = []
+    for pid in (model_provider_id, asr_provider_id):
+        if pid is None:
+            continue
+        if isinstance(pid, UUID):
+            ids.append(pid)
+        else:
+            raw = str(pid).strip()
+            if raw:
+                ids.append(UUID(raw))
+    if not ids:
+        return False
+    row = connection.execute(
+        "SELECT 1 FROM model_providers WHERE id = ANY(%s::uuid[]) AND scope = 'global' LIMIT 1",
+        (ids,),
+    ).fetchone()
+    return row is not None
+
+
+def check_enqueue_eligibility(user: dict, *, uses_global: bool, duration_seconds: float | None) -> str:
+    """Determine billing bucket ('NONE', 'TRIAL', 'PAID') or raise 402/403 before upload/enqueue."""
+    if not uses_global or user.get("role") == "ADMIN":
+        return "NONE"
+    settings = get_settings()
+    if settings.email_verification_required and user.get("email_verified_at") is None:
+        raise AppError("EMAIL_NOT_VERIFIED", "请先验证邮箱后再使用平台模型。", status=403)
+    trial_credits = int(user.get("trial_credits") or 0)
+    paid_credits = int(user.get("paid_credits") or 0)
+    trial_allowed_by_duration = duration_seconds is None or duration_seconds <= settings.trial_max_duration_seconds
+    if trial_allowed_by_duration and trial_credits > 0:
+        return "TRIAL"
+    if paid_credits > 0:
+        return "PAID"
+    if trial_credits > 0 and duration_seconds is not None and duration_seconds > settings.trial_max_duration_seconds:
+        minutes = max(1, settings.trial_max_duration_seconds // 60)
+        raise AppError(
+            "TRIAL_DURATION_EXCEEDED",
+            f"体验额度仅支持 {minutes} 分钟以内的视频，请使用自带 API Key 或充值积分。",
+            status=403,
+        )
+    raise AppError("INSUFFICIENT_CREDITS", "积分不足，请兑换积分或使用自带 API Key。", status=402)
+
+
+def charge_for_task_enqueue(
+    connection,
+    user_id,
+    task_id,
+    *,
+    uses_global: bool,
+    duration_seconds: float | None,
+    retry_count: int = 0,
+) -> tuple[str, int]:
+    """Atomically reserve/spend 1 credit (trial-first) for a task inside the caller's DB transaction."""
+    if not uses_global:
+        return ("NONE", 0)
+    user = connection.execute(
+        "SELECT id, role, email_verified_at, trial_credits, paid_credits FROM users WHERE id = %s FOR UPDATE",
+        (user_id,),
+    ).fetchone()
+    if user is None:
+        raise NotFoundError("ACCOUNT_NOT_FOUND", "账户不存在。")
+    bucket = check_enqueue_eligibility(user, uses_global=uses_global, duration_seconds=duration_seconds)
+    if bucket == "NONE":
+        return ("NONE", 0)
+
+    event_key = spend_event_key(task_id, retry_count)
+    event_type = "SPEND_TRIAL" if bucket == "TRIAL" else "SPEND_PAID"
+    col = "trial_credits" if bucket == "TRIAL" else "paid_credits"
+    inserted = connection.execute(
+        """INSERT INTO credit_ledger (user_id, task_id, event_key, event_type, delta, bucket, meta)
+           VALUES (%s, %s, %s, %s, -1, %s, %s)
+           ON CONFLICT (event_key) DO NOTHING
+           RETURNING id""",
+        (user_id, task_id, event_key, event_type, bucket, Jsonb({"retry_count": int(retry_count or 0)})),
+    ).fetchone()
+    if inserted is not None:
+        connection.execute(
+            f"UPDATE users SET {col} = {col} - 1, updated_at = now() WHERE id = %s",
+            (user_id,),
+        )
+    return (bucket, 1)
+
+
+def refund_task_credits(connection, task: dict, *, reason: str = "") -> bool:
+    """Idempotently refund a task's reserved/spent credit back to its exact original bucket."""
+    bucket = task.get("billing_bucket") or "NONE"
+    amount = int(task.get("billing_amount") or 0)
+    if bucket not in ("TRIAL", "PAID") or amount <= 0:
+        return False
+    retry_count = int(task.get("retry_count") or 0)
+    task_id = task["id"]
+    user_id = task["user_id"]
+    event_key = refund_event_key(task_id, retry_count)
+    event_type = "REFUND_TRIAL" if bucket == "TRIAL" else "REFUND_PAID"
+    col = "trial_credits" if bucket == "TRIAL" else "paid_credits"
+    meta = {"reason": reason[:120]} if reason else {}
+    inserted = connection.execute(
+        """INSERT INTO credit_ledger (user_id, task_id, event_key, event_type, delta, bucket, meta)
+           VALUES (%s, %s, %s, %s, %s, %s, %s)
+           ON CONFLICT (event_key) DO NOTHING
+           RETURNING id""",
+        (user_id, task_id, event_key, event_type, amount, bucket, Jsonb(meta)),
+    ).fetchone()
+    if inserted is None:
+        return False
+    connection.execute(
+        f"UPDATE users SET {col} = {col} + %s, updated_at = now() WHERE id = %s",
+        (amount, user_id),
+    )
+    return True
 
 
 def save_user_quota(connection, user: dict, now: datetime) -> None:
@@ -101,16 +228,15 @@ def refund_credit_if_spent(connection, user: dict, task_id, now: datetime) -> No
 
 def format_quota(user: dict, now: datetime) -> dict:
     unlimited = user["role"] == "ADMIN"
-    window = timedelta(seconds=get_settings().user_credit_recovery_seconds)
-    seconds = (
-        None
-        if unlimited or user["recovery_started_at"] is None
-        else max(0, math.ceil((user["recovery_started_at"] + window - now).total_seconds()))
-    )
+    trial_credits = int(user.get("trial_credits") or 0)
+    paid_credits = int(user.get("paid_credits") or 0)
     return {
-        "credits": None if unlimited else user["credits_available"],
+        "credits": None if unlimited else (trial_credits + paid_credits),
         "unlimited": unlimited,
-        "recovery_seconds": seconds,
+        "recovery_seconds": None,
+        "trial_credits": trial_credits,
+        "paid_credits": paid_credits,
+        "email_verified": user.get("email_verified_at") is not None,
     }
 
 
@@ -119,6 +245,4 @@ def get_quota(user_id) -> dict:
         user = connection.execute("SELECT * FROM users WHERE id=%s FOR NO KEY UPDATE", (user_id,)).fetchone()
         if user is None:
             raise NotFoundError("ACCOUNT_NOT_FOUND", "账户不存在。")
-        now = utcnow()
-        recover_credits(connection, user, now)
-        return format_quota(user, now)
+        return format_quota(user, utcnow())

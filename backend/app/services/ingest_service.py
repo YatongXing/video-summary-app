@@ -13,7 +13,7 @@ from app.core import database, storage
 from app.core.errors import InputError
 from app.media.formats import mime_for_filename
 from app.media.probe import probe_media
-from app.services import model_provider_service
+from app.services import model_provider_service, quota_service
 from app.sources.base import AUDIO_ONLY, FULL_MEDIA
 from app.sources.registry import resolve_url
 
@@ -53,6 +53,10 @@ def finalize_local_upload(
     evidence_mode = FULL_MEDIA if effective_combine_visual else AUDIO_ONLY
 
     with database.connect(bounded=True) as connection:
+        user_row = connection.execute(
+            "SELECT id, role, email_verified_at, trial_credits, paid_credits FROM users WHERE id = %s FOR UPDATE",
+            (user_id,),
+        ).fetchone()
         model, model_pid = model_provider_service.validate_user_model_choice(
             connection, user_id, user_role, "video", requested_model, requested_model_provider_id
         )
@@ -65,10 +69,34 @@ def finalize_local_upload(
             requested_asr_provider_id,
             optional=True,
         )
+        uses_global = quota_service.uses_global_provider(connection, model_pid, asr_pid)
+        if user_row is not None:
+            quota_service.check_enqueue_eligibility(
+                user_row,
+                uses_global=uses_global,
+                duration_seconds=info.duration_seconds,
+            )
 
     storage.upload_file(temp_path, object_key, content_type=mime_for_filename(display_name))
     try:
         with database.connect(bounded=True) as connection:
+            connection.execute(
+                "SELECT id FROM users WHERE id = %s FOR UPDATE",
+                (user_id,),
+            ).fetchone()
+            model, model_pid = model_provider_service.validate_user_model_choice(
+                connection, user_id, user_role, "video", requested_model, requested_model_provider_id
+            )
+            asr_model, asr_pid = model_provider_service.validate_user_model_choice(
+                connection,
+                user_id,
+                user_role,
+                "asr",
+                requested_asr_model,
+                requested_asr_provider_id,
+                optional=True,
+            )
+            uses_global = quota_service.uses_global_provider(connection, model_pid, asr_pid)
             row = connection.execute(
                 """INSERT INTO tasks (
                        user_id, source_type, combine_visual, display_filename, duration_seconds,
@@ -93,6 +121,19 @@ def finalize_local_upload(
                     cleaned_extra,
                 ),
             ).fetchone()
+            billing_bucket, billing_amount = quota_service.charge_for_task_enqueue(
+                connection,
+                user_id,
+                row["id"],
+                uses_global=uses_global,
+                duration_seconds=info.duration_seconds,
+                retry_count=0,
+            )
+            if billing_bucket != "NONE":
+                connection.execute(
+                    "UPDATE tasks SET billing_bucket=%s, billing_amount=%s WHERE id=%s",
+                    (billing_bucket, billing_amount, row["id"]),
+                )
             connection.execute(
                 """INSERT INTO media_assets (task_id, user_id, asset_kind, storage_key, byte_size, has_audio)
                    VALUES (%s, %s, 'ORIGINAL', %s, %s, %s)""",
@@ -117,6 +158,8 @@ def finalize_local_upload(
         "requested_asr_provider_id": str(row["requested_asr_provider_id"]) if row.get("requested_asr_provider_id") else None,
         "output_language": row["output_language"],
         "note_style": row["note_style"],
+        "billing_bucket": billing_bucket,
+        "billing_amount": billing_amount,
     }
 
 
@@ -140,6 +183,10 @@ def submit_url_task(
     initial_evidence = FULL_MEDIA if combine_visual else AUDIO_ONLY
 
     with database.connect(bounded=True) as connection:
+        connection.execute(
+            "SELECT id FROM users WHERE id = %s FOR UPDATE",
+            (user_id,),
+        ).fetchone()
         model, model_pid = model_provider_service.validate_user_model_choice(
             connection, user_id, user_role, "video", requested_model, requested_model_provider_id
         )
@@ -152,6 +199,7 @@ def submit_url_task(
             requested_asr_provider_id,
             optional=True,
         )
+        uses_global = quota_service.uses_global_provider(connection, model_pid, asr_pid)
         row = connection.execute(
             """INSERT INTO tasks (
                    user_id, source_type, source_platform, source_url, source_meta,
@@ -178,6 +226,19 @@ def submit_url_task(
                 cleaned_extra,
             ),
         ).fetchone()
+        billing_bucket, billing_amount = quota_service.charge_for_task_enqueue(
+            connection,
+            user_id,
+            row["id"],
+            uses_global=uses_global,
+            duration_seconds=None,
+            retry_count=0,
+        )
+        if billing_bucket != "NONE":
+            connection.execute(
+                "UPDATE tasks SET billing_bucket=%s, billing_amount=%s WHERE id=%s",
+                (billing_bucket, billing_amount, row["id"]),
+            )
 
     return {
         "id": str(row["id"]),
@@ -193,4 +254,6 @@ def submit_url_task(
         "requested_asr_provider_id": str(row["requested_asr_provider_id"]) if row.get("requested_asr_provider_id") else None,
         "output_language": row["output_language"],
         "note_style": row["note_style"],
+        "billing_bucket": billing_bucket,
+        "billing_amount": billing_amount,
     }

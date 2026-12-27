@@ -17,7 +17,7 @@ CATEGORIES = REFUNDABLE | {"USER_INPUT", "USER_CANCELLED"}
 
 
 def lock_user(connection, user_id) -> dict:
-    row = connection.execute("SELECT * FROM users WHERE id=%s FOR NO KEY UPDATE", (user_id,)).fetchone()
+    row = connection.execute("SELECT * FROM users WHERE id=%s FOR UPDATE", (user_id,)).fetchone()
     if row is None:
         raise NotFoundError("ACCOUNT_NOT_FOUND", "账户不存在。")
     return row
@@ -86,7 +86,13 @@ def _model_enabled_from_available(task: dict, enabled_by_provider: dict[str, set
 
 def _load_task_relations(connection, tasks: list[dict], user: dict) -> dict:
     if not tasks:
-        return {"quota_events": {}, "asr_calls": set(), "audio_assets": set(), "enabled_video_models": {}}
+        return {
+            "quota_events": {},
+            "credit_ledger_keys": {},
+            "asr_calls": set(),
+            "audio_assets": set(),
+            "enabled_video_models": {},
+        }
     tids = [t["id"] for t in tasks]
 
     quota_map: dict = {tid: set() for tid in tids}
@@ -95,6 +101,13 @@ def _load_task_relations(connection, tasks: list[dict], user: dict) -> dict:
         (tids,),
     ).fetchall():
         quota_map[row["task_id"]].add(row["event_type"])
+
+    ledger_keys: dict = {tid: set() for tid in tids}
+    for row in connection.execute(
+        "SELECT task_id, event_key FROM credit_ledger WHERE task_id = ANY(%s)",
+        (tids,),
+    ).fetchall():
+        ledger_keys[row["task_id"]].add(row["event_key"])
 
     asr_calls: set = set()
     for row in connection.execute(
@@ -120,6 +133,7 @@ def _load_task_relations(connection, tasks: list[dict], user: dict) -> dict:
     }
     return {
         "quota_events": quota_map,
+        "credit_ledger_keys": ledger_keys,
         "asr_calls": asr_calls,
         "audio_assets": audio_assets,
         "enabled_video_models": enabled_video_models,
@@ -147,9 +161,16 @@ def serialize_task(connection, task: dict, user: dict, now, *, preloaded: dict |
         else "MODEL_DISABLED"
     )
     events = preloaded["quota_events"].get(tid, set())
+    ledger_keys = preloaded.get("credit_ledger_keys", {}).get(tid, set())
+    spend_key = quota_service.spend_event_key(tid, task["retry_count"])
+    refund_key = quota_service.refund_event_key(tid, task["retry_count"])
     refund = (
         "UNLIMITED"
         if user["role"] == "ADMIN"
+        else "REFUNDED"
+        if refund_key in ledger_keys
+        else "CHARGED"
+        if spend_key in ledger_keys
         else "REFUNDED"
         if "REFUND" in events
         else "CHARGED"
@@ -183,6 +204,8 @@ def serialize_task(connection, task: dict, user: dict, now, *, preloaded: dict |
         "retry_reason": reason,
         "failure_category": task["failure_category"],
         "failure_code": task["failure_code"],
+        "billing_bucket": task.get("billing_bucket") or "NONE",
+        "billing_amount": int(task.get("billing_amount") or 0),
         "refund_status": refund,
         "generation": task["lease_generation"],
         "lease_owner": task["lease_owner"],
@@ -237,6 +260,7 @@ def cancel_task(task_id: UUID, user_id: UUID) -> dict:
             return serialize_task(connection, task, user, now)
         if task["status"] == "FAILED":
             raise ConflictError("CANNOT_CANCEL_FAILED", "失败任务可重试，当前不能取消。")
+        quota_service.refund_task_credits(connection, task, reason="USER_CANCELLED")
         connection.execute(
             """UPDATE tasks
                SET status='CANCELLED', failure_category='USER_CANCELLED', failure_code='USER_CANCELLED',
@@ -268,15 +292,30 @@ def request_retry(task_id: UUID, user_id: UUID) -> dict:
             raise ConflictError("MODEL_DISABLED", "此任务的处理模型暂未启用。")
 
         next_retry_count = task["retry_count"] + 1
+        uses_global = quota_service.uses_global_provider(
+            connection,
+            task.get("requested_model_provider_id"),
+            task.get("requested_asr_provider_id"),
+        )
+        duration = float(task["duration_seconds"]) if task.get("duration_seconds") is not None else None
+        billing_bucket, billing_amount = quota_service.charge_for_task_enqueue(
+            connection,
+            user_id,
+            task_id,
+            uses_global=uses_global,
+            duration_seconds=duration,
+            retry_count=next_retry_count,
+        )
         backoff = _retry_backoff_seconds(next_retry_count)
         cooldown_until = now + timedelta(seconds=backoff) if backoff > 0 else None
         connection.execute(
             """UPDATE tasks
                SET status='QUEUED', stage='QUEUED', retry_count=%s,
                    cooldown_until=%s, failure_category=NULL, failure_code=NULL,
+                   billing_bucket=%s, billing_amount=%s,
                    submitted_at=%s, started_at=NULL, finished_at=NULL
                WHERE id=%s""",
-            (next_retry_count, cooldown_until, now, task_id),
+            (next_retry_count, cooldown_until, billing_bucket, billing_amount, now, task_id),
         )
         return serialize_task(connection, lock_task(connection, task_id, user_id), user, now)
 
@@ -289,8 +328,10 @@ def finish_locked_attempt(connection, user: dict, task: dict, now, category: str
     status = "CANCELLED" if category == "USER_CANCELLED" else "FAILED" if category is not None else "SUCCEEDED"
     stage = "COMPLETED" if status == "SUCCEEDED" else task.get("stage") or "QUEUED"
     code = failure_code if isinstance(failure_code, str) and re.fullmatch("[A-Z][A-Z0-9_]{0,63}", failure_code) else category
-    if category in REFUNDABLE:
-        quota_service.refund_credit_if_spent(connection, user, task_id, now)
+    if status in ("FAILED", "CANCELLED"):
+        refunded = quota_service.refund_task_credits(connection, task, reason=code or category or "")
+        if not refunded and category in REFUNDABLE and (task.get("billing_bucket") or "NONE") == "NONE":
+            quota_service.refund_credit_if_spent(connection, user, task_id, now)
     connection.execute(
         """UPDATE tasks
            SET status=%s, stage=%s, failure_category=%s, failure_code=%s, finished_at=%s,
@@ -352,8 +393,10 @@ def list_admin_tasks(actor_id: UUID, actor_role: str, source_ip: str, *, task_id
 
         rows = connection.execute(
             """SELECT t.id, t.user_id, t.source_type, t.source_platform, t.status, t.stage,
+                      t.billing_bucket, t.billing_amount,
                       t.created_at, t.submitted_at, t.started_at, t.finished_at,
-                      t.failure_category, t.failure_code, t.retry_count, u.credits_available, u.role,
+                      t.failure_category, t.failure_code, t.retry_count,
+                      u.credits_available, u.trial_credits, u.paid_credits, u.role,
                       EXTRACT(EPOCH FROM (COALESCE(t.started_at, t.finished_at, now()) - t.submitted_at)) AS queue_seconds,
                       CASE WHEN t.started_at IS NOT NULL THEN EXTRACT(EPOCH FROM (COALESCE(t.finished_at, now()) - t.started_at)) END AS processing_seconds
                FROM tasks t JOIN users u ON u.id = t.user_id
