@@ -233,13 +233,24 @@ def test_client_ip_trusts_proxy_headers_only_with_valid_secret(monkeypatch):
             headers={"x-origin-proxy-secret": "edge-secret-123", "cf-connecting-ip": "203.0.113.9"},
         )
         assert security.client_ip(req_ok) == "203.0.113.9"
-        # Invalid CF-Connecting-IP falls back to X-Real-IP / X-Forwarded-For
+        # Double-hop: outer X-Real-IP written by Pages Function wins over second-hop CF-Connecting-IP
+        req_double_hop = SimpleNamespace(
+            client=peer,
+            headers={
+                "x-origin-proxy-secret": "edge-secret-123",
+                "cf-connecting-ip": "2a06:98c0::103",
+                "x-real-ip": "203.0.113.9",
+            },
+        )
+        assert security.client_ip(req_double_hop) == "203.0.113.9"
+        # Invalid X-Real-IP falls back to X-Forwarded-For / CF-Connecting-IP
         req_fallback = SimpleNamespace(
             client=peer,
             headers={
                 "x-origin-proxy-secret": "edge-secret-123",
-                "cf-connecting-ip": "not-an-ip",
+                "x-real-ip": "not-an-ip",
                 "x-forwarded-for": "198.51.100.7, 10.0.0.1",
+                "cf-connecting-ip": "2a06:98c0::103",
             },
         )
         assert security.client_ip(req_fallback) == "198.51.100.7"

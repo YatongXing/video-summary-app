@@ -149,7 +149,7 @@ function buildUpstreamHeaders(request: Request, incomingUrl: URL, originProxySec
 
   request.headers.forEach((value, key) => {
     const lower = key.toLowerCase();
-    if (lower === "x-origin-proxy-secret") return;
+    if (lower === "x-origin-proxy-secret" || lower === "cf-connecting-ip") return;
     if (HOP_BY_HOP_HEADERS.has(lower) || dynamicHopByHop.has(lower)) return;
     headers.append(key, value);
   });

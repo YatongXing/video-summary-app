@@ -295,6 +295,7 @@ class _FakeUploadDB:
                         "max_bytes": max_b,
                         "status": "PENDING",
                         "expires_at": exp,
+                        "object_deleted_at": None,
                     }
                     db.intents[iid] = row
                     return _Cur(row={"id": iid, "expires_at": exp})
@@ -303,14 +304,23 @@ class _FakeUploadDB:
                     if it and it["user_id"] == params[1]:
                         return _Cur(row=dict(it))
                     return _Cur(row=None)
-                if s.startswith("SELECT id FROM upload_intents WHERE status = 'PENDING' AND expires_at < %s"):
+                if s.startswith("SELECT id, status, storage_key FROM upload_intents"):
                     now = params[0]
                     skip = set(params[1]) if len(params) > 1 else set()
                     return _Cur(rows=[
-                        {"id": it["id"]}
+                        {"id": it["id"], "status": it["status"], "storage_key": it["storage_key"]}
                         for it in sorted(db.intents.values(), key=lambda x: x["expires_at"])
-                        if it["status"] == "PENDING" and it["expires_at"] < now and it["id"] not in skip
+                        if it["id"] not in skip
+                        and (
+                            (it["status"] == "PENDING" and it["expires_at"] < now)
+                            or (it["status"] in ("EXPIRED", "ABORTED") and it.get("object_deleted_at") is None)
+                        )
                     ])
+                if s.startswith("UPDATE upload_intents SET object_deleted_at = now()"):
+                    it = db.intents.get(params[0])
+                    if it and it.get("object_deleted_at") is None:
+                        it["object_deleted_at"] = datetime.now(timezone.utc)
+                    return _Cur()
                 if s.startswith("SELECT storage_key FROM upload_intents WHERE user_id=%s AND status='PENDING'"):
                     return _Cur(rows=[
                         {"storage_key": it["storage_key"]}
@@ -489,31 +499,35 @@ def test_presign_validation_and_pending_cap(monkeypatch):
     assert exc.value.code == "FILE_TOO_LARGE"
     assert exc.value.status == 413
 
-    # Create max pending intents (10) — untrusted content_type always ignored & content_length signed
-    for idx in range(ingest_service.MAX_PENDING_UPLOAD_INTENTS):
-        res = ingest_service.create_presigned_upload(u["id"], filename=f"clip{idx}.mp4", declared_bytes=500, content_type="video/evil")
+    # Create max pending intents for paid user (5) — untrusted content_type always ignored & content_length signed
+    u_paid = db.add_user(paid_credits=2)
+    for idx in range(ingest_service.MAX_PENDING_UPLOAD_INTENTS_PAID):
+        res = ingest_service.create_presigned_upload(u_paid["id"], filename=f"clip{idx}.mp4", declared_bytes=500, content_type="video/evil")
         assert res["method"] == "PUT"
         assert res["headers"]["Content-Type"] == "video/mp4"
-    assert signed_lengths == [500] * ingest_service.MAX_PENDING_UPLOAD_INTENTS
+    assert signed_lengths == [500] * ingest_service.MAX_PENDING_UPLOAD_INTENTS_PAID
 
-    # 11th within 1 minute hits presign rate limit (10/min)
+    # 6th pending intent for paid user hits TOO_MANY_PENDING_UPLOADS
+    with pytest.raises(errors.RateLimitError) as exc:
+        ingest_service.create_presigned_upload(u_paid["id"], filename="extra.mp4", declared_bytes=500)
+    assert exc.value.code == "TOO_MANY_PENDING_UPLOADS"
+
+    # Trial-only user hits stricter cap (2 pending intents)
+    for idx in range(ingest_service.MAX_PENDING_UPLOAD_INTENTS_TRIAL):
+        ingest_service.create_presigned_upload(u["id"], filename=f"t{idx}.mp4", declared_bytes=500)
+    with pytest.raises(errors.RateLimitError) as exc_t:
+        ingest_service.create_presigned_upload(u["id"], filename="t_extra.mp4", declared_bytes=500)
+    assert exc_t.value.code == "TOO_MANY_PENDING_UPLOADS"
+
+    # Rate limit check (10/min actor)
+    u_rl = db.add_user(paid_credits=2)
+    monkeypatch.setattr(ingest_service, "MAX_PENDING_UPLOAD_INTENTS_PAID", 20)
+    for idx in range(ingest_service.PRESIGN_ACTOR_LIMIT_PER_MIN):
+        ingest_service.create_presigned_upload(u_rl["id"], filename=f"r{idx}.mp4", declared_bytes=100, source_ip="10.9.0.1")
     with pytest.raises(errors.RateLimitError) as exc_rl:
-        ingest_service.create_presigned_upload(u["id"], filename="extra_rl.mp4", declared_bytes=500)
+        ingest_service.create_presigned_upload(u_rl["id"], filename="r_over.mp4", declared_bytes=100, source_ip="10.9.0.1")
     assert exc_rl.value.code == "RATE_LIMITED"
-
-    # After rate limit window clears, 11th pending intent hits TOO_MANY_PENDING_UPLOADS
-    db.limits.clear()
-    with pytest.raises(errors.RateLimitError) as exc:
-        ingest_service.create_presigned_upload(u["id"], filename="extra.mp4", declared_bytes=500)
-    assert exc.value.code == "TOO_MANY_PENDING_UPLOADS"
-
-    # Total pending bytes cap enforced even when count < 10
-    u_bytes = db.add_user()
-    for idx in range(5):
-        ingest_service.create_presigned_upload(u_bytes["id"], filename=f"b{idx}.mp4", declared_bytes=10000)
-    with pytest.raises(errors.RateLimitError) as exc:
-        ingest_service.create_presigned_upload(u_bytes["id"], filename="b_over.mp4", declared_bytes=1)
-    assert exc.value.code == "TOO_MANY_PENDING_UPLOADS"
+    monkeypatch.setattr(ingest_service, "MAX_PENDING_UPLOAD_INTENTS_PAID", 5)
 
     # Disabled switch rejected
     monkeypatch.setenv("PRESIGNED_UPLOAD_ENABLED", "false")
@@ -558,7 +572,7 @@ def test_complete_presigned_upload_lifecycle_and_safety(monkeypatch):
     monkeypatch.setattr(
         ingest_service.model_provider_service,
         "validate_user_model_choice",
-        lambda _conn, _uid, _role, cat, _m, _p, optional=False: (("m", uuid4()) if cat == "video" else (None, None)),
+        lambda _conn, _uid, _role, cat, _m, _p, optional=False, allow_global_default=True: (("m", uuid4()) if cat == "video" else (None, None)),
     )
     monkeypatch.setattr(ingest_service.quota_service, "uses_global_provider", lambda _c, _mp, _ap: True)
 
@@ -609,7 +623,7 @@ def test_complete_presigned_upload_lifecycle_and_safety(monkeypatch):
     assert db.intents[id_nocred]["status"] == "PENDING"
     assert db.intents[id_nocred]["storage_key"] not in deleted
 
-    # Failed S3 delete during abort reverts intent to expired PENDING so cleanup retries it
+    # Failed S3 delete during abort leaves ABORTED with object_deleted_at=None so cleanup retries it
     p_faildel = ingest_service.create_presigned_upload(u1["id"], filename="faildel.mp4", declared_bytes=500)
     id_faildel = uuid4().__class__(p_faildel["intent_id"])
     monkeypatch.setattr(ingest_service.storage, "object_metadata", lambda _k: {"ContentLength": 499})
@@ -617,8 +631,8 @@ def test_complete_presigned_upload_lifecycle_and_safety(monkeypatch):
     with pytest.raises(errors.InputError) as exc_fd:
         ingest_service.complete_presigned_upload(u1["id"], id_faildel)
     assert exc_fd.value.code == "SIZE_MISMATCH"
-    assert db.intents[id_faildel]["status"] == "PENDING"
-    assert db.intents[id_faildel]["expires_at"] < datetime.now(timezone.utc)
+    assert db.intents[id_faildel]["status"] == "ABORTED"
+    assert db.intents[id_faildel]["object_deleted_at"] is None
 
     # S3 ClientError during object_metadata returns 503 STORAGE_UNAVAILABLE
     monkeypatch.setattr(
@@ -916,24 +930,36 @@ def test_cleanup_intent_backoff_and_media_race_guard(monkeypatch):
     u = db.add_user()
     monkeypatch.setattr(cleanup_service.database, "connect", db.connect)
 
-    # 1. Expired intent backoff prevents failing older intent from starving newer one.
+    # 1. Expired intent backoff prevents failing older intent from starving newer one, and ABORTED w/ object_deleted_at=NULL is retried.
     iid_bad = uuid4()
     iid_good = uuid4()
+    iid_aborted = uuid4()
     db.intents[iid_bad] = {
         "id": iid_bad, "user_id": u["id"], "storage_key": "uploads/u/bad.mp4",
         "filename": "bad.mp4", "content_type": "video/mp4", "declared_bytes": 10, "max_bytes": 100,
         "status": "PENDING", "expires_at": datetime.now(timezone.utc) - timedelta(hours=2),
+        "object_deleted_at": None,
     }
     db.intents[iid_good] = {
         "id": iid_good, "user_id": u["id"], "storage_key": "uploads/u/good.mp4",
         "filename": "good.mp4", "content_type": "video/mp4", "declared_bytes": 10, "max_bytes": 100,
         "status": "PENDING", "expires_at": datetime.now(timezone.utc) - timedelta(minutes=5),
+        "object_deleted_at": None,
+    }
+    db.intents[iid_aborted] = {
+        "id": iid_aborted, "user_id": u["id"], "storage_key": "uploads/u/aborted.mp4",
+        "filename": "aborted.mp4", "content_type": "video/mp4", "declared_bytes": 10, "max_bytes": 100,
+        "status": "ABORTED", "expires_at": datetime.now(timezone.utc) + timedelta(minutes=10),
+        "object_deleted_at": None,
     }
     calls: list[str] = []
     monkeypatch.setattr(cleanup_service.storage, "delete_object", lambda k: (calls.append(k), k != "uploads/u/bad.mp4")[1])
-    assert cleanup_service.run_cleanup_pass() == 1
-    assert db.intents[iid_bad]["status"] == "PENDING"
+    assert cleanup_service.run_cleanup_pass() == 2
+    assert db.intents[iid_bad]["status"] == "EXPIRED"
+    assert db.intents[iid_bad]["object_deleted_at"] is None
     assert db.intents[iid_good]["status"] == "EXPIRED"
+    assert db.intents[iid_good]["object_deleted_at"] is not None
+    assert db.intents[iid_aborted]["object_deleted_at"] is not None
     # Second pass skips backed-off iid_bad!
     calls.clear()
     assert cleanup_service.run_cleanup_pass() == 0

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import logging
 from pathlib import Path
 import tempfile
 from urllib.parse import unquote
@@ -21,8 +22,12 @@ from app.services import model_provider_service, quota_service
 from app.sources.base import AUDIO_ONLY, FULL_MEDIA
 from app.sources.registry import resolve_url
 
-MAX_PENDING_UPLOAD_INTENTS = 10
-MAX_PENDING_UPLOAD_BYTES_CAP = 4_000_000_000
+logger = logging.getLogger(__name__)
+
+MAX_PENDING_UPLOAD_INTENTS_PAID = 5
+MAX_PENDING_UPLOAD_BYTES_PAID = 2_000_000_000
+MAX_PENDING_UPLOAD_INTENTS_TRIAL = 2
+MAX_PENDING_UPLOAD_BYTES_TRIAL = 400_000_000
 PRESIGN_ACTOR_LIMIT_PER_MIN = 10
 PRESIGN_SOURCE_LIMIT_PER_MIN = 20
 
@@ -54,58 +59,83 @@ def finalize_local_upload(
     extra_prompt: str = "",
 ) -> dict:
     """Fast ffprobe validation -> S3 upload -> DB task & asset registration."""
+    settings = get_settings()
     lang, style, cleaned_extra = validate_note_preferences(output_language, note_style, extra_prompt)
     info = probe_media(temp_path, filename=filename)
+    file_size = temp_path.stat().st_size
     display_name = filename or f"imported-video.{info.container}"
     object_key = f"originals/{user_id}/{uuid4()}"
     effective_combine_visual = bool(combine_visual) or not info.has_audio
     evidence_mode = FULL_MEDIA if effective_combine_visual else AUDIO_ONLY
+    prefer_paid = file_size > settings.trial_max_upload_bytes
 
-    with database.connect(bounded=True) as connection:
-        user_row = connection.execute(
-            "SELECT id, role, email_verified_at, trial_credits, paid_credits FROM users WHERE id = %s FOR UPDATE",
-            (user_id,),
-        ).fetchone()
-        model, model_pid = model_provider_service.validate_user_model_choice(
-            connection, user_id, user_role, "video", requested_model, requested_model_provider_id
+    def _resolve_models_and_scope(conn):
+        m, m_pid = model_provider_service.validate_user_model_choice(
+            conn, user_id, user_role, "video", requested_model, requested_model_provider_id
         )
-        asr_model, asr_pid = model_provider_service.validate_user_model_choice(
-            connection,
+        video_is_global = quota_service.uses_global_provider(conn, m_pid, None)
+        asr_m, asr_p = model_provider_service.validate_user_model_choice(
+            conn,
             user_id,
             user_role,
             "asr",
             requested_asr_model,
             requested_asr_provider_id,
             optional=True,
+            allow_global_default=video_is_global,
         )
-        uses_global = quota_service.uses_global_provider(connection, model_pid, asr_pid)
+        uses_g = video_is_global or quota_service.uses_global_provider(conn, None, asr_p)
+        return m, m_pid, asr_m, asr_p, uses_g
+
+    with database.connect(bounded=True) as connection:
+        user_row = connection.execute(
+            "SELECT id, role, email_verified_at, trial_credits, paid_credits FROM users WHERE id = %s FOR UPDATE",
+            (user_id,),
+        ).fetchone()
+        model, model_pid, asr_model, asr_pid, uses_global = _resolve_models_and_scope(connection)
         if user_row is not None:
+            if (
+                uses_global
+                and user_row["role"] != "ADMIN"
+                and int(user_row.get("paid_credits") or 0) <= 0
+            ):
+                if file_size > settings.trial_max_upload_bytes:
+                    max_mb = max(1, settings.trial_max_upload_bytes // 1_000_000)
+                    raise InputError(
+                        "TRIAL_FILE_TOO_LARGE",
+                        f"体验额度单次上传不能超过 {max_mb} MB，请充值积分或使用自带 API Key。",
+                        413,
+                    )
+                quota_service.enforce_trial_recent_fail_limit(connection, user_id)
             quota_service.check_enqueue_eligibility(
                 user_row,
                 uses_global=uses_global,
                 duration_seconds=info.duration_seconds,
+                prefer_paid=prefer_paid,
             )
 
     storage.upload_file(temp_path, object_key, content_type=mime_for_filename(display_name))
     try:
         with database.connect(bounded=True) as connection:
-            connection.execute(
-                "SELECT id FROM users WHERE id = %s FOR UPDATE",
+            user_row = connection.execute(
+                "SELECT id, role, paid_credits FROM users WHERE id = %s FOR UPDATE",
                 (user_id,),
             ).fetchone()
-            model, model_pid = model_provider_service.validate_user_model_choice(
-                connection, user_id, user_role, "video", requested_model, requested_model_provider_id
-            )
-            asr_model, asr_pid = model_provider_service.validate_user_model_choice(
-                connection,
-                user_id,
-                user_role,
-                "asr",
-                requested_asr_model,
-                requested_asr_provider_id,
-                optional=True,
-            )
-            uses_global = quota_service.uses_global_provider(connection, model_pid, asr_pid)
+            model, model_pid, asr_model, asr_pid, uses_global = _resolve_models_and_scope(connection)
+            if (
+                uses_global
+                and user_row is not None
+                and user_row["role"] != "ADMIN"
+                and int(user_row.get("paid_credits") or 0) <= 0
+            ):
+                if file_size > settings.trial_max_upload_bytes:
+                    max_mb = max(1, settings.trial_max_upload_bytes // 1_000_000)
+                    raise InputError(
+                        "TRIAL_FILE_TOO_LARGE",
+                        f"体验额度单次上传不能超过 {max_mb} MB，请充值积分或使用自带 API Key。",
+                        413,
+                    )
+                quota_service.enforce_trial_recent_fail_limit(connection, user_id)
             row = connection.execute(
                 """INSERT INTO tasks (
                        user_id, source_type, combine_visual, display_filename, duration_seconds,
@@ -137,6 +167,7 @@ def finalize_local_upload(
                 uses_global=uses_global,
                 duration_seconds=info.duration_seconds,
                 retry_count=0,
+                prefer_paid=prefer_paid,
             )
             if billing_bucket != "NONE":
                 connection.execute(
@@ -146,10 +177,11 @@ def finalize_local_upload(
             connection.execute(
                 """INSERT INTO media_assets (task_id, user_id, asset_kind, storage_key, byte_size, has_audio)
                    VALUES (%s, %s, 'ORIGINAL', %s, %s, %s)""",
-                (row["id"], user_id, object_key, temp_path.stat().st_size, info.has_audio),
+                (row["id"], user_id, object_key, file_size, info.has_audio),
             )
     except BaseException:
-        storage.delete_object(object_key)
+        if not storage.delete_object(object_key):
+            logger.warning("Failed to roll back uploaded S3 object key=%s", object_key)
         raise
 
     return {
@@ -199,6 +231,7 @@ def submit_url_task(
         model, model_pid = model_provider_service.validate_user_model_choice(
             connection, user_id, user_role, "video", requested_model, requested_model_provider_id
         )
+        video_is_global = quota_service.uses_global_provider(connection, model_pid, None)
         asr_model, asr_pid = model_provider_service.validate_user_model_choice(
             connection,
             user_id,
@@ -207,8 +240,9 @@ def submit_url_task(
             requested_asr_model,
             requested_asr_provider_id,
             optional=True,
+            allow_global_default=video_is_global,
         )
-        uses_global = quota_service.uses_global_provider(connection, model_pid, asr_pid)
+        uses_global = video_is_global or quota_service.uses_global_provider(connection, None, asr_pid)
         if (
             uses_global
             and user_row is not None
@@ -275,15 +309,12 @@ def submit_url_task(
     }
 
 
-def _revert_intent_for_cleanup(intent_id, from_status: str) -> None:
-    """Revert a failed-delete intent to already-expired PENDING so cleanup_service retries deleting it."""
+def _mark_intent_object_deleted(intent_id) -> None:
     try:
         with database.connect(bounded=True) as connection:
             connection.execute(
-                """UPDATE upload_intents
-                   SET status = 'PENDING', expires_at = LEAST(expires_at, now() - interval '1 second')
-                   WHERE id = %s AND status = %s""",
-                (intent_id, from_status),
+                "UPDATE upload_intents SET object_deleted_at = now() WHERE id = %s AND object_deleted_at IS NULL",
+                (intent_id,),
             )
     except Exception:
         pass
@@ -304,8 +335,8 @@ def _abort_intent_and_delete(intent_id, storage_key: str) -> None:
             aborted = row is not None
     except Exception:
         aborted = False
-    if aborted and not storage.delete_object(storage_key):
-        _revert_intent_for_cleanup(intent_id, "ABORTED")
+    if aborted and storage.delete_object(storage_key):
+        _mark_intent_object_deleted(intent_id)
 
 
 def create_presigned_upload(
@@ -334,7 +365,6 @@ def create_presigned_upload(
     storage_key = f"uploads/{user_id}/{uuid4()}{ext}"
     now = datetime.now(timezone.utc)
     expires_at = now + timedelta(seconds=settings.s3_presign_expires_seconds)
-    max_pending_bytes = min(5 * settings.media_max_bytes, MAX_PENDING_UPLOAD_BYTES_CAP)
     limit_keys = [
         ("presign_actor", security.subject_digest(str(user_id)), PRESIGN_ACTOR_LIMIT_PER_MIN),
         ("presign_source", security.subject_digest(source_ip), PRESIGN_SOURCE_LIMIT_PER_MIN),
@@ -349,13 +379,11 @@ def create_presigned_upload(
             "SELECT id, role, email_verified_at, paid_credits FROM users WHERE id = %s FOR UPDATE",
             (user_id,),
         ).fetchone()
+        is_trial_only = False
         if user_row is not None and user_row["role"] != "ADMIN":
+            has_paid = int(user_row.get("paid_credits") or 0) > 0
             needs_verification = settings.email_verification_required and user_row.get("email_verified_at") is None
-            exceeds_trial_size = (
-                int(user_row.get("paid_credits") or 0) <= 0
-                and declared_bytes > settings.trial_max_upload_bytes
-            )
-            if needs_verification or exceeds_trial_size:
+            if needs_verification or not has_paid:
                 has_personal_video = connection.execute(
                     """SELECT 1 FROM model_providers
                        WHERE owner_user_id = %s AND scope = 'personal' AND category = 'video' AND enabled = true
@@ -363,15 +391,21 @@ def create_presigned_upload(
                     (user_id,),
                 ).fetchone()
                 if has_personal_video is None:
-                    connection.commit()
                     if needs_verification:
+                        connection.commit()
                         raise AppError("EMAIL_NOT_VERIFIED", "请先完成邮箱验证后再上传视频。", status=403)
-                    max_mb = max(1, settings.trial_max_upload_bytes // 1_000_000)
-                    raise InputError(
-                        "TRIAL_FILE_TOO_LARGE",
-                        f"体验额度单次上传不能超过 {max_mb} MB，请充值积分或使用自带 API Key。",
-                        413,
-                    )
+                    if not has_paid:
+                        is_trial_only = True
+                        if declared_bytes > settings.trial_max_upload_bytes:
+                            connection.commit()
+                            max_mb = max(1, settings.trial_max_upload_bytes // 1_000_000)
+                            raise InputError(
+                                "TRIAL_FILE_TOO_LARGE",
+                                f"体验额度单次上传不能超过 {max_mb} MB，请充值积分或使用自带 API Key。",
+                                413,
+                            )
+        max_pending_count = MAX_PENDING_UPLOAD_INTENTS_TRIAL if is_trial_only else MAX_PENDING_UPLOAD_INTENTS_PAID
+        max_pending_bytes = MAX_PENDING_UPLOAD_BYTES_TRIAL if is_trial_only else MAX_PENDING_UPLOAD_BYTES_PAID
         pending_row = connection.execute(
             """SELECT count(*) AS n, COALESCE(sum(declared_bytes), 0) AS total_bytes
                FROM upload_intents
@@ -380,7 +414,7 @@ def create_presigned_upload(
         ).fetchone()
         pending_count = int(pending_row["n"])
         pending_bytes = int(pending_row.get("total_bytes") or 0)
-        if pending_count >= MAX_PENDING_UPLOAD_INTENTS or pending_bytes + declared_bytes > max_pending_bytes:
+        if pending_count >= max_pending_count or pending_bytes + declared_bytes > max_pending_bytes:
             connection.commit()
             raise RateLimitError("TOO_MANY_PENDING_UPLOADS", "待完成的上传任务过多，请稍后重试。", retry_after=60)
         row = connection.execute(
@@ -447,8 +481,8 @@ def complete_presigned_upload(
             )
             expired_key = intent["storage_key"]
     if expired_key is not None:
-        if not storage.delete_object(expired_key):
-            _revert_intent_for_cleanup(intent_id, "EXPIRED")
+        if storage.delete_object(expired_key):
+            _mark_intent_object_deleted(intent_id)
         raise AppError("UPLOAD_INTENT_EXPIRED", "上传链接已过期，请重新上传。", status=410)
 
     storage_key = intent["storage_key"]
@@ -502,6 +536,7 @@ def complete_presigned_upload(
             model, model_pid = model_provider_service.validate_user_model_choice(
                 connection, user_id, user_role, "video", requested_model, requested_model_provider_id
             )
+            video_is_global = quota_service.uses_global_provider(connection, model_pid, None)
             asr_model, asr_pid = model_provider_service.validate_user_model_choice(
                 connection,
                 user_id,
@@ -510,8 +545,9 @@ def complete_presigned_upload(
                 requested_asr_model,
                 requested_asr_provider_id,
                 optional=True,
+                allow_global_default=video_is_global,
             )
-            uses_global = quota_service.uses_global_provider(connection, model_pid, asr_pid)
+            uses_global = video_is_global or quota_service.uses_global_provider(connection, None, asr_pid)
             if (
                 uses_global
                 and user_row is not None
@@ -575,8 +611,8 @@ def complete_presigned_upload(
             )
 
     if race_expired_key is not None:
-        if not storage.delete_object(race_expired_key):
-            _revert_intent_for_cleanup(intent_id, "EXPIRED")
+        if storage.delete_object(race_expired_key):
+            _mark_intent_object_deleted(intent_id)
         raise AppError("UPLOAD_INTENT_EXPIRED", "上传链接已过期，请重新上传。", status=410)
 
     return {

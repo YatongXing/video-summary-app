@@ -255,6 +255,7 @@ class _FakeAuthDB:
         self.codes: list[dict] = []
         self.sessions: list[dict] = []
         self.ledger: dict[str, dict] = {}
+        self.trial_grant_emails: set[str] = set()
         self.limits: dict[tuple[str, str], dict] = {}
         self.commits = 0
 
@@ -492,6 +493,12 @@ class _FakeAuthDB:
                         if c["id"] == cid:
                             c["consumed_at"] = datetime.now(timezone.utc)
                     return _FakeCur()
+                if s.startswith("INSERT INTO trial_grant_emails"):
+                    digest = params[0]
+                    if digest in db.trial_grant_emails:
+                        return _FakeCur(row=None)
+                    db.trial_grant_emails.add(digest)
+                    return _FakeCur(row={"email_digest": digest})
                 if s.startswith("INSERT INTO credit_ledger"):
                     uid, event_key, delta = params
                     if event_key in db.ledger:
@@ -671,9 +678,22 @@ def test_verify_email_expired_and_idempotent_trial_grant(monkeypatch):
     assert verified_again["user"]["trial_credits"] == 1
     assert len(db.ledger) == 1
 
+    # Re-registering the same email after deleting the account must NOT grant a second trial credit.
+    db.users.clear()
+    db.codes.clear()
+    db.limits.clear()
+    auth_service.register_user(_make_request(), Response(), email="g@example.com", password="StrongPassword!1")
+    new_row = next(iter(db.users.values()))
+    new_principal = _principal_from(new_row)
+    code3 = sender.sent[-1]["code"]
+    reverified = auth_service.verify_email_code(_make_request(), Response(), new_principal, code3)
+    assert reverified["user"]["email_verified"] is True
+    assert reverified["user"]["trial_credits"] == 0
+    assert len(db.ledger) == 1
+
     # Already-verified resend returns 409.
     with pytest.raises(errors.ConflictError) as exc:
-        auth_service.resend_verification_code(_make_request(), Response(), principal)
+        auth_service.resend_verification_code(_make_request(), Response(), new_principal)
     assert exc.value.code == "ALREADY_VERIFIED"
     config.reset_settings_cache()
 

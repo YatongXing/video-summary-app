@@ -55,6 +55,7 @@ class _FakeBillingDB:
         self.quota_events: list[dict] = []
         self.codes: dict = {}
         self.claims: set[tuple] = set()
+        self.claim_emails: set[tuple] = set()
         self.limits: dict[tuple[str, str], dict] = {}
         self.commits = 0
 
@@ -206,6 +207,8 @@ class _FakeBillingDB:
                 if s.startswith("SELECT id, paid_credits FROM users WHERE id = %s FOR UPDATE"):
                     row = db.users.get(params[0])
                     return _Cur(row={"id": row["id"], "paid_credits": row["paid_credits"]} if row else None)
+                if "FROM task_attempts ta" in s:
+                    return _Cur(row={"n": 0})
                 if s.startswith("SELECT id, role, email_verified_at, trial_credits, paid_credits FROM users WHERE id = %s"):
                     row = db.users.get(params[0])
                     return _Cur(row=dict(row) if row else None)
@@ -218,6 +221,9 @@ class _FakeBillingDB:
                 if s.startswith("SELECT id, email_normalized, trial_credits, paid_credits FROM users WHERE id = %s"):
                     row = db.users.get(params[0])
                     return _Cur(row=dict(row) if row else None)
+                if s.startswith("SELECT id, role, paid_credits FROM users WHERE id = %s FOR UPDATE"):
+                    row = db.users.get(params[0])
+                    return _Cur(row={"id": row["id"], "role": row["role"], "paid_credits": row["paid_credits"]} if row else None)
                 if s.startswith("SELECT id, email_normalized FROM users WHERE email_normalized = %s"):
                     for u in db.users.values():
                         if u["email_normalized"] == params[0]:
@@ -375,6 +381,12 @@ class _FakeBillingDB:
                         if c["code_hash"] == params[0]:
                             return _Cur(row=dict(c))
                     return _Cur(row=None)
+                if s.startswith("INSERT INTO redemption_claim_emails"):
+                    code_id, digest = params
+                    if (code_id, digest) in db.claim_emails:
+                        return _Cur(row=None)
+                    db.claim_emails.add((code_id, digest))
+                    return _Cur(row={"email_digest": digest})
                 if s.startswith("INSERT INTO redemption_claims"):
                     code_id, uid, _credits = params
                     if (code_id, uid) in db.claims:
@@ -558,19 +570,19 @@ class _FakeBillingDB:
 
         @contextmanager
         def _ctx():
-            snapshot = copy.deepcopy((db.users, db.tasks, db.assets, db.ledger, db.codes, db.claims, db.limits))
+            snapshot = copy.deepcopy((db.users, db.tasks, db.assets, db.ledger, db.codes, db.claims, db.claim_emails, db.limits))
             try:
                 yield _Conn()
                 db.commits += 1
             except BaseException:
-                db.users, db.tasks, db.assets, db.ledger, db.codes, db.claims, db.limits = snapshot
+                db.users, db.tasks, db.assets, db.ledger, db.codes, db.claims, db.claim_emails, db.limits = snapshot
                 raise
 
         return _ctx()
 
 
 def _stub_model_choices(monkeypatch, *, video_pid=None, asr_pid=None):
-    def _validate(_conn, _uid, _role, cat, _m, _p, optional=False):
+    def _validate(_conn, _uid, _role, cat, _m, _p, optional=False, allow_global_default=True):
         return ("gpt-test", video_pid) if cat == "video" else (None, asr_pid)
 
     monkeypatch.setattr(ingest_service.model_provider_service, "validate_user_model_choice", _validate)
@@ -1048,6 +1060,59 @@ def test_dual_balance_upgrade_trial_to_paid_and_retry_guard(monkeypatch):
     assert exc.value.code == "TRIAL_DURATION_EXCEEDED"
 
 
+def test_byok_omitted_asr_does_not_fall_back_to_global_asr(monkeypatch):
+    from app.services import model_provider_service
+
+    global_asr_pid = str(uuid4())
+    monkeypatch.setattr(
+        model_provider_service,
+        "available_models_from_connection",
+        lambda _c, _u, _r: {
+            "asr": {
+                "providers": [{"provider_id": global_asr_pid, "scope": "global", "models": ["whisper-1"]}],
+                "default": {"provider_id": global_asr_pid, "model_id": "whisper-1"},
+            }
+        },
+    )
+    # Default (allow_global_default=True) still picks global ASR
+    assert model_provider_service.validate_user_model_choice(None, uuid4(), "USER", "asr", None, None, optional=True) == (
+        "whisper-1",
+        uuid4().__class__(global_asr_pid),
+    )
+    # BYOK video path (allow_global_default=False) must NOT silently attach global ASR
+    assert model_provider_service.validate_user_model_choice(
+        None, uuid4(), "USER", "asr", None, None, optional=True, allow_global_default=False
+    ) == (None, None)
+
+
+def test_finalize_local_upload_enforces_trial_size_and_prefer_paid(monkeypatch, tmp_path):
+    db = _FakeBillingDB()
+    global_pid = db.add_provider(scope="global")
+    u_trial = db.add_user("ft@example.com", verified=True, trial_credits=1, paid_credits=0)
+    u_dual = db.add_user("fd@example.com", verified=True, trial_credits=1, paid_credits=1)
+    _stub_model_choices(monkeypatch, video_pid=global_pid)
+    monkeypatch.setenv("TRIAL_MAX_UPLOAD_BYTES", "1024")
+    config.reset_settings_cache()
+    monkeypatch.setattr(ingest_service.database, "connect", db.connect)
+    monkeypatch.setattr(ingest_service, "probe_media", lambda _p, filename=None: SimpleNamespace(container="mp4", duration_seconds=60.0, has_audio=True))
+    monkeypatch.setattr(ingest_service.storage, "upload_file", lambda *_a, **_kw: None)
+    big = tmp_path / "big.mp4"
+    big.write_bytes(b"x" * 1025)
+
+    # Trial-only user blocked before upload
+    with pytest.raises(errors.InputError) as exc:
+        ingest_service.finalize_local_upload(u_trial["id"], big, "big.mp4")
+    assert exc.value.code == "TRIAL_FILE_TOO_LARGE"
+    assert exc.value.status == 413
+
+    # Dual-balance user charges PAID instead of TRIAL
+    res = ingest_service.finalize_local_upload(u_dual["id"], big, "big.mp4")
+    assert res["billing_bucket"] == "PAID"
+    assert db.users[u_dual["id"]]["trial_credits"] == 1
+    assert db.users[u_dual["id"]]["paid_credits"] == 0
+    config.reset_settings_cache()
+
+
 # ---------------------------------------------------------------------------
 # Redemption code & admin credit tests
 # ---------------------------------------------------------------------------
@@ -1094,6 +1159,12 @@ def test_redemption_code_format_and_lifecycle(monkeypatch):
     with pytest.raises(errors.AppError) as exc:
         redemption_service.redeem_code(_make_request(), SimpleNamespace(id=u1["id"]), gen2[0]["code"])
     assert exc.value.code == "CODE_ALREADY_CLAIMED"
+
+    # Deleting user and re-registering same email cannot re-claim same multi-use code
+    u1_clone = db.add_user("u1@example.com")
+    with pytest.raises(errors.AppError) as exc_email_dup:
+        redemption_service.redeem_code(_make_request(), SimpleNamespace(id=u1_clone["id"]), gen2[0]["code"])
+    assert exc_email_dup.value.code == "CODE_ALREADY_CLAIMED"
 
     # Disable code rejects further redemption
     redemption_service.disable_code(gen2[0]["id"] if not isinstance(gen2[0]["id"], str) else next(cid for cid, c in db.codes.items() if str(cid) == gen2[0]["id"]))

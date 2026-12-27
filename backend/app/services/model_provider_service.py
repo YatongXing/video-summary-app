@@ -455,6 +455,7 @@ def validate_user_model_choice(
     provider_id: str | UUID | None = None,
     *,
     optional: bool = False,
+    allow_global_default: bool = True,
 ) -> tuple[str | None, UUID | None]:
     """Validate and resolve a user's selected (model_id, provider_id) pair against DB providers."""
     available = available_models_from_connection(connection, user_id, user_role)
@@ -479,6 +480,14 @@ def validate_user_model_choice(
         return cleaned_model, parsed_pid
 
     if cleaned_model is None:
+        if not allow_global_default:
+            personal_groups = [g for g in groups if g.get("scope") == "personal" and g.get("models")]
+            if not personal_groups:
+                if optional:
+                    return None, None
+                label = "视频处理模型" if category == "video" else "语音转写模型 (ASR)"
+                raise InputError("NO_ENABLED_MODEL", f"当前没有已启用的个人{label}，请先在「模型管理」中配置并启用。", 409)
+            return personal_groups[0]["models"][0], UUID(personal_groups[0]["provider_id"])
         default_entry = available[category]["default"]
         return default_entry["model_id"], UUID(default_entry["provider_id"])
 

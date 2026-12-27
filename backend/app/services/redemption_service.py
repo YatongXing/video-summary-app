@@ -166,7 +166,7 @@ def redeem_code(request: Request, user, raw_code: str) -> dict:
             raise RateLimitError("RATE_LIMITED", "请求过于频繁，请稍后重试。")
 
         user_row = connection.execute(
-            "SELECT id, trial_credits, paid_credits FROM users WHERE id = %s AND disabled_at IS NULL FOR UPDATE",
+            "SELECT id, email_normalized, trial_credits, paid_credits FROM users WHERE id = %s AND disabled_at IS NULL FOR UPDATE",
             (user.id,),
         ).fetchone()
         if user_row is None:
@@ -223,6 +223,24 @@ def redeem_code(request: Request, user, raw_code: str) -> dict:
                 block_seconds=settings.auth_block_seconds,
                 code="CODE_EXHAUSTED",
                 detail="兑换码已被领完。",
+                status=409,
+            )
+
+        email_digest = security.subject_digest(user_row["email_normalized"])
+        email_claimed = connection.execute(
+            """INSERT INTO redemption_claim_emails (code_id, email_digest)
+               VALUES (%s, %s)
+               ON CONFLICT (code_id, email_digest) DO NOTHING
+               RETURNING email_digest""",
+            (code_row["id"], email_digest),
+        ).fetchone()
+        if email_claimed is None:
+            _fail_redeem(
+                connection,
+                keys,
+                block_seconds=settings.auth_block_seconds,
+                code="CODE_ALREADY_CLAIMED",
+                detail="您已使用过该兑换码。",
                 status=409,
             )
 

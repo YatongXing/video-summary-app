@@ -89,7 +89,8 @@ def client_ip(request: Request) -> str:
     secret = get_settings().origin_proxy_secret
     supplied = request.headers.get("x-origin-proxy-secret", "")
     if secret and hmac.compare_digest(supplied.encode("utf-8"), secret.encode("utf-8")):
-        for header_name in ("cf-connecting-ip", "x-real-ip", "x-forwarded-for"):
+        # Prefer outer X-Real-IP / X-Forwarded-For written by edge proxy over second-hop overwritten CF-Connecting-IP.
+        for header_name in ("x-real-ip", "x-forwarded-for", "cf-connecting-ip"):
             raw = request.headers.get(header_name, "")
             if not raw:
                 continue

@@ -125,15 +125,16 @@ def run_cleanup_pass() -> int:
     now = quota_service.utcnow()
     cleaned_objects = 0
 
-    # 1. Clean expired PENDING upload intents (claim status='EXPIRED' before deleting S3 object; backoff failing IDs)
+    # 1. Clean expired PENDING and un-deleted EXPIRED/ABORTED upload_intents (crash-window safe, backoff failing IDs)
     now_mono = time.monotonic()
     skipped_ids = _backed_off_intent_ids(now_mono)
     with database.connect(bounded=True) as connection:
         if skipped_ids:
             expired_intents = connection.execute(
-                """SELECT id
+                """SELECT id, status, storage_key
                    FROM upload_intents
-                   WHERE status = 'PENDING' AND expires_at < %s
+                   WHERE ((status = 'PENDING' AND expires_at < %s)
+                          OR (status IN ('EXPIRED', 'ABORTED') AND object_deleted_at IS NULL))
                      AND NOT (id = ANY(%s::uuid[]))
                    ORDER BY expires_at ASC
                    LIMIT 50""",
@@ -141,37 +142,43 @@ def run_cleanup_pass() -> int:
             ).fetchall()
         else:
             expired_intents = connection.execute(
-                """SELECT id
+                """SELECT id, status, storage_key
                    FROM upload_intents
-                   WHERE status = 'PENDING' AND expires_at < %s
+                   WHERE (status = 'PENDING' AND expires_at < %s)
+                      OR (status IN ('EXPIRED', 'ABORTED') AND object_deleted_at IS NULL)
                    ORDER BY expires_at ASC
                    LIMIT 50""",
                 (now,),
             ).fetchall()
     for intent in expired_intents:
         iid = intent["id"]
-        with database.connect(bounded=True) as connection:
-            claimed = connection.execute(
-                """UPDATE upload_intents
-                   SET status = 'EXPIRED'
-                   WHERE id = %s AND status = 'PENDING' AND expires_at < %s
-                   RETURNING storage_key""",
-                (iid, now),
-            ).fetchone()
-        if claimed is None:
-            continue
-        ok = storage.delete_object(claimed["storage_key"])
+        delete_key: str | None = None
+        if intent["status"] == "PENDING":
+            with database.connect(bounded=True) as connection:
+                claimed = connection.execute(
+                    """UPDATE upload_intents
+                       SET status = 'EXPIRED'
+                       WHERE id = %s AND status = 'PENDING' AND expires_at < %s
+                       RETURNING storage_key""",
+                    (iid, now),
+                ).fetchone()
+            if claimed is None:
+                continue
+            delete_key = claimed["storage_key"]
+        else:
+            delete_key = intent["storage_key"]
+        ok = storage.delete_object(delete_key)
         if ok:
+            with database.connect(bounded=True) as connection:
+                connection.execute(
+                    "UPDATE upload_intents SET object_deleted_at = now() WHERE id = %s AND object_deleted_at IS NULL",
+                    (iid,),
+                )
             _clear_intent_delete_failure(iid)
             cleaned_objects += 1
         else:
             _record_intent_delete_failure(iid, time.monotonic())
-            logger.warning("Failed to delete expired upload intent %s object; reverting for retry", iid)
-            with database.connect(bounded=True) as connection:
-                connection.execute(
-                    "UPDATE upload_intents SET status = 'PENDING' WHERE id = %s AND status = 'EXPIRED'",
-                    (iid,),
-                )
+            logger.warning("Failed to delete upload intent %s object; backed off for retry", iid)
 
     # 2. Enforce media retention hours on terminal tasks (preserve task_results; lock users -> tasks -> media_assets)
     media_cutoff = now - timedelta(hours=settings.media_retention_hours)

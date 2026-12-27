@@ -25,9 +25,9 @@ x-app-env: &runtime-env
   S3_ADDRESSING_STYLE: ${S3_ADDRESSING_STYLE:-auto}
   S3_PRESIGN_EXPIRES_SECONDS: ${S3_PRESIGN_EXPIRES_SECONDS:-900}
 
-  # Upload strategy
+  # Upload strategy (keep legacy server-proxied upload disabled in prod due to CF Free 100MB body limit)
   PRESIGNED_UPLOAD_ENABLED: ${PRESIGNED_UPLOAD_ENABLED:-true}
-  LEGACY_DIRECT_UPLOAD_ENABLED: ${LEGACY_DIRECT_UPLOAD_ENABLED:-true}
+  LEGACY_DIRECT_UPLOAD_ENABLED: ${LEGACY_DIRECT_UPLOAD_ENABLED:-false}
 
   # Auth, cookies, secrets & SSRF guard
   AUTH_COOKIE_SECURE: ${AUTH_COOKIE_SECURE:-true}
