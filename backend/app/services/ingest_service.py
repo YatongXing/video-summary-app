@@ -28,8 +28,30 @@ MAX_PENDING_UPLOAD_INTENTS_PAID = 5
 MAX_PENDING_UPLOAD_BYTES_PAID = 2_000_000_000
 MAX_PENDING_UPLOAD_INTENTS_TRIAL = 2
 MAX_PENDING_UPLOAD_BYTES_TRIAL = 400_000_000
+MAX_QUEUED_TASKS_PER_USER = 10
 PRESIGN_ACTOR_LIMIT_PER_MIN = 10
 PRESIGN_SOURCE_LIMIT_PER_MIN = 20
+
+
+def _enforce_user_queued_cap(connection, user_row: dict | None) -> None:
+    if user_row is None or user_row.get("role") == "ADMIN":
+        return
+    queued_count = int(
+        connection.execute(
+            """SELECT count(*) AS n FROM tasks
+               WHERE user_id = %s
+                 AND status = 'QUEUED'
+                 AND deletion_requested_at IS NULL
+                 AND deleted_at IS NULL""",
+            (user_row["id"],),
+        ).fetchone()["n"]
+    )
+    if queued_count >= MAX_QUEUED_TASKS_PER_USER:
+        raise RateLimitError(
+            "TOO_MANY_QUEUED_TASKS",
+            f"当前排队任务已达上限（{MAX_QUEUED_TASKS_PER_USER} 个），请等待部分任务完成后再提交。",
+            retry_after=60,
+        )
 
 
 def safe_filename(value: str) -> str:
@@ -94,6 +116,7 @@ def finalize_local_upload(
         ).fetchone()
         model, model_pid, asr_model, asr_pid, uses_global = _resolve_models_and_scope(connection)
         if user_row is not None:
+            _enforce_user_queued_cap(connection, user_row)
             if (
                 uses_global
                 and user_row["role"] != "ADMIN"
@@ -122,6 +145,7 @@ def finalize_local_upload(
                 (user_id,),
             ).fetchone()
             model, model_pid, asr_model, asr_pid, uses_global = _resolve_models_and_scope(connection)
+            _enforce_user_queued_cap(connection, user_row)
             if (
                 uses_global
                 and user_row is not None
@@ -243,6 +267,7 @@ def submit_url_task(
             allow_global_default=video_is_global,
         )
         uses_global = video_is_global or quota_service.uses_global_provider(connection, None, asr_pid)
+        _enforce_user_queued_cap(connection, user_row)
         if (
             uses_global
             and user_row is not None
@@ -548,6 +573,7 @@ def complete_presigned_upload(
                 allow_global_default=video_is_global,
             )
             uses_global = video_is_global or quota_service.uses_global_provider(connection, None, asr_pid)
+            _enforce_user_queued_cap(connection, user_row)
             if (
                 uses_global
                 and user_row is not None

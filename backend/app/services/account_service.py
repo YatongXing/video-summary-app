@@ -80,15 +80,16 @@ def update_email(user: auth_service.Principal, current_password: str, new_email:
             "DELETE FROM auth_limits WHERE scope=%s AND subject_hash=%s",
             ("login_account", security.subject_digest(row["email_normalized"])),
         )
+    sent = False
     if settings.email_verification_required:
-        auth_service.issue_and_send_register_verification(
+        sent = auth_service.issue_and_send_register_verification(
             user_id=updated["id"],
             email=updated["email_normalized"],
             language=updated["language_preference"],
             enforce_cooldown=True,
         )
     response.headers["Cache-Control"] = "no-store"
-    return {"user": auth_service.user_json(updated)}
+    return {"user": auth_service.user_json(updated), "verification_email_sent": sent}
 
 
 def update_password(user: auth_service.Principal, current_password: str, new_password: str, request: Request, response: Response) -> None:
@@ -127,11 +128,14 @@ def update_preferences(
 
 
 def delete_account(user: auth_service.Principal, current_password: str, request: Request, response: Response) -> None:
+    # Phase 1 (short tx): verify password, guards, and collect S3 object keys without holding locks across HTTP.
     with database.connect() as connection:
         row = _verify_current_password(connection, request, user, current_password)
+        saved_pw_hash = row["password_hash"]
+        saved_email = row["email_normalized"]
         if row["role"] == "ADMIN":
             admins = connection.execute(
-                "SELECT id FROM users WHERE role='ADMIN' AND disabled_at IS NULL FOR UPDATE"
+                "SELECT id FROM users WHERE role='ADMIN' AND disabled_at IS NULL ORDER BY id FOR UPDATE"
             ).fetchall()
             if len(admins) <= 1:
                 raise ConflictError("LAST_ADMIN_PROTECTED", "Cannot delete the last administrator account")
@@ -153,13 +157,36 @@ def delete_account(user: auth_service.Principal, current_password: str, request:
             (user.id,),
         ).fetchall()
         keys = list(dict.fromkeys([item["storage_key"] for item in assets] + [item["storage_key"] for item in pending_intents]))
-        if keys and get_settings().s3_bucket:
-            for key in keys:
-                if not storage.delete_object(key):
-                    raise AppError("STORAGE_UNAVAILABLE", "Unable to delete stored media files", status=503)
+
+    # Phase 2 (no DB connection/locks held): delete S3 objects.
+    if keys and get_settings().s3_bucket:
+        for key in keys:
+            if not storage.delete_object(key):
+                raise AppError("STORAGE_UNAVAILABLE", "Unable to delete stored media files", status=503)
+
+    # Phase 3 (short tx): re-verify guards and delete user row.
+    with database.connect() as connection:
+        reloaded = connection.execute(
+            "SELECT id, role, password_hash FROM users WHERE id=%s AND disabled_at IS NULL FOR UPDATE",
+            (user.id,),
+        ).fetchone()
+        if reloaded is None or reloaded["password_hash"] != saved_pw_hash:
+            raise AuthError("INVALID_PASSWORD", "Current password incorrect", status=401)
+        if reloaded["role"] == "ADMIN":
+            admins = connection.execute(
+                "SELECT id FROM users WHERE role='ADMIN' AND disabled_at IS NULL ORDER BY id FOR UPDATE"
+            ).fetchall()
+            if len(admins) <= 1:
+                raise ConflictError("LAST_ADMIN_PROTECTED", "Cannot delete the last administrator account")
+        active = connection.execute(
+            "SELECT 1 FROM tasks WHERE user_id=%s AND status='PROCESSING' LIMIT 1",
+            (user.id,),
+        ).fetchone()
+        if active:
+            raise ConflictError("ACTIVE_TASKS_EXIST", "Cancel or wait for processing tasks before deleting account")
         connection.execute(
             "DELETE FROM auth_limits WHERE scope=%s AND subject_hash=%s",
-            ("login_account", security.subject_digest(row["email_normalized"])),
+            ("login_account", security.subject_digest(saved_email)),
         )
         # Foreign keys cascade to sessions, tasks, attempts, results, media_assets, model_calls, events.
         connection.execute("DELETE FROM users WHERE id=%s", (user.id,))

@@ -258,6 +258,7 @@ def run_cleanup_pass() -> int:
                JOIN tasks t ON t.id = a.task_id
                WHERE t.deletion_requested_at IS NOT NULL
                  AND a.cleanup_state <> 'DELETED'
+               ORDER BY (a.cleanup_state = 'FAILED') ASC, a.created_at ASC, a.id ASC
                LIMIT 50"""
         ).fetchall()
     for asset in assets:

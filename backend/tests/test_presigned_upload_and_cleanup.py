@@ -391,6 +391,18 @@ class _FakeUploadDB:
                     db.tasks[tid]["billing_bucket"] = b
                     db.tasks[tid]["billing_amount"] = a
                     return _Cur()
+                if s.startswith("SELECT id, role, password_hash FROM users WHERE id=%s AND disabled_at IS NULL FOR UPDATE"):
+                    u = db.users.get(params[0])
+                    if u and u["disabled_at"] is None:
+                        return _Cur(row={"id": u["id"], "role": u["role"], "password_hash": u["password_hash"]})
+                    return _Cur(row=None)
+                if s.startswith("SELECT count(*) AS n FROM tasks WHERE user_id = %s AND status = 'QUEUED'"):
+                    uid = params[0]
+                    n = sum(
+                        1 for t in db.tasks.values()
+                        if t["user_id"] == uid and t["status"] == "QUEUED" and t.get("deletion_requested_at") is None and t.get("deleted_at") is None
+                    )
+                    return _Cur(row={"n": n})
                 if s.startswith("SELECT 1 FROM tasks"):
                     return _Cur(row=None)
                 if s.startswith("SELECT * FROM tasks WHERE id=%s AND user_id=%s FOR UPDATE"):
@@ -453,6 +465,7 @@ class _FakeUploadDB:
                     db.assets[params[0]]["cleanup_state"] = "FAILED"
                     return _Cur()
                 if s.startswith("SELECT a.id, a.task_id, a.storage_key FROM media_assets a JOIN tasks t ON t.id = a.task_id WHERE t.deletion_requested_at IS NOT NULL"):
+                    assert "ORDER BY (a.cleanup_state = 'FAILED') ASC" in s
                     return _Cur(rows=[])
                 if s.startswith("UPDATE media_assets SET cleanup_state='DELETED'"):
                     now, aid = params
@@ -817,8 +830,25 @@ def test_delete_account_cleans_pending_upload_intents(monkeypatch):
         "object_deleted_at": datetime.now(timezone.utc) - timedelta(minutes=9),
     }
     deleted: list[str] = []
-    monkeypatch.setattr(account_service.database, "connect", db.connect)
-    monkeypatch.setattr(account_service.storage, "delete_object", lambda k: deleted.append(k) or True)
+    in_db = {"active": False}
+    orig_connect = db.connect
+
+    @contextmanager
+    def tracking_connect(bounded=True):
+        in_db["active"] = True
+        try:
+            with orig_connect(bounded=bounded) as conn:
+                yield conn
+        finally:
+            in_db["active"] = False
+
+    def _delete_outside_tx(k):
+        assert in_db["active"] is False, "S3 delete must NOT run while DB connection/lock is held"
+        deleted.append(k)
+        return True
+
+    monkeypatch.setattr(account_service.database, "connect", tracking_connect)
+    monkeypatch.setattr(account_service.storage, "delete_object", _delete_outside_tx)
     monkeypatch.setattr(account_service, "_verify_current_password", lambda *_a: db.users[u["id"]])
 
     principal = auth_service.Principal(

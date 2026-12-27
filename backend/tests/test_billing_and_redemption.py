@@ -470,6 +470,16 @@ class _FakeBillingDB:
                     db.tasks[tid]["billing_bucket"] = "PAID"
                     db.tasks[tid]["billing_amount"] = 1
                     return _Cur()
+                if s.startswith("SELECT count(*) AS n FROM tasks WHERE user_id = %s AND status = 'QUEUED'"):
+                    uid = params[0]
+                    n = sum(
+                        1 for t in db.tasks.values()
+                        if t["user_id"] == uid
+                        and t["status"] == "QUEUED"
+                        and t.get("deletion_requested_at") is None
+                        and t.get("deleted_at") is None
+                    )
+                    return _Cur(row={"n": n})
                 if s.startswith("SELECT user_id FROM tasks WHERE id=%s"):
                     t = db.tasks.get(params[0])
                     return _Cur(row={"user_id": t["user_id"]} if t else None)
@@ -1307,18 +1317,24 @@ def test_cli_codes_and_grant_credits(monkeypatch, capsys):
 def test_claim_next_locks_user_before_task(monkeypatch):
     events: list[str] = []
     uid = uuid4()
+    uid_skipped = uuid4()
+    tid_skipped = uuid4()
     tid = uuid4()
-    now = datetime.now(timezone.utc)
 
     class _Conn:
         def execute(self, sql: str, params=()):
             s = " ".join(sql.split())
             if s.startswith("SELECT count(*) AS n FROM tasks WHERE status='PROCESSING'"):
                 return _Cur(row={"n": 0})
-            if s.startswith("SELECT id, user_id FROM tasks WHERE status='QUEUED'"):
+            if s.startswith("SELECT t.id, t.user_id FROM tasks t JOIN users u"):
                 assert "FOR UPDATE" not in s
-                return _Cur(rows=[{"id": tid, "user_id": uid}])
-            if s.startswith("SELECT * FROM users WHERE id=%s FOR UPDATE"):
+                assert "u.disabled_at IS NULL" in s
+                assert "NOT EXISTS" in s
+                return _Cur(rows=[{"id": tid_skipped, "user_id": uid_skipped}, {"id": tid, "user_id": uid}])
+            if s.startswith("SELECT * FROM users WHERE id=%s FOR UPDATE SKIP LOCKED"):
+                if params[0] == uid_skipped:
+                    events.append("skip_user")
+                    return _Cur(row=None)
                 events.append("lock_user")
                 return _Cur(row={"id": uid, "role": "USER", "disabled_at": None})
             if "FROM tasks WHERE id=%s AND user_id=%s" in s and "FOR UPDATE SKIP LOCKED" in s:
@@ -1332,4 +1348,20 @@ def test_claim_next_locks_user_before_task(monkeypatch):
 
     monkeypatch.setattr(task_queue.database, "connect", fake_connect)
     assert task_queue.claim_next("worker-1") is None
-    assert events == ["lock_user", "lock_task_skip_locked"]
+    assert events == ["skip_user", "lock_user", "lock_task_skip_locked"]
+
+
+def test_user_queued_cap_blocks_non_admin(monkeypatch):
+    db = _FakeBillingDB()
+    global_pid = db.add_provider(scope="global")
+    u = db.add_user("cap@example.com", verified=True, trial_credits=0, paid_credits=20)
+    admin = db.add_user("capadm@example.com", role="ADMIN", verified=True)
+    for _ in range(ingest_service.MAX_QUEUED_TASKS_PER_USER):
+        db.add_task(u["id"], status="QUEUED", model_provider_id=global_pid)
+        db.add_task(admin["id"], status="QUEUED", model_provider_id=global_pid)
+    with db.connect() as conn:
+        with pytest.raises(errors.RateLimitError) as exc:
+            ingest_service._enforce_user_queued_cap(conn, u)
+        assert exc.value.code == "TOO_MANY_QUEUED_TASKS"
+        # ADMIN is exempt from per-user queued cap
+        ingest_service._enforce_user_queued_cap(conn, admin)

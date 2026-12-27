@@ -76,12 +76,22 @@ def claim_next(worker_id: str) -> dict | None:
             return None
 
         candidates = connection.execute(
-            """SELECT id, user_id FROM tasks
-               WHERE status='QUEUED'
-                 AND deletion_requested_at IS NULL
-                 AND deleted_at IS NULL
-                 AND (cooldown_until IS NULL OR cooldown_until <= %s)
-               ORDER BY submitted_at ASC, id ASC
+            """SELECT t.id, t.user_id
+               FROM tasks t
+               JOIN users u ON u.id = t.user_id
+               WHERE t.status='QUEUED'
+                 AND t.deletion_requested_at IS NULL
+                 AND t.deleted_at IS NULL
+                 AND (t.cooldown_until IS NULL OR t.cooldown_until <= %s)
+                 AND u.disabled_at IS NULL
+                 AND (
+                     u.role = 'ADMIN'
+                     OR NOT EXISTS (
+                         SELECT 1 FROM tasks p
+                         WHERE p.user_id = t.user_id AND p.status = 'PROCESSING'
+                     )
+                 )
+               ORDER BY t.submitted_at ASC, t.id ASC
                LIMIT 25""",
             (now,),
         ).fetchall()
@@ -91,8 +101,13 @@ def claim_next(worker_id: str) -> dict | None:
             user_id = row["user_id"]
             if user_id in blocked_users:
                 continue
-            # Lock users BEFORE tasks everywhere to guarantee strict global lock order and prevent AB-BA deadlocks.
-            user = task_service.lock_user(connection, user_id)
+            # Lock users BEFORE tasks with SKIP LOCKED so deleted/contended users never abort or deadlock claim_next.
+            user = connection.execute(
+                "SELECT * FROM users WHERE id=%s FOR UPDATE SKIP LOCKED",
+                (user_id,),
+            ).fetchone()
+            if user is None:
+                continue
             task = connection.execute(
                 """SELECT * FROM tasks
                    WHERE id=%s AND user_id=%s

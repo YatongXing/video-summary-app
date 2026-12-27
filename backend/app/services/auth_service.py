@@ -200,10 +200,10 @@ def _issue_verification_code(
     if enforce_cooldown:
         latest = connection.execute(
             """SELECT created_at FROM email_verification_codes
-               WHERE user_id = %s AND purpose = %s
+               WHERE user_id = %s AND email_normalized = %s AND purpose = %s
                ORDER BY created_at DESC
                LIMIT 1""",
-            (user_id, purpose),
+            (user_id, email_normalized, purpose),
         ).fetchone()
         if latest is not None and latest["created_at"] > now - timedelta(seconds=CODE_COOLDOWN_SECONDS):
             return None
@@ -490,6 +490,7 @@ def resend_verification_code(request: Request, response: Response, user: Princip
             enforce_cooldown=True,
         )
         if code is None:
+            connection.commit()
             raise RateLimitError(
                 "RATE_LIMITED",
                 "Please wait before requesting another code",

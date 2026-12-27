@@ -429,8 +429,11 @@ class _FakeAuthDB:
                             sess["revoked_at"] = datetime.now(timezone.utc)
                     return _FakeCur()
                 if s.startswith("SELECT created_at FROM email_verification_codes"):
-                    uid, purpose = params
-                    matches = [c for c in db.codes if c["user_id"] == uid and c["purpose"] == purpose]
+                    uid, email_norm, purpose = params
+                    matches = [
+                        c for c in db.codes
+                        if c["user_id"] == uid and c["email_normalized"] == email_norm and c["purpose"] == purpose
+                    ]
                     matches.sort(key=lambda c: c["created_at"], reverse=True)
                     return _FakeCur(row=dict(matches[0]) if matches else None)
                 if s.startswith("UPDATE email_verification_codes SET consumed_at = now() WHERE user_id = %s"):
@@ -726,10 +729,12 @@ def test_resend_verification_cooldown(monkeypatch):
 
     auth_service.register_user(_make_request(), Response(), email="cd@example.com", password="StrongPassword!1")
     principal = _principal_from(next(iter(db.users.values())))
+    before_commits = db.commits
     with pytest.raises(errors.RateLimitError) as exc:
         auth_service.resend_verification_code(_make_request(), Response(), principal)
     assert exc.value.status == 429
     assert exc.value.headers == {"Retry-After": "60"}
+    assert db.commits > before_commits
 
 
 def test_forgot_and_reset_password_anti_enumeration_and_session_revocation(monkeypatch):
@@ -832,6 +837,7 @@ def test_update_email_resets_verification_and_delete_account_clean(monkeypatch):
     assert res["user"]["email"] == "new@example.com"
     assert res["user"]["email_verified"] is False
     assert res["user"]["email_verified_at"] is None
+    assert res["verification_email_sent"] is True
     assert db.codes[0]["consumed_at"] is not None  # stale reset code invalidated
     assert len(sender.sent) == 1
     assert sender.sent[0]["to_email"] == "new@example.com"
