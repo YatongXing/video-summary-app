@@ -241,9 +241,18 @@ class _FakeBillingDB:
                     return _Cur(row=dict(db.users[uid]))
 
                 # credit_ledger
-                if s.startswith("SELECT id, user_id FROM credit_ledger WHERE event_key = %s"):
+                if s.startswith("SELECT id, user_id, bucket, delta FROM credit_ledger WHERE event_key = %s"):
                     row = db.ledger.get(params[0])
-                    return _Cur(row={"id": row["id"], "user_id": row["user_id"]} if row else None)
+                    return _Cur(
+                        row={
+                            "id": row["id"],
+                            "user_id": row["user_id"],
+                            "bucket": row["bucket"],
+                            "delta": row["delta"],
+                        }
+                        if row
+                        else None
+                    )
                 if s.startswith("SELECT count(*) AS n FROM credit_ledger WHERE user_id = %s"):
                     n = sum(1 for e in db.ledger.values() if e["user_id"] == params[0])
                     return _Cur(row={"n": n})
@@ -870,6 +879,12 @@ def test_redemption_code_format_and_lifecycle(monkeypatch):
     with pytest.raises(errors.ConflictError) as exc_idem:
         redemption_service.admin_grant_credits(user_id=u1["id"], bucket="PAID", delta=10, note="manual", actor_id=admin["id"], idempotency_key="k-1")
     assert exc_idem.value.code == "IDEMPOTENCY_KEY_CONFLICT"
+    with pytest.raises(errors.ConflictError) as exc_bucket:
+        redemption_service.admin_grant_credits(user_id=u2["id"], bucket="TRIAL", delta=10, note="manual", actor_id=admin["id"], idempotency_key="k-1")
+    assert exc_bucket.value.code == "IDEMPOTENCY_KEY_CONFLICT"
+    with pytest.raises(errors.ConflictError) as exc_delta:
+        redemption_service.admin_grant_credits(user_id=u2["id"], bucket="PAID", delta=99, note="manual", actor_id=admin["id"], idempotency_key="k-1")
+    assert exc_delta.value.code == "IDEMPOTENCY_KEY_CONFLICT"
     with pytest.raises(errors.ConflictError):
         redemption_service.admin_grant_credits(user_id=u2["id"], bucket="PAID", delta=-99)
 
@@ -924,3 +939,34 @@ def test_cli_codes_and_grant_credits(monkeypatch, capsys):
     assert db.users[u["id"]]["paid_credits"] == 7
     assert "already-applied" in capsys.readouterr().out
     config.reset_settings_cache()
+
+
+def test_claim_next_locks_user_before_task(monkeypatch):
+    events: list[str] = []
+    uid = uuid4()
+    tid = uuid4()
+    now = datetime.now(timezone.utc)
+
+    class _Conn:
+        def execute(self, sql: str, params=()):
+            s = " ".join(sql.split())
+            if s.startswith("SELECT count(*) AS n FROM tasks WHERE status='PROCESSING'"):
+                return _Cur(row={"n": 0})
+            if s.startswith("SELECT id, user_id FROM tasks WHERE status='QUEUED'"):
+                assert "FOR UPDATE" not in s
+                return _Cur(rows=[{"id": tid, "user_id": uid}])
+            if s.startswith("SELECT * FROM users WHERE id=%s FOR UPDATE"):
+                events.append("lock_user")
+                return _Cur(row={"id": uid, "role": "USER", "disabled_at": None})
+            if "FROM tasks WHERE id=%s AND user_id=%s" in s and "FOR UPDATE SKIP LOCKED" in s:
+                events.append("lock_task_skip_locked")
+                return _Cur(row=None)  # simulate another worker grabbed it
+            raise AssertionError(f"Unexpected SQL: {s}")
+
+    @contextmanager
+    def fake_connect(bounded=True):
+        yield _Conn()
+
+    monkeypatch.setattr(task_queue.database, "connect", fake_connect)
+    assert task_queue.claim_next("worker-1") is None
+    assert events == ["lock_user", "lock_task_skip_locked"]

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+import hmac
 import logging
 
 from fastapi import FastAPI, Request
@@ -15,6 +16,7 @@ from app.api import account, admin, auth, health, inputs, models, public, result
 from app.core import database, migrations, storage
 from app.core.config import get_settings, validate_settings
 from app.core.errors import AppError
+from app.services import cleanup_service
 
 logger = logging.getLogger(__name__)
 
@@ -38,12 +40,16 @@ async def lifespan(_app: FastAPI):
         try:
             migrations.ensure_migrated()
         except Exception as exc:
-            logger.warning("Startup migration check deferred: %s", type(exc).__name__)
+            logger.error("Startup migration failed: %s", type(exc).__name__)
     if settings.s3_endpoint_url or settings.s3_access_key:
         try:
             storage.ensure_bucket()
         except Exception as exc:
             logger.warning("Startup bucket check deferred: %s", type(exc).__name__)
+    try:
+        cleanup_service.cleanup_stale_work_dirs(settings.work_dir)
+    except Exception as exc:
+        logger.warning("Startup work dir cleanup failed: %s", type(exc).__name__)
     try:
         yield
     finally:
@@ -69,6 +75,18 @@ def create_app() -> FastAPI:
             allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
             allow_headers=["*"],
         )
+
+    @application.middleware("http")
+    async def origin_proxy_guard(request: Request, call_next):
+        secret = get_settings().origin_proxy_secret
+        if secret and not request.url.path.startswith("/health/"):
+            supplied = request.headers.get("x-origin-proxy-secret", "")
+            if not hmac.compare_digest(supplied.encode("utf-8"), secret.encode("utf-8")):
+                return JSONResponse(
+                    {"code": "ORIGIN_AUTH_REQUIRED", "detail": "Origin access denied"},
+                    status_code=403,
+                )
+        return await call_next(request)
 
     @application.middleware("http")
     async def no_store_private(request: Request, call_next):

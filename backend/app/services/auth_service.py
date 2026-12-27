@@ -352,6 +352,7 @@ def register_user(
             (email, display_name, hashed, settings.user_credit_limit, lang),
         ).fetchone()
         if row is None:
+            connection.commit()
             raise ConflictError("REGISTRATION_UNAVAILABLE", "Registration unavailable")
         csrf = issue_session(connection, row["id"], request, response)
         if settings.email_verification_required:

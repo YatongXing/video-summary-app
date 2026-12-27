@@ -60,6 +60,8 @@ def test_saas_settings_defaults_and_overrides(monkeypatch):
         "WORKER_IDLE_POLL_SECONDS",
         "MEDIA_RETENTION_HOURS",
         "AUTH_COOKIE_SECURE",
+        "ORIGIN_PROXY_SECRET",
+        "ALLOW_DIRECT_ORIGIN_IN_PROD",
     ):
         monkeypatch.delenv(var, raising=False)
     config.reset_settings_cache()
@@ -125,6 +127,8 @@ def _make_settings(monkeypatch, **overrides):
         "PRESIGNED_UPLOAD_ENABLED",
         "LEGACY_DIRECT_UPLOAD_ENABLED",
         "S3_PUBLIC_ENDPOINT_URL",
+        "ORIGIN_PROXY_SECRET",
+        "ALLOW_DIRECT_ORIGIN_IN_PROD",
     ):
         monkeypatch.delenv(var, raising=False)
     for k, v in overrides.items():
@@ -137,6 +141,7 @@ def _make_settings(monkeypatch, **overrides):
     ("env", "match"),
     [
         ({"TURNSTILE_ENABLED": "true"}, "TURNSTILE_SECRET_KEY"),
+        ({"TURNSTILE_ENABLED": "true", "TURNSTILE_SECRET_KEY": "ts-sec"}, "TURNSTILE_SITE_KEY"),
         ({"EMAIL_PROVIDER": "smtp"}, "EMAIL_PROVIDER"),
         ({"EMAIL_PROVIDER": "resend", "EMAIL_FROM": "a@example.com"}, "RESEND_API_KEY"),
         ({"EMAIL_PROVIDER": "resend", "RESEND_API_KEY": "re_secret_value"}, "EMAIL_FROM"),
@@ -157,9 +162,9 @@ def test_validate_settings_fail_closed(monkeypatch, env, match):
 @pytest.mark.parametrize(
     "env",
     [
-        {"AUTH_COOKIE_SECURE": "true", "EMAIL_VERIFICATION_REQUIRED": "true", "EMAIL_PROVIDER": "log", "ALLOW_LOG_EMAIL_IN_PROD": "true"},
-        {"AUTH_COOKIE_SECURE": "true", "EMAIL_VERIFICATION_REQUIRED": "false", "EMAIL_PROVIDER": "log"},
-        {"AUTH_COOKIE_SECURE": "true", "EMAIL_VERIFICATION_REQUIRED": "true", "EMAIL_PROVIDER": "resend", "RESEND_API_KEY": "re_k", "EMAIL_FROM": "noreply@example.com"},
+        {"AUTH_COOKIE_SECURE": "true", "EMAIL_VERIFICATION_REQUIRED": "true", "EMAIL_PROVIDER": "log", "ALLOW_LOG_EMAIL_IN_PROD": "true", "ORIGIN_PROXY_SECRET": "ops-sec"},
+        {"AUTH_COOKIE_SECURE": "true", "EMAIL_VERIFICATION_REQUIRED": "false", "EMAIL_PROVIDER": "log", "ALLOW_DIRECT_ORIGIN_IN_PROD": "true"},
+        {"AUTH_COOKIE_SECURE": "true", "EMAIL_VERIFICATION_REQUIRED": "true", "EMAIL_PROVIDER": "resend", "RESEND_API_KEY": "re_k", "EMAIL_FROM": "noreply@example.com", "ORIGIN_PROXY_SECRET": "ops-sec"},
         {"PRESIGNED_UPLOAD_ENABLED": "true", "LEGACY_DIRECT_UPLOAD_ENABLED": "false"},
         {"PRESIGNED_UPLOAD_ENABLED": "false", "LEGACY_DIRECT_UPLOAD_ENABLED": "true"},
         {"S3_PUBLIC_ENDPOINT_URL": "http://127.0.0.1:9000"},
@@ -168,6 +173,17 @@ def test_validate_settings_fail_closed(monkeypatch, env, match):
 def test_validate_settings_valid_combinations(monkeypatch, env):
     settings = _make_settings(monkeypatch, **env)
     config.validate_settings(settings)
+    config.reset_settings_cache()
+
+
+def test_validate_settings_requires_origin_proxy_secret_in_prod(monkeypatch):
+    settings = _make_settings(
+        monkeypatch,
+        AUTH_COOKIE_SECURE="true",
+        EMAIL_VERIFICATION_REQUIRED="false",
+    )
+    with pytest.raises(RuntimeError, match="ORIGIN_PROXY_SECRET"):
+        config.validate_settings(settings)
     config.reset_settings_cache()
 
 

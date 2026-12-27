@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter, HTTPException
 
-from app.core import database, storage
+from app.core import database, migrations, storage
 
 router = APIRouter(prefix="/health")
 
@@ -16,6 +16,6 @@ def live() -> dict[str, str]:
 
 @router.get("/ready")
 def ready() -> dict[str, str]:
-    if not database.database_ready() or not storage.object_store_ready():
+    if not database.database_ready() or not migrations.migrations_ready() or not storage.object_store_ready():
         raise HTTPException(status_code=503, detail="dependencies unavailable")
     return {"status": "ready"}

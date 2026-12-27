@@ -26,6 +26,7 @@ from app.ai.result_contract import OutputError
 from app.ai.visual_batch import summarize_visual
 from app.core import storage
 from app.core.config import get_settings
+from app.core.errors import InputError
 from app.media.exec import PreprocessError
 from app.media.pipeline import PreparedAudio, prepare_audio_only, prepare_media
 from app.media.probe import probe_media
@@ -244,9 +245,24 @@ def _prepare_evidence(context, adapter, task: dict, original_asset: dict | None,
             max_bytes=settings.media_max_bytes,
             checkpoint=lambda: _check(context),
         )
-        media_info = probe_media(media_path)
+        media_info = probe_media(media_path, filename=task.get("display_filename"))
         duration = media_info.duration_seconds
         has_audio = media_info.has_audio
+        effective_combine_visual = bool(task.get("combine_visual")) or not has_audio
+        if not has_audio and evidence_mode != FULL_MEDIA:
+            evidence_mode = FULL_MEDIA
+
+        def _persist_local_probe(conn, t):
+            conn.execute(
+                "UPDATE tasks SET duration_seconds=%s, combine_visual=%s, evidence_mode=%s WHERE id=%s",
+                (duration, effective_combine_visual, evidence_mode, t["id"]),
+            )
+            conn.execute(
+                "UPDATE media_assets SET has_audio=%s WHERE task_id=%s AND storage_key=%s",
+                (has_audio, t["id"], original_asset["storage_key"]),
+            )
+
+        context.fenced_write(_persist_local_probe)
 
     if duration is None or duration <= 0:
         raise AdapterError("input")
@@ -460,6 +476,10 @@ def execute_task(context, adapter) -> dict:
     except ProcessingCancelled:
         raise
     except AlreadyAnalyzed:
+        raise
+    except InputError as error:
+        logger.warning("Task %s failed media validation: code=%s", context.id, error.code)
+        context.fail("USER_INPUT", error.code)
         raise
     except SourceError as error:
         category = "EXTERNAL_TIMEOUT" if error.status == 504 else "EXTERNAL_UNAVAILABLE" if error.status >= 500 else "USER_INPUT"

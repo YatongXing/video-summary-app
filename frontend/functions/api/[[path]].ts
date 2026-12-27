@@ -6,6 +6,7 @@
 
 interface PagesEnv {
   BACKEND_ORIGIN?: string;
+  ORIGIN_PROXY_SECRET?: string;
 }
 
 interface PagesFunctionContext {
@@ -142,12 +143,13 @@ function collectConnectionTokens(headers: Headers): Set<string> {
   return tokens;
 }
 
-function buildUpstreamHeaders(request: Request, incomingUrl: URL): Headers {
+function buildUpstreamHeaders(request: Request, incomingUrl: URL, originProxySecret?: string): Headers {
   const headers = new Headers();
   const dynamicHopByHop = collectConnectionTokens(request.headers);
 
   request.headers.forEach((value, key) => {
     const lower = key.toLowerCase();
+    if (lower === "x-origin-proxy-secret") return;
     if (HOP_BY_HOP_HEADERS.has(lower) || dynamicHopByHop.has(lower)) return;
     headers.append(key, value);
   });
@@ -163,10 +165,31 @@ function buildUpstreamHeaders(request: Request, incomingUrl: URL): Headers {
     headers.set("X-Forwarded-For", clientIp);
   }
 
+  headers.delete("X-Origin-Proxy-Secret");
+  const trimmedSecret = originProxySecret?.trim();
+  if (trimmedSecret) {
+    headers.set("X-Origin-Proxy-Secret", trimmedSecret);
+  }
+
   return headers;
 }
 
-function buildResponseHeaders(upstreamHeaders: Headers): Headers {
+const NULL_BODY_STATUSES = new Set([204, 205, 304]);
+
+function rewriteLocationHeader(location: string, allowedOrigin: URL, incomingUrl: URL): string {
+  try {
+    const parsed = new URL(location, allowedOrigin.origin);
+    if (parsed.origin === allowedOrigin.origin) {
+      const prefix = parsed.pathname === "/" ? "/api" : `/api${parsed.pathname}`;
+      return `${incomingUrl.origin}${prefix}${parsed.search}${parsed.hash}`;
+    }
+  } catch {
+    // Keep non-URL values untouched.
+  }
+  return location;
+}
+
+function buildResponseHeaders(upstreamHeaders: Headers, status: number, allowedOrigin: URL, incomingUrl: URL): Headers {
   const headers = new Headers();
   const dynamicHopByHop = collectConnectionTokens(upstreamHeaders);
 
@@ -174,6 +197,10 @@ function buildResponseHeaders(upstreamHeaders: Headers): Headers {
     const lower = key.toLowerCase();
     if (lower === "set-cookie") return;
     if (RESPONSE_HOP_BY_HOP_HEADERS.has(lower) || dynamicHopByHop.has(lower)) return;
+    if (lower === "location" && status >= 300 && status < 400) {
+      headers.set("location", rewriteLocationHeader(value, allowedOrigin, incomingUrl));
+      return;
+    }
     headers.append(key, value);
   });
 
@@ -208,7 +235,7 @@ export async function onRequest(context: PagesFunctionContext): Promise<Response
   const incomingUrl = new URL(request.url);
   const method = request.method.toUpperCase();
   const hasBody = method !== "GET" && method !== "HEAD";
-  const upstreamHeaders = buildUpstreamHeaders(request, incomingUrl);
+  const upstreamHeaders = buildUpstreamHeaders(request, incomingUrl, env.ORIGIN_PROXY_SECRET);
 
   const init: RequestInit & { duplex?: "half" } = {
     method,
@@ -228,8 +255,9 @@ export async function onRequest(context: PagesFunctionContext): Promise<Response
     return jsonError(502, "BAD_GATEWAY", "Upstream backend is unavailable.");
   }
 
-  const responseHeaders = buildResponseHeaders(upstreamResponse.headers);
-  return new Response(upstreamResponse.body, {
+  const responseHeaders = buildResponseHeaders(upstreamResponse.headers, upstreamResponse.status, allowedOrigin, incomingUrl);
+  const responseBody = NULL_BODY_STATUSES.has(upstreamResponse.status) ? null : upstreamResponse.body;
+  return new Response(responseBody, {
     status: upstreamResponse.status,
     statusText: upstreamResponse.statusText,
     headers: responseHeaders,

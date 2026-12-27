@@ -77,15 +77,24 @@ def _build_public_client():
     )
 
 
-def generate_presigned_put_url(key: str, *, content_type: str, expires_seconds: int) -> str:
+def generate_presigned_put_url(
+    key: str,
+    *,
+    content_type: str,
+    expires_seconds: int,
+    content_length: int | None = None,
+) -> str:
     safe_key = _validate_object_key(key)
+    params: dict = {
+        "Bucket": bucket(),
+        "Key": safe_key,
+        "ContentType": content_type,
+    }
+    if content_length is not None and content_length > 0:
+        params["ContentLength"] = int(content_length)
     return _build_public_client().generate_presigned_url(
         "put_object",
-        Params={
-            "Bucket": bucket(),
-            "Key": safe_key,
-            "ContentType": content_type,
-        },
+        Params=params,
         ExpiresIn=expires_seconds,
     )
 

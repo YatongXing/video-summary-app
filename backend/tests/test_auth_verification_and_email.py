@@ -576,6 +576,18 @@ def test_register_sends_hashed_code_and_survives_email_failure(monkeypatch):
     )
     assert result2["verification_email_sent"] is False
     assert result2["user"]["email"] == "new2@example.com"
+
+    # Duplicate email registration MUST commit rate-limit failure before raising 409.
+    before_commits = db.commits
+    with pytest.raises(errors.ConflictError) as exc:
+        auth_service.register_user(
+            _make_request(host="127.0.0.2"),
+            Response(),
+            email="new2@example.com",
+            password="StrongPassword!1",
+        )
+    assert exc.value.code == "REGISTRATION_UNAVAILABLE"
+    assert db.commits > before_commits
     config.reset_settings_cache()
 
 

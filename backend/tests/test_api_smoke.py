@@ -4,6 +4,7 @@ import logging
 
 from fastapi.testclient import TestClient
 
+from app.core import config
 from app.main import _configure_logging, create_app
 
 
@@ -58,3 +59,20 @@ def test_configure_logging_sets_info_without_duplicate_handlers():
     finally:
         app_logger.setLevel(prev_level)
         app_logger.handlers[:] = prev_handlers
+
+
+def test_origin_proxy_secret_middleware_and_health_bypass(monkeypatch):
+    monkeypatch.setenv("ORIGIN_PROXY_SECRET", "top-secret-proxy-value")
+    config.reset_settings_cache()
+    try:
+        client = TestClient(create_app())
+        assert client.get("/health/live").status_code == 200
+        denied = client.get("/config/public")
+        assert denied.status_code == 403
+        assert denied.json()["code"] == "ORIGIN_AUTH_REQUIRED"
+        wrong = client.get("/config/public", headers={"X-Origin-Proxy-Secret": "wrong"})
+        assert wrong.status_code == 403
+        allowed = client.get("/config/public", headers={"X-Origin-Proxy-Secret": "top-secret-proxy-value"})
+        assert allowed.status_code == 200
+    finally:
+        config.reset_settings_cache()

@@ -82,8 +82,7 @@ def claim_next(worker_id: str) -> dict | None:
                  AND deleted_at IS NULL
                  AND (cooldown_until IS NULL OR cooldown_until <= %s)
                ORDER BY submitted_at ASC, id ASC
-               LIMIT 25
-               FOR UPDATE SKIP LOCKED""",
+               LIMIT 25""",
             (now,),
         ).fetchall()
 
@@ -92,9 +91,19 @@ def claim_next(worker_id: str) -> dict | None:
             user_id = row["user_id"]
             if user_id in blocked_users:
                 continue
+            # Lock users BEFORE tasks everywhere to guarantee strict global lock order and prevent AB-BA deadlocks.
             user = task_service.lock_user(connection, user_id)
-            task = connection.execute("SELECT * FROM tasks WHERE id=%s FOR UPDATE", (row["id"],)).fetchone()
-            if task["status"] != "QUEUED" or task["deletion_requested_at"] is not None or task["deleted_at"] is not None:
+            task = connection.execute(
+                """SELECT * FROM tasks
+                   WHERE id=%s AND user_id=%s
+                     AND status='QUEUED'
+                     AND deletion_requested_at IS NULL
+                     AND deleted_at IS NULL
+                     AND (cooldown_until IS NULL OR cooldown_until <= %s)
+                   FOR UPDATE SKIP LOCKED""",
+                (row["id"], user_id, now),
+            ).fetchone()
+            if task is None:
                 continue
             reason = _block_reason(connection, user, task, now)
             if reason is not None:

@@ -131,6 +131,8 @@ class Settings:
     s3_presign_expires_seconds: int
     worker_idle_poll_seconds: float
     media_retention_hours: int
+    origin_proxy_secret: str
+    allow_direct_origin_in_prod: bool
 
 
 def load_settings() -> Settings:
@@ -216,14 +218,16 @@ def load_settings() -> Settings:
         s3_presign_expires_seconds=_int_env("S3_PRESIGN_EXPIRES_SECONDS", 900, minimum=60),
         worker_idle_poll_seconds=_float_env("WORKER_IDLE_POLL_SECONDS", 2.5, minimum=0.5),
         media_retention_hours=_int_env("MEDIA_RETENTION_HOURS", 24, minimum=1),
+        origin_proxy_secret=os.getenv("ORIGIN_PROXY_SECRET", "").strip(),
+        allow_direct_origin_in_prod=_bool_env("ALLOW_DIRECT_ORIGIN_IN_PROD", False),
     )
 
 
 def validate_settings(settings: Settings | None = None) -> None:
     """Fail-closed startup validation for SaaS security and upload settings."""
     cfg = get_settings() if settings is None else settings
-    if cfg.turnstile_enabled and not cfg.turnstile_secret_key:
-        raise ValueError("TURNSTILE_SECRET_KEY is required when TURNSTILE_ENABLED is true")
+    if cfg.turnstile_enabled and (not cfg.turnstile_secret_key or not cfg.turnstile_site_key):
+        raise ValueError("TURNSTILE_SECRET_KEY and TURNSTILE_SITE_KEY are required when TURNSTILE_ENABLED is true")
     if cfg.email_provider not in ("log", "resend"):
         raise ValueError("EMAIL_PROVIDER must be 'log' or 'resend'")
     if cfg.email_provider == "resend" and (not cfg.resend_api_key or not cfg.email_from):
@@ -244,6 +248,10 @@ def validate_settings(settings: Settings | None = None) -> None:
         parsed_s3 = urlparse(cfg.s3_public_endpoint_url)
         if parsed_s3.scheme not in ("http", "https") or not parsed_s3.netloc:
             raise ValueError("S3_PUBLIC_ENDPOINT_URL must be a valid http:// or https:// URL")
+    if cfg.auth_cookie_secure and not cfg.origin_proxy_secret and not cfg.allow_direct_origin_in_prod:
+        raise RuntimeError(
+            "ORIGIN_PROXY_SECRET is required when AUTH_COOKIE_SECURE=true (or set ALLOW_DIRECT_ORIGIN_IN_PROD=true)"
+        )
 
 
 @lru_cache(maxsize=1)

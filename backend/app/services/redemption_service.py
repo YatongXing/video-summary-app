@@ -409,17 +409,21 @@ def admin_grant_credits(
             raise NotFoundError("ACCOUNT_NOT_FOUND", "账户不存在。")
 
         existing = connection.execute(
-            "SELECT id, user_id FROM credit_ledger WHERE event_key = %s",
+            "SELECT id, user_id, bucket, delta FROM credit_ledger WHERE event_key = %s",
             (event_key,),
         ).fetchone()
         if existing is not None:
-            if str(existing["user_id"]) != str(user_id):
-                raise ConflictError("IDEMPOTENCY_KEY_CONFLICT", "幂等键已被其他账户使用。")
+            if (
+                str(existing["user_id"]) != str(user_id)
+                or existing["bucket"] != norm_bucket
+                or int(existing["delta"]) != delta
+            ):
+                raise ConflictError("IDEMPOTENCY_KEY_CONFLICT", "幂等键已用于其他账户或不同参数的积分操作。")
             return {
                 "user_id": str(user_row["id"]),
                 "email": user_row["email_normalized"],
-                "bucket": norm_bucket,
-                "delta": delta,
+                "bucket": existing["bucket"],
+                "delta": int(existing["delta"]),
                 "trial_credits": int(user_row["trial_credits"]),
                 "paid_credits": int(user_row["paid_credits"]),
                 "event_key": event_key,

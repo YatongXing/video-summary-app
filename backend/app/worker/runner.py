@@ -171,6 +171,10 @@ def main() -> int:
     migrations.ensure_migrated()
     storage.ensure_bucket()
     settings.work_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        cleanup_service.cleanup_stale_work_dirs(settings.work_dir)
+    except Exception as exc:
+        logger.warning("Startup work dir cleanup failed: %s", type(exc).__name__)
 
     stop_event = threading.Event()
 

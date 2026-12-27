@@ -57,6 +57,26 @@ def run_migrations(connection: psycopg.Connection, *, directory: Path = MIGRATIO
     return newly_applied
 
 
+def migrations_ready(dsn: str | None = None, *, directory: Path = MIGRATIONS_DIR) -> bool:
+    """Return True iff every SQL migration file is recorded in schema_migrations with matching SHA-256."""
+    settings = get_settings()
+    target = settings.database_url if dsn is None else dsn
+    if not target:
+        return False
+    files = _migration_files(directory)
+    expected = {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in files}
+    try:
+        with psycopg.connect(target, connect_timeout=3) as connection:
+            rows = connection.execute("SELECT version, sha256 FROM schema_migrations").fetchall()
+        applied = {
+            (row["version"] if isinstance(row, dict) else row[0]): (row["sha256"] if isinstance(row, dict) else row[1])
+            for row in rows
+        }
+        return all(applied.get(name) == checksum for name, checksum in expected.items())
+    except Exception:
+        return False
+
+
 def ensure_migrated(dsn: str | None = None) -> list[str]:
     settings = get_settings()
     target = settings.database_url if dsn is None else dsn

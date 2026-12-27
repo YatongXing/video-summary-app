@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from datetime import timedelta
 import logging
+from pathlib import Path
+import shutil
+import time
 from uuid import UUID
 
 from app.core import database, storage
@@ -12,6 +15,31 @@ from app.core.errors import NotFoundError
 from app.services import quota_service, task_service
 
 logger = logging.getLogger(__name__)
+_TEMP_WORK_PREFIXES = ("upload-", "task-", "complete-")
+
+
+def cleanup_stale_work_dirs(work_dir: Path, *, max_age_seconds: int = 3600) -> int:
+    """Remove orphaned upload-*/task-*/complete-* temp directories strictly inside work_dir."""
+    root = work_dir.resolve()
+    if not root.is_dir():
+        return 0
+    cutoff = time.time() - max_age_seconds
+    removed = 0
+    for child in root.iterdir():
+        if child.is_symlink() or not child.is_dir():
+            continue
+        if not child.name.startswith(_TEMP_WORK_PREFIXES):
+            continue
+        try:
+            if child.resolve().parent != root:
+                continue
+            if child.stat().st_mtime > cutoff:
+                continue
+            shutil.rmtree(child, ignore_errors=True)
+            removed += 1
+        except OSError:
+            continue
+    return removed
 
 
 def request_delete(task_id: UUID, user_id: UUID) -> dict:
@@ -70,6 +98,7 @@ def run_cleanup_pass() -> int:
             """SELECT id
                FROM upload_intents
                WHERE status = 'PENDING' AND expires_at < %s
+               ORDER BY expires_at ASC
                LIMIT 50""",
             (now,),
         ).fetchall()
@@ -95,7 +124,7 @@ def run_cleanup_pass() -> int:
                     (intent["id"],),
                 )
 
-    # 2. Enforce media retention hours on terminal tasks (preserve task_results; retry FAILED cleanups)
+    # 2. Enforce media retention hours on terminal tasks (preserve task_results; retry FAILED without starving REGISTERED)
     media_cutoff = now - timedelta(hours=settings.media_retention_hours)
     with database.connect(bounded=True) as connection:
         stale_media = connection.execute(
@@ -106,6 +135,7 @@ def run_cleanup_pass() -> int:
                  AND t.deletion_requested_at IS NULL
                  AND t.status IN ('SUCCEEDED', 'FAILED', 'CANCELLED')
                  AND COALESCE(t.finished_at, t.created_at) <= %s
+               ORDER BY (a.cleanup_state = 'FAILED') ASC, COALESCE(t.finished_at, t.created_at) ASC, a.id ASC
                LIMIT 50""",
             (media_cutoff,),
         ).fetchall()
@@ -175,5 +205,44 @@ def run_cleanup_pass() -> int:
         connection.execute(
             "DELETE FROM tasks WHERE deleted_at IS NOT NULL AND deleted_at <= %s",
             (retention_cutoff,),
+        )
+        # 5. Batched TTL cleanup for ephemeral auth and upload tables
+        ttl_7d = now - timedelta(days=7)
+        ttl_1d = now - timedelta(days=1)
+        connection.execute(
+            """DELETE FROM email_verification_codes
+               WHERE id IN (
+                   SELECT id FROM email_verification_codes
+                   WHERE COALESCE(consumed_at, expires_at) <= %s
+                   LIMIT 500
+               )""",
+            (ttl_7d,),
+        )
+        connection.execute(
+            """DELETE FROM sessions
+               WHERE id IN (
+                   SELECT id FROM sessions
+                   WHERE (revoked_at IS NOT NULL AND revoked_at <= %s) OR expires_at <= %s
+                   LIMIT 500
+               )""",
+            (ttl_7d, ttl_7d),
+        )
+        connection.execute(
+            """DELETE FROM auth_limits
+               WHERE (scope, subject_hash) IN (
+                   SELECT scope, subject_hash FROM auth_limits
+                   WHERE (blocked_until IS NULL OR blocked_until <= %s) AND window_started_at <= %s
+                   LIMIT 500
+               )""",
+            (now, ttl_1d),
+        )
+        connection.execute(
+            """DELETE FROM upload_intents
+               WHERE id IN (
+                   SELECT id FROM upload_intents
+                   WHERE status IN ('COMPLETED', 'EXPIRED', 'ABORTED') AND created_at <= %s
+                   LIMIT 500
+               )""",
+            (ttl_7d,),
         )
     return cleaned_objects

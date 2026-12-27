@@ -57,15 +57,18 @@ class CompleteUploadRequest(BaseModel):
 @router.post("/local/presign", status_code=201)
 def presign_local_upload(
     data: PresignUploadRequest,
+    request: Request,
     user: auth_service.Principal = Depends(auth_service.mutation_user),
 ):
     if data.rights_confirmed is not True:
         raise InputError("RIGHTS_REQUIRED", "请先确认拥有上传和处理授权。", 400)
+    source_ip = request.client.host if request.client else "unknown"
     return ingest_service.create_presigned_upload(
         user.id,
         filename=data.filename,
         declared_bytes=data.declared_bytes,
         content_type=data.content_type,
+        source_ip=source_ip,
     )
 
 
