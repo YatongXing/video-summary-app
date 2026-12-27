@@ -1,6 +1,8 @@
 import type { ModelProvider, ProviderProtocol } from '../../types/models'
 
-export type InlineFeedback = { type: 'success' | 'error'; text: string }
+export type InlineFeedback = { type: 'success' | 'warning' | 'error'; text: string }
+
+export type ModelSaveStatus = 'idle' | 'saving' | 'saved'
 
 export type DraftForm = {
   name: string
