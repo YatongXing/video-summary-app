@@ -42,6 +42,7 @@ def create_app() -> FastAPI:
     settings = get_settings()
     application = FastAPI(
         title="Video Summary App",
+        version="2.2.0",
         docs_url=None,
         redoc_url=None,
         lifespan=lifespan,

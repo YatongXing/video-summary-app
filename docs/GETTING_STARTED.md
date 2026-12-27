@@ -74,8 +74,19 @@ docker compose exec api python -m app.cli demote-admin user@example.com
 
 | 现象 | 排查要点 |
 | --- | --- |
-| 从旧版本升级 | 本次重构已将迁移整合为干净基线 `001_initial_schema.sql`（不兼容旧版卷），请执行 `docker compose down -v` 全新初始化。 |
+| 从旧版本升级 | `v2.2.0` 起已将数据库迁移整合为单一基线 `001_initial_schema.sql`（不兼容 `v2.1.x` 及更早版本的数据库卷），请执行 `docker compose down -v` 全新初始化。 |
 | 导入提示 `NO_ENABLED_MODEL` | 当前用户没有已启用的视频处理模型，请进入「模型管理」新增并测试连通。 |
 | 任务提示 `ASR_PROVIDER_REQUIRED` | 视频无字幕且未开启「结合画面」，需要启用一个 ASR 供应商，或勾选「结合画面」。 |
 | YouTube 导入受限 | 检查 `YOUTUBE_PROXY`（Docker 内使用 `host.docker.internal`）、`pot-provider` 日志与可选 `YOUTUBE_COOKIES_FILE`。 |
 | 端口 `8080` 被占用 | 在 `.env` 修改 `APP_PORT=18081` 后重新 `docker compose up -d`。 |
+
+---
+
+## 5. 生产部署检查清单
+
+面向公网部署时，请在 `.env` 中核对以下关键配置：
+
+- `AUTH_COOKIE_SECURE=true`：强制通过 HTTPS 下发会话 Cookie（需前置 TLS 反向代理）。
+- `AUTH_ALLOWED_ORIGINS=https://your-domain.example`：仅允许实际前端访问域名（逗号分隔）。
+- `MODEL_SECRET_ENCRYPTION_KEY=<随机高熵密钥>`：生产模式下必填，用于 Fernet 加密模型供应商 API Key。
+- **外部 PostgreSQL 与 S3 存储**：替换 `VSA_DB_*`（或 `DATABASE_URL`）及 `S3_ENDPOINT_URL`、`S3_BUCKET`、`S3_ACCESS_KEY`、`S3_SECRET_KEY`、`S3_REGION`、`S3_ADDRESSING_STYLE` 为托管实例与独立强凭据。

@@ -2,9 +2,11 @@
 
 支持多格式本地视频上传（`MP4` / `MOV` / `MKV` / `WebM` / `AVI` / `FLV` / `TS` / `M4V`）及可扩展的远程链接异步导入（内置 **Bilibili** 与 **YouTube**），由无状态 FastAPI API + 并发 PostgreSQL Worker 生成结构化单语纯 Markdown 笔记。
 
+> **文档导航**：[依赖安装与自检](docs/DEPENDENCIES.md) · [从这里开始（完整部署与运维指南）](docs/GETTING_STARTED.md)
+
 ## 架构亮点
 
-- **无状态精简部署**：包含 `db`（PostgreSQL 17）、`object-store`（任意 S3 兼容存储，默认 RustFS）、`api`（FastAPI）、`pot-provider`（YouTube BotGuard PO Token sidecar）、`worker`（多槽并发 + 内置 Deno 运行时）、`web`（`nginxinc/nginx-unprivileged:alpine` 静态托管 + 流式反代）6 个服务，共享单一容器网络，API 与 Worker 间零共享磁盘卷。
+- **无状态精简部署**：包含 `db`（PostgreSQL 17）、`object-store`（任意 S3 兼容存储，默认 RustFS）、`api`（FastAPI）、`pot-provider`（YouTube BotGuard PO Token sidecar）、`worker`（多槽并发 + 内置 Deno 运行时）、`web`（`nginxinc/nginx-unprivileged:1.27-alpine` 静态托管 + 流式反代）6 个服务，共享单一容器网络，API 与 Worker 间零共享磁盘卷。
 - **零内置硬编码模型管理**：所有视频处理与 ASR 模型供应商均在前端「模型管理」页面动态配置并测试连通后启用。支持**全局共享**（管理员维护，普通用户可按需启停）与**个人私有**（用户间完全隔离，API Key 使用 `cryptography` Fernet 加密存储）两种作用域。
 - **统一音画处理管线**：
   - 本地与远程视频默认优先使用字幕或语音转写，勾选「结合画面」后统一走 2×2 带时间戳拼图 + 自适应分批管线（受 `VISUAL_MAX_SAMPLES` 与 `VISUAL_MAX_BATCHES` 上限保护）。
@@ -53,6 +55,10 @@ docker compose exec api python -m app.cli promote-admin user@example.com
 docker compose exec api python -m app.cli demote-admin user@example.com
 docker compose exec api python -m app.cli list-admins
 ```
+
+## 升级说明
+
+`v2.2.0` 起已将数据库迁移整合为单一基线 `001_initial_schema.sql`（不兼容 `v2.1.x` 及更早版本的数据库卷），请执行 `docker compose down -v && docker compose up -d --build` 全新初始化，并按上文 CLI 命令重新提权管理员与配置模型供应商。完整部署与生产检查清单见 [从这里开始](docs/GETTING_STARTED.md)。
 
 ## 扩展新视频平台
 
