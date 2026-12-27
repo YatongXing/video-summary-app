@@ -35,9 +35,9 @@ def _verify_current_password(connection, request: Request, user: auth_service.Pr
 def update_username(user: auth_service.Principal, username: str, response: Response) -> dict:
     with database.connect() as connection:
         row = connection.execute(
-            """UPDATE users SET username=%s, updated_at=now()
-               WHERE id=%s AND disabled_at IS NULL
-               RETURNING id, email_normalized, username, role, theme_preference, language_preference""",
+            f"""UPDATE users SET username=%s, updated_at=now()
+                WHERE id=%s AND disabled_at IS NULL
+                RETURNING {auth_service.USER_SELECT_COLS}""",
             (username, user.id),
         ).fetchone()
     if row is None:
@@ -55,16 +55,26 @@ def update_email(user: auth_service.Principal, current_password: str, new_email:
         try:
             with connection.transaction():
                 updated = connection.execute(
-                    """UPDATE users SET email_normalized=%s, updated_at=now()
-                       WHERE id=%s AND disabled_at IS NULL
-                       RETURNING id, email_normalized, username, role, theme_preference, language_preference""",
+                    f"""UPDATE users SET email_normalized=%s, email_verified_at=NULL, updated_at=now()
+                        WHERE id=%s AND disabled_at IS NULL
+                        RETURNING {auth_service.USER_SELECT_COLS}""",
                     (new_email, user.id),
                 ).fetchone()
+                connection.execute(
+                    "UPDATE email_verification_codes SET consumed_at=now() WHERE user_id=%s AND consumed_at IS NULL",
+                    (user.id,),
+                )
         except psycopg.errors.UniqueViolation:
             raise ConflictError("EMAIL_IN_USE", "Email already in use") from None
         connection.execute(
             "DELETE FROM auth_limits WHERE scope=%s AND subject_hash=%s",
             ("login_account", security.subject_digest(row["email_normalized"])),
+        )
+    if get_settings().email_verification_required:
+        auth_service.issue_and_send_register_verification(
+            user_id=updated["id"],
+            email=updated["email_normalized"],
+            language=updated["language_preference"],
         )
     response.headers["Cache-Control"] = "no-store"
     return {"user": auth_service.user_json(updated)}
@@ -91,12 +101,12 @@ def update_preferences(
 ) -> dict:
     with database.connect() as connection:
         row = connection.execute(
-            """UPDATE users
-               SET theme_preference = COALESCE(%s, theme_preference),
-                   language_preference = COALESCE(%s, language_preference),
-                   updated_at = now()
-               WHERE id=%s AND disabled_at IS NULL
-               RETURNING id, email_normalized, username, role, theme_preference, language_preference""",
+            f"""UPDATE users
+                SET theme_preference = COALESCE(%s, theme_preference),
+                    language_preference = COALESCE(%s, language_preference),
+                    updated_at = now()
+                WHERE id=%s AND disabled_at IS NULL
+                RETURNING {auth_service.USER_SELECT_COLS}""",
             (theme_preference, language_preference, user.id),
         ).fetchone()
     if row is None:
@@ -135,7 +145,5 @@ def delete_account(user: auth_service.Principal, current_password: str, request:
         )
         # Foreign keys cascade to sessions, tasks, attempts, results, media_assets, model_calls, events.
         connection.execute("DELETE FROM users WHERE id=%s", (user.id,))
-        remaining_sessions = auth_service.load_valid_account_sessions(connection, auth_service.parse_account_tokens(request))
     response.delete_cookie(auth_service.COOKIE_NAME, path="/")
-    auth_service.set_accounts_cookie(response, [token for token, _ in remaining_sessions])
     response.headers["Cache-Control"] = "no-store"

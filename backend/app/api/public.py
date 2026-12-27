@@ -30,4 +30,11 @@ def public_config(response: Response):
         "youtube_import_enabled": any(p["id"] == "youtube" for p in platforms),
         "supported_extensions": list(SUPPORTED_EXTENSIONS),
         "max_upload_bytes": settings.media_max_bytes,
+        "turnstile_enabled": settings.turnstile_enabled,
+        "turnstile_site_key": settings.turnstile_site_key if settings.turnstile_enabled else "",
+        "email_verification_required": settings.email_verification_required,
+        "trial_credits_on_verify": settings.trial_credits_on_verify,
+        "trial_max_duration_seconds": settings.trial_max_duration_seconds,
+        "presigned_upload_enabled": settings.presigned_upload_enabled,
+        "legacy_direct_upload_enabled": settings.legacy_direct_upload_enabled,
     }
