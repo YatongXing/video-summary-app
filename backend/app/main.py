@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 import hmac
 import logging
+import time
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -37,10 +38,19 @@ async def lifespan(_app: FastAPI):
     settings = get_settings()
     validate_settings(settings)
     if settings.database_url:
-        try:
-            migrations.ensure_migrated()
-        except Exception as exc:
-            logger.error("Startup migration failed: %s", type(exc).__name__)
+        last_exc: Exception | None = None
+        for attempt, delay in enumerate((1.0, 2.0, 0.0), start=1):
+            try:
+                migrations.ensure_migrated()
+                last_exc = None
+                break
+            except Exception as exc:
+                last_exc = exc
+                logger.error("Startup migration attempt %d/3 failed: %s", attempt, type(exc).__name__)
+                if delay > 0:
+                    time.sleep(delay)
+        if last_exc is not None:
+            raise last_exc
     if settings.s3_endpoint_url or settings.s3_access_key:
         try:
             storage.ensure_bucket()

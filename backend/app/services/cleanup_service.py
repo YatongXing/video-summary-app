@@ -20,11 +20,13 @@ _TEMP_WORK_PREFIXES = ("upload-", "task-", "complete-")
 _INTENT_BACKOFF_MAX_ENTRIES = 1000
 _intent_backoff_lock = threading.Lock()
 _intent_retry_after: dict[UUID, tuple[float, int]] = {}
+_pending_delete_retry_after: dict[str, tuple[float, int]] = {}
 
 
 def reset_intent_backoff() -> None:
     with _intent_backoff_lock:
         _intent_retry_after.clear()
+        _pending_delete_retry_after.clear()
 
 
 def _backed_off_intent_ids(now_mono: float) -> list[UUID]:
@@ -44,6 +46,30 @@ def _record_intent_delete_failure(intent_id: UUID, now_mono: float) -> None:
         fails = prev_fails + 1
         delay = min(300.0, 30.0 * (2 ** (fails - 1)))
         _intent_retry_after[intent_id] = (now_mono + delay, fails)
+
+
+def _backed_off_pending_delete_keys(now_mono: float) -> list[str]:
+    with _intent_backoff_lock:
+        expired = [k for k, (until, _fails) in _pending_delete_retry_after.items() if until <= now_mono]
+        for k in expired:
+            _pending_delete_retry_after.pop(k, None)
+        return list(_pending_delete_retry_after.keys())
+
+
+def _record_pending_delete_failure(storage_key: str, now_mono: float) -> None:
+    with _intent_backoff_lock:
+        if len(_pending_delete_retry_after) >= _INTENT_BACKOFF_MAX_ENTRIES and storage_key not in _pending_delete_retry_after:
+            oldest_key = min(_pending_delete_retry_after, key=lambda k: _pending_delete_retry_after[k][0])
+            _pending_delete_retry_after.pop(oldest_key, None)
+        prev_fails = _pending_delete_retry_after.get(storage_key, (0.0, 0))[1]
+        fails = prev_fails + 1
+        delay = min(300.0, 30.0 * (2 ** (fails - 1)))
+        _pending_delete_retry_after[storage_key] = (now_mono + delay, fails)
+
+
+def _clear_pending_delete_failure(storage_key: str) -> None:
+    with _intent_backoff_lock:
+        _pending_delete_retry_after.pop(storage_key, None)
 
 
 def _clear_intent_delete_failure(intent_id: UUID) -> None:
@@ -124,6 +150,34 @@ def run_cleanup_pass() -> int:
     settings = get_settings()
     now = quota_service.utcnow()
     cleaned_objects = 0
+
+    # 0. Drain pending_object_deletes outbox from account deletions
+    now_mono = time.monotonic()
+    skipped_keys = _backed_off_pending_delete_keys(now_mono)
+    with database.connect(bounded=True) as connection:
+        if skipped_keys:
+            outbox_rows = connection.execute(
+                """SELECT storage_key FROM pending_object_deletes
+                   WHERE NOT (storage_key = ANY(%s::text[]))
+                   ORDER BY created_at ASC
+                   LIMIT 50""",
+                (skipped_keys,),
+            ).fetchall()
+        else:
+            outbox_rows = connection.execute(
+                """SELECT storage_key FROM pending_object_deletes
+                   ORDER BY created_at ASC
+                   LIMIT 50"""
+            ).fetchall()
+    for outbox_row in outbox_rows:
+        skey = outbox_row["storage_key"]
+        if storage.delete_object(skey):
+            with database.connect(bounded=True) as connection:
+                connection.execute("DELETE FROM pending_object_deletes WHERE storage_key=%s", (skey,))
+            _clear_pending_delete_failure(skey)
+            cleaned_objects += 1
+        else:
+            _record_pending_delete_failure(skey, time.monotonic())
 
     # 1. Clean expired PENDING and un-deleted EXPIRED/ABORTED upload_intents (crash-window safe, backoff failing IDs)
     now_mono = time.monotonic()

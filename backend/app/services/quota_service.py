@@ -52,18 +52,16 @@ def uses_global_provider(connection, model_provider_id, asr_provider_id) -> bool
 
 
 def enforce_trial_recent_fail_limit(connection, user_id) -> None:
-    """Block repeated trial abuse using append-only task_attempts history (cannot be erased by retries)."""
+    """Block repeated USER_INPUT abuse using append-only task_attempts history (cannot be erased by retries)."""
     fail_cutoff = utcnow() - timedelta(minutes=TRIAL_RECENT_FAIL_WINDOW_MINUTES)
     recent_fails = int(
         connection.execute(
             """SELECT count(*) AS n
                FROM task_attempts ta
-               JOIN tasks t ON t.id = ta.task_id
                WHERE ta.user_id = %s
                  AND ta.status = 'FAILED'
                  AND ta.failure_category = 'USER_INPUT'
-                 AND ta.finished_at >= %s
-                 AND (t.billing_bucket = 'TRIAL' OR ta.failure_code = 'TRIAL_DURATION_EXCEEDED')""",
+                 AND ta.finished_at >= %s""",
             (user_id, fail_cutoff),
         ).fetchone()["n"]
     )

@@ -98,11 +98,7 @@ def finalize_local_upload(
         model, model_pid, asr_model, asr_pid, uses_global = _resolve_models_and_scope(connection)
         if user_row is not None:
             _enforce_user_queued_cap(connection, user_row)
-            if (
-                uses_global
-                and user_row["role"] != "ADMIN"
-                and int(user_row.get("paid_credits") or 0) <= 0
-            ):
+            if user_row["role"] != "ADMIN" and int(user_row.get("paid_credits") or 0) <= 0:
                 if file_size > settings.trial_max_upload_bytes:
                     max_mb = max(1, settings.trial_max_upload_bytes // 1_000_000)
                     raise InputError(
@@ -127,12 +123,7 @@ def finalize_local_upload(
             ).fetchone()
             model, model_pid, asr_model, asr_pid, uses_global = _resolve_models_and_scope(connection)
             _enforce_user_queued_cap(connection, user_row)
-            if (
-                uses_global
-                and user_row is not None
-                and user_row["role"] != "ADMIN"
-                and int(user_row.get("paid_credits") or 0) <= 0
-            ):
+            if user_row is not None and user_row["role"] != "ADMIN" and int(user_row.get("paid_credits") or 0) <= 0:
                 if file_size > settings.trial_max_upload_bytes:
                     max_mb = max(1, settings.trial_max_upload_bytes // 1_000_000)
                     raise InputError(
@@ -249,12 +240,7 @@ def submit_url_task(
         )
         uses_global = video_is_global or quota_service.uses_global_provider(connection, None, asr_pid)
         _enforce_user_queued_cap(connection, user_row)
-        if (
-            uses_global
-            and user_row is not None
-            and user_row["role"] != "ADMIN"
-            and int(user_row.get("paid_credits") or 0) <= 0
-        ):
+        if user_row is not None and user_row["role"] != "ADMIN" and int(user_row.get("paid_credits") or 0) <= 0:
             quota_service.enforce_trial_recent_fail_limit(connection, user_id)
         row = connection.execute(
             """INSERT INTO tasks (
@@ -387,29 +373,19 @@ def create_presigned_upload(
         ).fetchone()
         is_trial_only = False
         if user_row is not None and user_row["role"] != "ADMIN":
-            has_paid = int(user_row.get("paid_credits") or 0) > 0
-            needs_verification = settings.email_verification_required and user_row.get("email_verified_at") is None
-            if needs_verification or not has_paid:
-                has_personal_video = connection.execute(
-                    """SELECT 1 FROM model_providers
-                       WHERE owner_user_id = %s AND scope = 'personal' AND category = 'video' AND enabled = true
-                       LIMIT 1""",
-                    (user_id,),
-                ).fetchone()
-                if has_personal_video is None:
-                    if needs_verification:
-                        connection.commit()
-                        raise AppError("EMAIL_NOT_VERIFIED", "请先完成邮箱验证后再上传视频。", status=403)
-                    if not has_paid:
-                        is_trial_only = True
-                        if declared_bytes > settings.trial_max_upload_bytes:
-                            connection.commit()
-                            max_mb = max(1, settings.trial_max_upload_bytes // 1_000_000)
-                            raise InputError(
-                                "TRIAL_FILE_TOO_LARGE",
-                                f"体验额度单次上传不能超过 {max_mb} MB，请充值积分或使用自带 API Key。",
-                                413,
-                            )
+            if settings.email_verification_required and user_row.get("email_verified_at") is None:
+                connection.commit()
+                raise AppError("EMAIL_NOT_VERIFIED", "请先完成邮箱验证后再上传视频。", status=403)
+            if int(user_row.get("paid_credits") or 0) <= 0:
+                is_trial_only = True
+                if declared_bytes > settings.trial_max_upload_bytes:
+                    connection.commit()
+                    max_mb = max(1, settings.trial_max_upload_bytes // 1_000_000)
+                    raise InputError(
+                        "TRIAL_FILE_TOO_LARGE",
+                        f"体验额度单次上传不能超过 {max_mb} MB，请充值积分或使用自带 API Key。",
+                        413,
+                    )
         max_pending_count = MAX_PENDING_UPLOAD_INTENTS_TRIAL if is_trial_only else MAX_PENDING_UPLOAD_INTENTS_PAID
         max_pending_bytes = MAX_PENDING_UPLOAD_BYTES_TRIAL if is_trial_only else MAX_PENDING_UPLOAD_BYTES_PAID
         pending_row = connection.execute(
@@ -555,12 +531,7 @@ def complete_presigned_upload(
             )
             uses_global = video_is_global or quota_service.uses_global_provider(connection, None, asr_pid)
             _enforce_user_queued_cap(connection, user_row)
-            if (
-                uses_global
-                and user_row is not None
-                and user_row["role"] != "ADMIN"
-                and int(user_row.get("paid_credits") or 0) <= 0
-            ):
+            if user_row is not None and user_row["role"] != "ADMIN" and int(user_row.get("paid_credits") or 0) <= 0:
                 if actual_size > settings.trial_max_upload_bytes:
                     max_mb = max(1, settings.trial_max_upload_bytes // 1_000_000)
                     raise InputError(

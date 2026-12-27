@@ -17,7 +17,7 @@ import sys
 from app.core import database, security
 from app.core.config import get_settings
 from app.core.errors import AppError
-from app.services import redemption_service
+from app.services import account_service, redemption_service
 
 
 def _normalize_cli_email(raw: str) -> str:
@@ -31,6 +31,7 @@ def _normalize_cli_email(raw: str) -> str:
 def _cmd_promote_admin(email: str) -> int:
     normalized = _normalize_cli_email(email)
     with database.connect(bounded=True) as connection:
+        connection.execute("SELECT pg_advisory_xact_lock(%s)", (account_service.ADMIN_MUTATION_LOCK_ID,))
         row = connection.execute(
             """UPDATE users
                SET role = 'ADMIN', updated_at = now()
@@ -48,8 +49,9 @@ def _cmd_promote_admin(email: str) -> int:
 def _cmd_demote_admin(email: str) -> int:
     normalized = _normalize_cli_email(email)
     with database.connect(bounded=True) as connection:
+        connection.execute("SELECT pg_advisory_xact_lock(%s)", (account_service.ADMIN_MUTATION_LOCK_ID,))
         admins = connection.execute(
-            "SELECT id, email_normalized FROM users WHERE role = 'ADMIN' AND disabled_at IS NULL FOR UPDATE"
+            "SELECT id, email_normalized FROM users WHERE role = 'ADMIN' AND disabled_at IS NULL ORDER BY id FOR UPDATE"
         ).fetchall()
         target = next((a for a in admins if a["email_normalized"] == normalized), None)
         if target is None:

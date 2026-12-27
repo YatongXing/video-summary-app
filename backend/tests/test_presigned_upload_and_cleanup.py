@@ -162,6 +162,7 @@ class _FakeUploadDB:
         self.ledger: dict = {}
         self.results: dict = {}
         self.limits: dict = {}
+        self.pending_deletes: set[str] = set()
         self.deleted_ttls: list[str] = []
 
     def add_user(self, *, trial_credits=1, paid_credits=0, verified=True):
@@ -274,7 +275,12 @@ class _FakeUploadDB:
                     db.deleted_ttls.append("upload_intents")
                     return _Cur()
                 if s.startswith("DELETE FROM users WHERE id=%s"):
-                    db.users.pop(params[0], None)
+                    uid = params[0]
+                    db.users.pop(uid, None)
+                    for iid in [k for k, v in db.intents.items() if v.get("user_id") == uid]:
+                        db.intents.pop(iid, None)
+                    for aid in [k for k, v in db.assets.items() if v.get("user_id") == uid]:
+                        db.assets.pop(aid, None)
                     return _Cur()
                 if s.startswith("SELECT count(*) AS n, COALESCE(sum(declared_bytes), 0) AS total_bytes FROM upload_intents"):
                     uid, now = params
@@ -412,6 +418,21 @@ class _FakeUploadDB:
                     return _Cur(rows=[])
                 if s.startswith("UPDATE tasks t SET deleted_at = %s") or s.startswith("DELETE FROM tasks WHERE deleted_at"):
                     return _Cur()
+                if s.startswith("SELECT storage_key FROM pending_object_deletes"):
+                    skip = set(params[0]) if params else set()
+                    return _Cur(rows=[{"storage_key": k} for k in sorted(db.pending_deletes) if k not in skip])
+                if s.startswith("INSERT INTO pending_object_deletes"):
+                    db.pending_deletes.add(params[0])
+                    return _Cur()
+                if s.startswith("DELETE FROM pending_object_deletes"):
+                    db.pending_deletes.discard(params[0])
+                    return _Cur()
+                if s.startswith("UPDATE credit_ledger SET task_id = NULL, user_id = NULL"):
+                    for entry in db.ledger.values():
+                        if entry.get("user_id") == params[0]:
+                            entry["task_id"] = None
+                            entry["user_id"] = None
+                    return _Cur()
                 if s.startswith("INSERT INTO credit_ledger"):
                     uid, tid, ek, et, bucket, meta = params
                     db.ledger[ek] = {"id": uuid4(), "user_id": uid, "task_id": tid, "event_type": et, "bucket": bucket}
@@ -482,11 +503,11 @@ class _FakeUploadDB:
 
         @contextmanager
         def _ctx():
-            snapshot = copy.deepcopy((db.users, db.intents, db.tasks, db.assets, db.ledger, db.results, db.limits))
+            snapshot = copy.deepcopy((db.users, db.intents, db.tasks, db.assets, db.ledger, db.results, db.limits, db.pending_deletes))
             try:
                 yield _Conn()
             except BaseException:
-                db.users, db.intents, db.tasks, db.assets, db.ledger, db.results, db.limits = snapshot
+                db.users, db.intents, db.tasks, db.assets, db.ledger, db.results, db.limits, db.pending_deletes = snapshot
                 raise
 
         return _ctx()
@@ -788,6 +809,8 @@ def test_cleanup_expired_intents_media_retention_and_retry_block(monkeypatch):
 
 
 def test_delete_account_cleans_pending_upload_intents(monkeypatch):
+    monkeypatch.setenv("S3_BUCKET", "test-bucket")
+    config.reset_settings_cache()
     db = _FakeUploadDB()
     u = db.add_user()
     iid = uuid4()
@@ -829,8 +852,10 @@ def test_delete_account_cleans_pending_upload_intents(monkeypatch):
         "expires_at": datetime.now(timezone.utc) - timedelta(minutes=10),
         "object_deleted_at": datetime.now(timezone.utc) - timedelta(minutes=9),
     }
+    db.ledger["spend:t1"] = {"id": uuid4(), "user_id": u["id"], "task_id": uuid4(), "event_type": "SPEND_TRIAL", "bucket": "TRIAL"}
     deleted: list[str] = []
     in_db = {"active": False}
+    locks_seen: list[int] = []
     orig_connect = db.connect
 
     @contextmanager
@@ -838,14 +863,24 @@ def test_delete_account_cleans_pending_upload_intents(monkeypatch):
         in_db["active"] = True
         try:
             with orig_connect(bounded=bounded) as conn:
+                orig_exec = conn.execute
+
+                def wrapped_exec(sql, params=()):
+                    if "pg_advisory_xact_lock" in sql:
+                        locks_seen.append(params[0])
+                        return _Cur()
+                    return orig_exec(sql, params)
+
+                conn.execute = wrapped_exec
                 yield conn
         finally:
             in_db["active"] = False
 
     def _delete_outside_tx(k):
         assert in_db["active"] is False, "S3 delete must NOT run while DB connection/lock is held"
+        assert u["id"] not in db.users, "User row must be deleted before post-commit S3 cleanup"
         deleted.append(k)
-        return True
+        return k != "uploads/u/aborted-orphan.mp4"  # simulate transient failure on one object
 
     monkeypatch.setattr(account_service.database, "connect", tracking_connect)
     monkeypatch.setattr(account_service.storage, "delete_object", _delete_outside_tx)
@@ -856,14 +891,24 @@ def test_delete_account_cleans_pending_upload_intents(monkeypatch):
         theme_preference="system", language_preference="zh", session_id=uuid4(),
     )
     account_service.delete_account(principal, "Pass!1234", SimpleNamespace(headers={}, cookies={}), Response())
+    assert locks_seen == [account_service.ADMIN_MUTATION_LOCK_ID]
     assert set(deleted) == {"uploads/u/pending.mp4", "uploads/u/aborted-orphan.mp4"}
+    assert db.pending_deletes == {"uploads/u/aborted-orphan.mp4"}  # failed key stays in outbox for retry!
+    assert db.ledger["spend:t1"]["user_id"] is None and db.ledger["spend:t1"]["task_id"] is None
     assert u["id"] not in db.users
 
+    # cleanup_service drains remaining pending_object_deletes row on retry
+    cleanup_service.reset_intent_backoff()
+    monkeypatch.setattr(cleanup_service.database, "connect", db.connect)
+    monkeypatch.setattr(cleanup_service.storage, "delete_object", lambda _k: True)
+    assert cleanup_service.run_cleanup_pass() == 1
+    assert db.pending_deletes == set()
+    config.reset_settings_cache()
 
-def test_delete_account_guards_queued_concurrent_upload_and_admin_lock(monkeypatch):
+
+def test_delete_account_guards_queued_task(monkeypatch):
     db = _FakeUploadDB()
     u = db.add_user()
-    # 1. QUEUED task blocks account deletion
     tid = uuid4()
     db.tasks[tid] = {"id": tid, "user_id": u["id"], "status": "QUEUED"}
     orig_connect = db.connect
@@ -889,53 +934,6 @@ def test_delete_account_guards_queued_concurrent_upload_and_admin_lock(monkeypat
     with pytest.raises(errors.ConflictError) as exc_q:
         account_service.delete_account(p, "Pass!1234", SimpleNamespace(headers={}, cookies={}), Response())
     assert exc_q.value.code == "ACTIVE_TASKS_EXIST"
-    db.tasks.clear()
-
-    # 2. New upload intent appearing during Phase 2 aborts Phase 3 with CONCURRENT_UPLOAD_IN_PROGRESS
-    iid1 = uuid4()
-    db.intents[iid1] = {"id": iid1, "user_id": u["id"], "storage_key": "uploads/u/p1.mp4", "status": "PENDING", "object_deleted_at": None}
-
-    def _delete_and_race(_k):
-        iid2 = uuid4()
-        db.intents[iid2] = {"id": iid2, "user_id": u["id"], "storage_key": "uploads/u/race.mp4", "status": "PENDING", "object_deleted_at": None}
-        return True
-
-    monkeypatch.setattr(account_service.storage, "delete_object", _delete_and_race)
-    with pytest.raises(errors.ConflictError) as exc_race:
-        account_service.delete_account(p, "Pass!1234", SimpleNamespace(headers={}, cookies={}), Response())
-    assert exc_race.value.code == "CONCURRENT_UPLOAD_IN_PROGRESS"
-    assert u["id"] in db.users
-
-    # 3. ADMIN deletion acquires ADMIN_MUTATION_LOCK_ID at start of Phase 1 and Phase 3
-    adm = db.add_user()
-    adm["role"] = "ADMIN"
-    adm2 = db.add_user()
-    adm2["role"] = "ADMIN"
-    locks_seen: list[int] = []
-
-    @contextmanager
-    def admin_connect(bounded=True):
-        with orig_connect(bounded=bounded) as conn:
-            orig_exec = conn.execute
-
-            def wrapped_exec(sql, params=()):
-                s = " ".join(sql.split())
-                if "pg_advisory_xact_lock" in s:
-                    locks_seen.append(params[0])
-                    return _Cur()
-                if s.startswith("SELECT id FROM users WHERE role='ADMIN' AND disabled_at IS NULL ORDER BY id FOR UPDATE"):
-                    return _Cur(rows=[{"id": adm["id"]}, {"id": adm2["id"]}])
-                return orig_exec(sql, params)
-
-            conn.execute = wrapped_exec
-            yield conn
-
-    monkeypatch.setattr(account_service.database, "connect", admin_connect)
-    monkeypatch.setattr(account_service, "_verify_current_password", lambda *_a: db.users[adm["id"]])
-    monkeypatch.setattr(account_service.storage, "delete_object", lambda _k: True)
-    p_adm = auth_service.Principal(id=adm["id"], email=adm["email_normalized"], username="a", role="ADMIN", theme_preference="system", language_preference="zh", session_id=uuid4())
-    account_service.delete_account(p_adm, "Pass!1234", SimpleNamespace(headers={}, cookies={}), Response())
-    assert locks_seen == [account_service.ADMIN_MUTATION_LOCK_ID, account_service.ADMIN_MUTATION_LOCK_ID]
 
 
 def test_worker_idle_poll_seconds_used(monkeypatch):

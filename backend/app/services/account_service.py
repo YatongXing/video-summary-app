@@ -145,12 +145,11 @@ def update_preferences(
 
 
 def delete_account(user: auth_service.Principal, current_password: str, request: Request, response: Response) -> None:
-    # Phase 1 (short tx): verify password, guards, and collect S3 object keys without holding locks across HTTP.
+    keys: list[str] = []
+    # Single atomic DB transaction: lock admin mutations unconditionally, enqueue object deletes, anonymize ledger, delete user.
     with database.connect() as connection:
-        if user.role == "ADMIN":
-            connection.execute("SELECT pg_advisory_xact_lock(%s)", (ADMIN_MUTATION_LOCK_ID,))
+        connection.execute("SELECT pg_advisory_xact_lock(%s)", (ADMIN_MUTATION_LOCK_ID,))
         row = _verify_current_password(connection, request, user, current_password)
-        saved_pw_hash = row["password_hash"]
         saved_email = row["email_normalized"]
         if row["role"] == "ADMIN":
             admins = connection.execute(
@@ -165,43 +164,34 @@ def delete_account(user: auth_service.Principal, current_password: str, request:
         if active:
             raise ConflictError("ACTIVE_TASKS_EXIST", "Cancel or wait for queued or processing tasks before deleting account")
         keys = _collect_user_storage_keys(connection, user.id)
-
-    # Phase 2 (no DB connection/locks held): delete S3 objects.
-    if keys and get_settings().s3_bucket:
-        for key in keys:
-            if not storage.delete_object(key):
-                raise AppError("STORAGE_UNAVAILABLE", "Unable to delete stored media files", status=503)
-
-    # Phase 3 (short tx): re-verify guards and delete user row.
-    with database.connect() as connection:
-        if user.role == "ADMIN":
-            connection.execute("SELECT pg_advisory_xact_lock(%s)", (ADMIN_MUTATION_LOCK_ID,))
-        reloaded = connection.execute(
-            "SELECT id, role, password_hash FROM users WHERE id=%s AND disabled_at IS NULL FOR UPDATE",
+        if keys and get_settings().s3_bucket:
+            for key in keys:
+                connection.execute(
+                    "INSERT INTO pending_object_deletes (storage_key) VALUES (%s) ON CONFLICT DO NOTHING",
+                    (key,),
+                )
+        connection.execute(
+            "UPDATE credit_ledger SET task_id = NULL, user_id = NULL WHERE user_id = %s",
             (user.id,),
-        ).fetchone()
-        if reloaded is None or reloaded["password_hash"] != saved_pw_hash:
-            raise AuthError("INVALID_PASSWORD", "Current password incorrect", status=401)
-        if reloaded["role"] == "ADMIN":
-            admins = connection.execute(
-                "SELECT id FROM users WHERE role='ADMIN' AND disabled_at IS NULL ORDER BY id FOR UPDATE"
-            ).fetchall()
-            if len(admins) <= 1:
-                raise ConflictError("LAST_ADMIN_PROTECTED", "Cannot delete the last administrator account")
-        active = connection.execute(
-            "SELECT 1 FROM tasks WHERE user_id=%s AND status IN ('QUEUED', 'PROCESSING') LIMIT 1",
-            (user.id,),
-        ).fetchone()
-        if active:
-            raise ConflictError("ACTIVE_TASKS_EXIST", "Cancel or wait for queued or processing tasks before deleting account")
-        current_keys = _collect_user_storage_keys(connection, user.id)
-        if set(current_keys) - set(keys):
-            raise ConflictError("CONCURRENT_UPLOAD_IN_PROGRESS", "检测到新的上传任务，请稍后重试注销。")
+        )
         connection.execute(
             "DELETE FROM auth_limits WHERE scope=%s AND subject_hash=%s",
             ("login_account", security.subject_digest(saved_email)),
         )
         # Foreign keys cascade to sessions, tasks, attempts, results, media_assets, model_calls, events.
         connection.execute("DELETE FROM users WHERE id=%s", (user.id,))
+
+    # Best-effort S3 deletion outside DB transaction; cleanup_service retries any remaining outbox rows.
+    if keys and get_settings().s3_bucket:
+        for key in keys:
+            if storage.delete_object(key):
+                try:
+                    with database.connect(bounded=True) as connection:
+                        connection.execute(
+                            "DELETE FROM pending_object_deletes WHERE storage_key=%s",
+                            (key,),
+                        )
+                except Exception:
+                    pass
     response.delete_cookie(auth_service.COOKIE_NAME, path="/")
     response.headers["Cache-Control"] = "no-store"

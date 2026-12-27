@@ -289,6 +289,9 @@ def test_cli_promote_demote_protects_last_admin(monkeypatch, capsys):
     class _Conn:
         def execute(self, sql, params=()):
             s = " ".join(sql.split())
+            if "pg_advisory_xact_lock" in s:
+                assert params == (cli.account_service.ADMIN_MUTATION_LOCK_ID,)
+                return _Cur()
             if "SET role = 'ADMIN'" in s:
                 row = users.get(params[0])
                 if row and row["disabled_at"] is None:
@@ -296,7 +299,8 @@ def test_cli_promote_demote_protects_last_admin(monkeypatch, capsys):
                     return _Cur(row=dict(row))
                 return _Cur(row=None)
             if "SELECT id, email_normalized FROM users WHERE role = 'ADMIN'" in s:
-                return _Cur(rows=[dict(r) for r in users.values() if r["role"] == "ADMIN" and r["disabled_at"] is None])
+                assert "ORDER BY id FOR UPDATE" in s
+                return _Cur(rows=sorted([dict(r) for r in users.values() if r["role"] == "ADMIN" and r["disabled_at"] is None], key=lambda x: x["id"]))
             if "SET role = 'USER'" in s:
                 for r in users.values():
                     if r["id"] == params[0]:

@@ -76,3 +76,29 @@ def test_origin_proxy_secret_middleware_and_health_bypass(monkeypatch):
         assert allowed.status_code == 200
     finally:
         config.reset_settings_cache()
+
+
+def test_lifespan_retries_migrations_and_fails_fast(monkeypatch):
+    import pytest
+    from app import main as main_mod
+
+    monkeypatch.setenv("DATABASE_URL", "postgresql://u:p@localhost:5432/db")
+    monkeypatch.setenv("AUTH_COOKIE_SECURE", "false")
+    config.reset_settings_cache()
+    attempts = 0
+
+    def _boom():
+        nonlocal attempts
+        attempts += 1
+        raise RuntimeError("pg down")
+
+    monkeypatch.setattr(main_mod.migrations, "ensure_migrated", _boom)
+    monkeypatch.setattr(main_mod.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(main_mod.cleanup_service, "cleanup_stale_work_dirs", lambda _d: 0)
+    try:
+        with pytest.raises(RuntimeError, match="pg down"):
+            with TestClient(create_app()):
+                pass
+        assert attempts == 3
+    finally:
+        config.reset_settings_cache()

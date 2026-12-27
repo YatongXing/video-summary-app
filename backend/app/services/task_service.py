@@ -371,8 +371,8 @@ def request_retry(task_id: UUID, user_id: UUID) -> dict:
             resolved_asr_pid,
         )
         was_trial_duration_exceeded = task.get("failure_code") == "TRIAL_DURATION_EXCEEDED"
-        if uses_global and user["role"] != "ADMIN" and int(user.get("paid_credits") or 0) <= 0:
-            if was_trial_duration_exceeded:
+        if user["role"] != "ADMIN" and int(user.get("paid_credits") or 0) <= 0:
+            if uses_global and was_trial_duration_exceeded:
                 minutes = max(1, settings.trial_max_duration_seconds // 60)
                 raise ConflictError(
                     "TRIAL_DURATION_EXCEEDED",

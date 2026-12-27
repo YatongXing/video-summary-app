@@ -498,6 +498,10 @@ class _FakeAuthDB:
                     return _FakeCur()
                 if s.startswith("SELECT 1 FROM credit_ledger WHERE event_key = %s"):
                     return _FakeCur(row={"?column?": 1} if params[0] in db.ledger else None)
+                if s.startswith("INSERT INTO pending_object_deletes") or s.startswith("DELETE FROM pending_object_deletes"):
+                    return _FakeCur()
+                if s.startswith("UPDATE credit_ledger SET task_id = NULL, user_id = NULL"):
+                    return _FakeCur()
                 if s.startswith("INSERT INTO trial_grant_emails"):
                     digest = params[0]
                     if digest in db.trial_grant_emails:
