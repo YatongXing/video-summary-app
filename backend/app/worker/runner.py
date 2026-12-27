@@ -11,7 +11,7 @@ import time
 from uuid import uuid4
 
 from app.core import database, migrations, storage
-from app.core.config import get_settings
+from app.core.config import get_settings, validate_settings
 from app.services import cleanup_service, provider_factory, task_service
 from app.worker import queue as task_queue
 from app.worker.pipeline import execute_task
@@ -163,6 +163,7 @@ def main() -> int:
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     settings = get_settings()
+    validate_settings(settings)
     if not settings.database_url or not settings.s3_bucket:
         logger.error("DATABASE_URL and S3 storage configuration are required")
         return 1

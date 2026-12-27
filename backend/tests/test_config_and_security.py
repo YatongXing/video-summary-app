@@ -41,6 +41,136 @@ def test_settings_defaults_and_override(monkeypatch):
     config.reset_settings_cache()
 
 
+def test_saas_settings_defaults_and_overrides(monkeypatch):
+    for var in (
+        "TURNSTILE_ENABLED",
+        "TURNSTILE_SECRET_KEY",
+        "TURNSTILE_SITE_KEY",
+        "EMAIL_PROVIDER",
+        "RESEND_API_KEY",
+        "EMAIL_FROM",
+        "ALLOW_LOG_EMAIL_IN_PROD",
+        "EMAIL_VERIFICATION_REQUIRED",
+        "TRIAL_CREDITS_ON_VERIFY",
+        "TRIAL_MAX_DURATION_SECONDS",
+        "PRESIGNED_UPLOAD_ENABLED",
+        "LEGACY_DIRECT_UPLOAD_ENABLED",
+        "S3_PUBLIC_ENDPOINT_URL",
+        "S3_PRESIGN_EXPIRES_SECONDS",
+        "WORKER_IDLE_POLL_SECONDS",
+        "MEDIA_RETENTION_HOURS",
+        "AUTH_COOKIE_SECURE",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    config.reset_settings_cache()
+    defaults = config.get_settings()
+    assert defaults.turnstile_enabled is False
+    assert defaults.turnstile_secret_key == ""
+    assert defaults.turnstile_site_key == ""
+    assert defaults.email_provider == "log"
+    assert defaults.resend_api_key == ""
+    assert defaults.email_from == ""
+    assert defaults.allow_log_email_in_prod is False
+    assert defaults.email_verification_required is True
+    assert defaults.trial_credits_on_verify == 1
+    assert defaults.trial_max_duration_seconds == 900
+    assert defaults.presigned_upload_enabled is True
+    assert defaults.legacy_direct_upload_enabled is True
+    assert defaults.s3_public_endpoint_url == ""
+    assert defaults.s3_presign_expires_seconds == 900
+    assert defaults.worker_idle_poll_seconds == 2.5
+    assert defaults.media_retention_hours == 24
+    config.validate_settings(defaults)
+
+    monkeypatch.setenv("TURNSTILE_ENABLED", "true")
+    monkeypatch.setenv("TURNSTILE_SECRET_KEY", "ts-secret")
+    monkeypatch.setenv("TURNSTILE_SITE_KEY", "ts-site")
+    monkeypatch.setenv("EMAIL_PROVIDER", "RESEND")
+    monkeypatch.setenv("RESEND_API_KEY", "re_test_key")
+    monkeypatch.setenv("EMAIL_FROM", "noreply@example.com")
+    monkeypatch.setenv("TRIAL_CREDITS_ON_VERIFY", "0")
+    monkeypatch.setenv("TRIAL_MAX_DURATION_SECONDS", "15")  # clamped to min 60
+    monkeypatch.setenv("S3_PUBLIC_ENDPOINT_URL", "https://r2.example.com")
+    monkeypatch.setenv("S3_PRESIGN_EXPIRES_SECONDS", "30")  # clamped to min 60
+    monkeypatch.setenv("WORKER_IDLE_POLL_SECONDS", "0.1")  # clamped to min 0.5
+    monkeypatch.setenv("MEDIA_RETENTION_HOURS", "0")  # clamped to min 1
+    config.reset_settings_cache()
+    overridden = config.get_settings()
+    assert overridden.turnstile_enabled is True
+    assert overridden.turnstile_secret_key == "ts-secret"
+    assert overridden.turnstile_site_key == "ts-site"
+    assert overridden.email_provider == "resend"
+    assert overridden.resend_api_key == "re_test_key"
+    assert overridden.email_from == "noreply@example.com"
+    assert overridden.trial_credits_on_verify == 0
+    assert overridden.trial_max_duration_seconds == 60
+    assert overridden.s3_public_endpoint_url == "https://r2.example.com"
+    assert overridden.s3_presign_expires_seconds == 60
+    assert overridden.worker_idle_poll_seconds == 0.5
+    assert overridden.media_retention_hours == 1
+    config.validate_settings(overridden)
+    config.reset_settings_cache()
+
+
+def _make_settings(monkeypatch, **overrides):
+    for var in (
+        "TURNSTILE_ENABLED",
+        "TURNSTILE_SECRET_KEY",
+        "EMAIL_PROVIDER",
+        "RESEND_API_KEY",
+        "EMAIL_FROM",
+        "ALLOW_LOG_EMAIL_IN_PROD",
+        "EMAIL_VERIFICATION_REQUIRED",
+        "AUTH_COOKIE_SECURE",
+        "PRESIGNED_UPLOAD_ENABLED",
+        "LEGACY_DIRECT_UPLOAD_ENABLED",
+        "S3_PUBLIC_ENDPOINT_URL",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    for k, v in overrides.items():
+        monkeypatch.setenv(k, v)
+    config.reset_settings_cache()
+    return config.get_settings()
+
+
+@pytest.mark.parametrize(
+    ("env", "match"),
+    [
+        ({"TURNSTILE_ENABLED": "true"}, "TURNSTILE_SECRET_KEY"),
+        ({"EMAIL_PROVIDER": "smtp"}, "EMAIL_PROVIDER"),
+        ({"EMAIL_PROVIDER": "resend", "EMAIL_FROM": "a@example.com"}, "RESEND_API_KEY"),
+        ({"EMAIL_PROVIDER": "resend", "RESEND_API_KEY": "re_secret_value"}, "EMAIL_FROM"),
+        ({"AUTH_COOKIE_SECURE": "true", "EMAIL_VERIFICATION_REQUIRED": "true", "EMAIL_PROVIDER": "log"}, "ALLOW_LOG_EMAIL_IN_PROD"),
+        ({"PRESIGNED_UPLOAD_ENABLED": "false", "LEGACY_DIRECT_UPLOAD_ENABLED": "false"}, "PRESIGNED_UPLOAD_ENABLED"),
+        ({"S3_PUBLIC_ENDPOINT_URL": "ftp://r2.example.com"}, "S3_PUBLIC_ENDPOINT_URL"),
+        ({"S3_PUBLIC_ENDPOINT_URL": "r2.example.com"}, "S3_PUBLIC_ENDPOINT_URL"),
+    ],
+)
+def test_validate_settings_fail_closed(monkeypatch, env, match):
+    settings = _make_settings(monkeypatch, **env)
+    with pytest.raises(ValueError, match=match) as exc_info:
+        config.validate_settings(settings)
+    assert "re_secret_value" not in str(exc_info.value)
+    config.reset_settings_cache()
+
+
+@pytest.mark.parametrize(
+    "env",
+    [
+        {"AUTH_COOKIE_SECURE": "true", "EMAIL_VERIFICATION_REQUIRED": "true", "EMAIL_PROVIDER": "log", "ALLOW_LOG_EMAIL_IN_PROD": "true"},
+        {"AUTH_COOKIE_SECURE": "true", "EMAIL_VERIFICATION_REQUIRED": "false", "EMAIL_PROVIDER": "log"},
+        {"AUTH_COOKIE_SECURE": "true", "EMAIL_VERIFICATION_REQUIRED": "true", "EMAIL_PROVIDER": "resend", "RESEND_API_KEY": "re_k", "EMAIL_FROM": "noreply@example.com"},
+        {"PRESIGNED_UPLOAD_ENABLED": "true", "LEGACY_DIRECT_UPLOAD_ENABLED": "false"},
+        {"PRESIGNED_UPLOAD_ENABLED": "false", "LEGACY_DIRECT_UPLOAD_ENABLED": "true"},
+        {"S3_PUBLIC_ENDPOINT_URL": "http://127.0.0.1:9000"},
+    ],
+)
+def test_validate_settings_valid_combinations(monkeypatch, env):
+    settings = _make_settings(monkeypatch, **env)
+    config.validate_settings(settings)
+    config.reset_settings_cache()
+
+
 def test_error_hierarchy_statuses():
     assert errors.InputError().status == 422
     assert errors.AuthError().status == 401

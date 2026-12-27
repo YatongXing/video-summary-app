@@ -113,6 +113,24 @@ class Settings:
     model_secret_encryption_key: str
     allow_private_model_urls: bool
 
+    # SaaS: Turnstile, email verification, hybrid credits & presigned uploads
+    turnstile_enabled: bool
+    turnstile_secret_key: str
+    turnstile_site_key: str
+    email_provider: str
+    resend_api_key: str
+    email_from: str
+    allow_log_email_in_prod: bool
+    email_verification_required: bool
+    trial_credits_on_verify: int
+    trial_max_duration_seconds: int
+    presigned_upload_enabled: bool
+    legacy_direct_upload_enabled: bool
+    s3_public_endpoint_url: str
+    s3_presign_expires_seconds: int
+    worker_idle_poll_seconds: float
+    media_retention_hours: int
+
 
 def load_settings() -> Settings:
     default_origins = (
@@ -181,7 +199,48 @@ def load_settings() -> Settings:
         summary_timeout_seconds=_int_env("SUMMARY_TIMEOUT_SECONDS", 3600, minimum=1, maximum=3600),
         model_secret_encryption_key=os.getenv("MODEL_SECRET_ENCRYPTION_KEY", "").strip(),
         allow_private_model_urls=_bool_env("ALLOW_PRIVATE_MODEL_URLS", False),
+        turnstile_enabled=_bool_env("TURNSTILE_ENABLED", False),
+        turnstile_secret_key=os.getenv("TURNSTILE_SECRET_KEY", "").strip(),
+        turnstile_site_key=os.getenv("TURNSTILE_SITE_KEY", "").strip(),
+        email_provider=(os.getenv("EMAIL_PROVIDER", "log").strip().lower() or "log"),
+        resend_api_key=os.getenv("RESEND_API_KEY", "").strip(),
+        email_from=os.getenv("EMAIL_FROM", "").strip(),
+        allow_log_email_in_prod=_bool_env("ALLOW_LOG_EMAIL_IN_PROD", False),
+        email_verification_required=_bool_env("EMAIL_VERIFICATION_REQUIRED", True),
+        trial_credits_on_verify=_int_env("TRIAL_CREDITS_ON_VERIFY", 1, minimum=0),
+        trial_max_duration_seconds=_int_env("TRIAL_MAX_DURATION_SECONDS", 900, minimum=60),
+        presigned_upload_enabled=_bool_env("PRESIGNED_UPLOAD_ENABLED", True),
+        legacy_direct_upload_enabled=_bool_env("LEGACY_DIRECT_UPLOAD_ENABLED", True),
+        s3_public_endpoint_url=os.getenv("S3_PUBLIC_ENDPOINT_URL", "").strip(),
+        s3_presign_expires_seconds=_int_env("S3_PRESIGN_EXPIRES_SECONDS", 900, minimum=60),
+        worker_idle_poll_seconds=_float_env("WORKER_IDLE_POLL_SECONDS", 2.5, minimum=0.5),
+        media_retention_hours=_int_env("MEDIA_RETENTION_HOURS", 24, minimum=1),
     )
+
+
+def validate_settings(settings: Settings | None = None) -> None:
+    """Fail-closed startup validation for SaaS security and upload settings."""
+    cfg = get_settings() if settings is None else settings
+    if cfg.turnstile_enabled and not cfg.turnstile_secret_key:
+        raise ValueError("TURNSTILE_SECRET_KEY is required when TURNSTILE_ENABLED is true")
+    if cfg.email_provider not in ("log", "resend"):
+        raise ValueError("EMAIL_PROVIDER must be 'log' or 'resend'")
+    if cfg.email_provider == "resend" and (not cfg.resend_api_key or not cfg.email_from):
+        raise ValueError("RESEND_API_KEY and EMAIL_FROM are required when EMAIL_PROVIDER is 'resend'")
+    if (
+        cfg.auth_cookie_secure
+        and cfg.email_verification_required
+        and cfg.email_provider == "log"
+        and not cfg.allow_log_email_in_prod
+    ):
+        raise ValueError(
+            "EMAIL_PROVIDER='log' is not allowed when AUTH_COOKIE_SECURE and EMAIL_VERIFICATION_REQUIRED "
+            "are true unless ALLOW_LOG_EMAIL_IN_PROD=true"
+        )
+    if not cfg.presigned_upload_enabled and not cfg.legacy_direct_upload_enabled:
+        raise ValueError("At least one of PRESIGNED_UPLOAD_ENABLED or LEGACY_DIRECT_UPLOAD_ENABLED must be true")
+    if cfg.s3_public_endpoint_url and not cfg.s3_public_endpoint_url.startswith(("http://", "https://")):
+        raise ValueError("S3_PUBLIC_ENDPOINT_URL must start with http:// or https://")
 
 
 @lru_cache(maxsize=1)

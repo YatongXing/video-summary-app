@@ -13,7 +13,7 @@ import psycopg
 
 from app.api import account, admin, auth, health, inputs, models, public, results, tasks
 from app.core import database, migrations, storage
-from app.core.config import get_settings
+from app.core.config import get_settings, validate_settings
 from app.core.errors import AppError
 
 logger = logging.getLogger(__name__)
@@ -22,6 +22,7 @@ logger = logging.getLogger(__name__)
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     settings = get_settings()
+    validate_settings(settings)
     if settings.database_url:
         try:
             migrations.ensure_migrated()
