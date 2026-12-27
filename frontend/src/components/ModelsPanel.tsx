@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Cpu } from 'lucide-react'
 import {
   createProvider,
@@ -14,7 +14,15 @@ import ProviderCreateForm from './models/ProviderCreateForm'
 import ProviderDetailEditor from './models/ProviderDetailEditor'
 import ProviderSidebar from './models/ProviderSidebar'
 import { toDraft } from './models/types'
-import type { DraftForm, InlineFeedback } from './models/types'
+import type { DraftForm, InlineFeedback, ModelSaveStatus } from './models/types'
+
+type ModelSaveQueueEntry = {
+  inFlight: boolean
+  pending: { discovered: string[]; selected: string[] } | null
+  wasEnabled: boolean
+  savingTimer: number | null
+  fadeTimer: number | null
+}
 
 const MODEL_ID_REGEX = /^[A-Za-z0-9_.:/-]{1,128}$/
 
@@ -44,6 +52,37 @@ export default function ModelsPanel({
   const [configFeedback, setConfigFeedback] = useState<InlineFeedback | null>(null)
   const [modelsFeedback, setModelsFeedback] = useState<InlineFeedback | null>(null)
   const [createFeedback, setCreateFeedback] = useState<InlineFeedback | null>(null)
+  const [modelSaveStatuses, setModelSaveStatuses] = useState<Record<string, ModelSaveStatus>>({})
+
+  const providersRef = useRef(providers)
+  providersRef.current = providers
+  const selectedIdRef = useRef(selectedId)
+  selectedIdRef.current = selectedId
+  const saveQueueRef = useRef<Record<string, ModelSaveQueueEntry>>({})
+
+  const clearSaveTimers = useCallback((providerId: string) => {
+    const entry = saveQueueRef.current[providerId]
+    if (!entry) return
+    if (entry.savingTimer !== null) {
+      window.clearTimeout(entry.savingTimer)
+      entry.savingTimer = null
+    }
+    if (entry.fadeTimer !== null) {
+      window.clearTimeout(entry.fadeTimer)
+      entry.fadeTimer = null
+    }
+  }, [])
+
+  useEffect(() => {
+    const queue = saveQueueRef.current
+    return () => {
+      for (const id of Object.keys(queue)) {
+        const entry = queue[id]
+        if (entry.savingTimer !== null) window.clearTimeout(entry.savingTimer)
+        if (entry.fadeTimer !== null) window.clearTimeout(entry.fadeTimer)
+      }
+    }
+  }, [])
 
   const syncProvider = useCallback((updated: ModelProvider) => {
     setProviders(curr => curr.map(item => (item.id === updated.id ? updated : item)))
@@ -189,28 +228,135 @@ export default function ModelsPanel({
     }
   }
 
-  async function handleSaveModels(provider: ModelProvider) {
-    const draft = drafts[provider.id]
-    if (!draft) return
-    setModelsFeedback(null)
-    setBusy(true)
-    try {
-      const res = await updateProvider(csrfToken, provider.id, {
-        discovered_models: draft.discovered_models,
-        selected_models: draft.selected_models,
+  async function persistModels(providerId: string, nextDiscovered: string[], nextSelected: string[]) {
+    updateDraft(providerId, {
+      discovered_models: nextDiscovered,
+      selected_models: nextSelected,
+    })
+
+    let entry = saveQueueRef.current[providerId]
+    if (!entry) {
+      entry = { inFlight: false, pending: null, wasEnabled: false, savingTimer: null, fadeTimer: null }
+      saveQueueRef.current[providerId] = entry
+    }
+
+    if (entry.fadeTimer !== null) {
+      window.clearTimeout(entry.fadeTimer)
+      entry.fadeTimer = null
+    }
+
+    if (entry.inFlight) {
+      entry.pending = { discovered: nextDiscovered, selected: nextSelected }
+      return
+    }
+
+    entry.inFlight = true
+    entry.wasEnabled = Boolean(providersRef.current.find(p => p.id === providerId)?.enabled)
+    entry.savingTimer = window.setTimeout(() => {
+      if (saveQueueRef.current[providerId] === entry) {
+        entry.savingTimer = null
+        setModelSaveStatuses(curr => ({ ...curr, [providerId]: 'saving' }))
+      }
+    }, 180)
+
+    const rollbackModels = () => {
+      const confirmed = providersRef.current.find(p => p.id === providerId)
+      if (!confirmed) return
+      setDrafts(curr => {
+        const existing = curr[providerId]
+        if (!existing) return curr
+        return {
+          ...curr,
+          [providerId]: {
+            ...existing,
+            discovered_models: [...(confirmed.discovered_models ?? [])],
+            selected_models: [...(confirmed.selected_models ?? [])],
+          },
+        }
       })
-      if (!res.ok) {
-        if (res.status === 401) { onExpired(); return }
-        setModelsFeedback({ type: 'error', text: res.detail || tm.genericError })
+    }
+
+    let batch = { discovered: nextDiscovered, selected: nextSelected }
+    while (true) {
+      try {
+        const res = await updateProvider(csrfToken, providerId, {
+          discovered_models: batch.discovered,
+          selected_models: batch.selected,
+        })
+        if (saveQueueRef.current[providerId] !== entry) return
+        if (!res.ok) {
+          clearSaveTimers(providerId)
+          entry.inFlight = false
+          entry.pending = null
+          if (res.status === 401) {
+            setModelSaveStatuses(curr => ({ ...curr, [providerId]: 'idle' }))
+            onExpired()
+            return
+          }
+          rollbackModels()
+          setModelSaveStatuses(curr => ({ ...curr, [providerId]: 'idle' }))
+          if (selectedIdRef.current === providerId) {
+            setModelsFeedback({ type: 'error', text: res.detail || tm.genericError })
+          }
+          return
+        }
+
+        const updated = res.data
+        setProviders(curr => curr.map(item => (item.id === updated.id ? updated : item)))
+        providersRef.current = providersRef.current.map(item => (item.id === updated.id ? updated : item))
+
+        if (entry.pending) {
+          batch = entry.pending
+          entry.pending = null
+          continue
+        }
+
+        setDrafts(curr => {
+          const existing = curr[providerId]
+          if (!existing) return curr
+          return {
+            ...curr,
+            [providerId]: {
+              ...existing,
+              discovered_models: [...(updated.discovered_models ?? [])],
+              selected_models: [...(updated.selected_models ?? [])],
+            },
+          }
+        })
+        if (entry.savingTimer !== null) {
+          window.clearTimeout(entry.savingTimer)
+          entry.savingTimer = null
+        }
+        entry.inFlight = false
+        setModelSaveStatuses(curr => ({ ...curr, [providerId]: 'saved' }))
+        entry.fadeTimer = window.setTimeout(() => {
+          if (saveQueueRef.current[providerId] === entry) {
+            entry.fadeTimer = null
+            setModelSaveStatuses(curr => ({ ...curr, [providerId]: 'idle' }))
+          }
+        }, 1800)
+        onModelsChanged?.()
+        if (
+          entry.wasEnabled &&
+          !updated.enabled &&
+          (updated.selected_models?.length ?? 0) === 0 &&
+          selectedIdRef.current === providerId
+        ) {
+          setModelsFeedback({ type: 'warning', text: tm.autoDisabledByEmptyModels })
+        }
+        return
+      } catch {
+        if (saveQueueRef.current[providerId] !== entry) return
+        clearSaveTimers(providerId)
+        entry.inFlight = false
+        entry.pending = null
+        rollbackModels()
+        setModelSaveStatuses(curr => ({ ...curr, [providerId]: 'idle' }))
+        if (selectedIdRef.current === providerId) {
+          setModelsFeedback({ type: 'error', text: tm.genericError })
+        }
         return
       }
-      syncProvider(res.data)
-      setModelsFeedback({ type: 'success', text: tm.modelsSaved })
-      onModelsChanged?.()
-    } catch {
-      setModelsFeedback({ type: 'error', text: tm.genericError })
-    } finally {
-      setBusy(false)
     }
   }
 
@@ -264,6 +410,13 @@ export default function ModelsPanel({
         setConfigFeedback({ type: 'error', text: res.detail || tm.genericError })
         return
       }
+      clearSaveTimers(provider.id)
+      delete saveQueueRef.current[provider.id]
+      setModelSaveStatuses(curr => {
+        const next = { ...curr }
+        delete next[provider.id]
+        return next
+      })
       setProviders(curr => {
         const next = curr.filter(item => item.id !== provider.id)
         setSelectedId(prev => (prev === provider.id ? (next[0]?.id ?? null) : prev))
@@ -291,11 +444,19 @@ export default function ModelsPanel({
       return
     }
     setModelsFeedback(null)
-    updateDraft(providerId, {
-      discovered_models: [...draft.discovered_models, id],
-      selected_models: draft.selected_models.includes(id) ? draft.selected_models : [...draft.selected_models, id],
-      manual_model: '',
-    })
+    const nextDiscovered = [...draft.discovered_models, id]
+    const nextSelected = draft.selected_models.includes(id) ? draft.selected_models : [...draft.selected_models, id]
+    updateDraft(providerId, { manual_model: '' })
+    void persistModels(providerId, nextDiscovered, nextSelected)
+  }
+
+  function handleDeleteModel(providerId: string, modelId: string) {
+    const draft = drafts[providerId]
+    if (!draft) return
+    setModelsFeedback(null)
+    const nextDiscovered = draft.discovered_models.filter(m => m !== modelId)
+    const nextSelected = draft.selected_models.filter(m => m !== modelId)
+    void persistModels(providerId, nextDiscovered, nextSelected)
   }
 
   function toggleModelSelection(providerId: string, modelId: string) {
@@ -303,9 +464,8 @@ export default function ModelsPanel({
     if (!draft) return
     setModelsFeedback(null)
     const exists = draft.selected_models.includes(modelId)
-    updateDraft(providerId, {
-      selected_models: exists ? draft.selected_models.filter(m => m !== modelId) : [...draft.selected_models, modelId],
-    })
+    const nextSelected = exists ? draft.selected_models.filter(m => m !== modelId) : [...draft.selected_models, modelId]
+    void persistModels(providerId, draft.discovered_models, nextSelected)
   }
 
   const activeProvider = !creating && selectedId ? (providers.find(p => p.id === selectedId) ?? null) : null
@@ -361,12 +521,13 @@ export default function ModelsPanel({
                 modelsFeedback={modelsFeedback}
                 onClearConfigFeedback={() => setConfigFeedback(null)}
                 onUpdateDraft={patch => updateDraft(activeProvider.id, patch)}
+                modelSaveStatus={modelSaveStatuses[activeProvider.id] ?? 'idle'}
                 onToggle={p => void handleToggle(p)}
                 onSave={p => void handleSave(p)}
-                onSaveModels={p => void handleSaveModels(p)}
                 onTest={(p, source) => void handleTest(p, source)}
                 onDelete={p => void handleDelete(p)}
                 onAddManualModel={handleAddManualModel}
+                onDeleteModel={handleDeleteModel}
                 onToggleModel={toggleModelSelection}
               />
             )}

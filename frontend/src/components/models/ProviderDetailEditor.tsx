@@ -2,13 +2,15 @@ import { AlertTriangle, CheckCircle2, RefreshCw, ShieldCheck, Trash2 } from 'luc
 import { useI18n } from '../../i18n'
 import type { ModelProvider, ProviderProtocol } from '../../types/models'
 import { getProviderStatus } from './types'
-import type { DraftForm, InlineFeedback } from './types'
+import type { DraftForm, InlineFeedback, ModelSaveStatus } from './types'
 
 function FeedbackBanner({ feedback }: { feedback: InlineFeedback | null }) {
   if (!feedback) return null
+  const statusClass =
+    feedback.type === 'success' ? 'is-success' : feedback.type === 'warning' ? 'is-warning' : 'is-error'
   return (
     <div
-      className={`model-inline-feedback ${feedback.type === 'success' ? 'is-success' : 'is-error'}`}
+      className={`model-inline-feedback ${statusClass}`}
       role={feedback.type === 'error' ? 'alert' : 'status'}
     >
       {feedback.type === 'success' ? <CheckCircle2 size={15} aria-hidden="true" /> : <AlertTriangle size={15} aria-hidden="true" />}
@@ -24,14 +26,15 @@ export default function ProviderDetailEditor({
   isTesting,
   configFeedback,
   modelsFeedback,
+  modelSaveStatus,
   onClearConfigFeedback,
   onUpdateDraft,
   onToggle,
   onSave,
-  onSaveModels,
   onTest,
   onDelete,
   onAddManualModel,
+  onDeleteModel,
   onToggleModel,
 }: {
   provider: ModelProvider
@@ -40,14 +43,15 @@ export default function ProviderDetailEditor({
   isTesting: boolean
   configFeedback: InlineFeedback | null
   modelsFeedback: InlineFeedback | null
+  modelSaveStatus: ModelSaveStatus
   onClearConfigFeedback: () => void
   onUpdateDraft: (patch: Partial<DraftForm>) => void
   onToggle: (provider: ModelProvider) => void
   onSave: (provider: ModelProvider) => void
-  onSaveModels: (provider: ModelProvider) => void
   onTest: (provider: ModelProvider, source: 'config' | 'models') => void
   onDelete: (provider: ModelProvider) => void
   onAddManualModel: (providerId: string) => void
+  onDeleteModel: (providerId: string, modelId: string) => void
   onToggleModel: (providerId: string, modelId: string) => void
 }) {
   const { t } = useI18n()
@@ -222,7 +226,27 @@ export default function ProviderDetailEditor({
 
       <div className="form-card models-detail-card">
         <div className="model-sublist-head">
-          <h3>{tm.modelListHeading}</h3>
+          <div className="model-sublist-title-group">
+            <h3>{tm.modelListHeading}</h3>
+            {draft.discovered_models.length > 0 && (
+              <span className="model-count-badge tabular">
+                {tm.selectedRatio(draft.selected_models.length, draft.discovered_models.length)}
+              </span>
+            )}
+            <span
+              className={`model-save-indicator${modelSaveStatus !== 'idle' ? ' is-visible' : ''}${modelSaveStatus === 'saved' ? ' is-saved' : ''}`}
+              role="status"
+              aria-live="polite"
+            >
+              {modelSaveStatus === 'saving' && tm.autoSaving}
+              {modelSaveStatus === 'saved' && (
+                <>
+                  <CheckCircle2 size={13} aria-hidden="true" />
+                  {tm.autoSaved}
+                </>
+              )}
+            </span>
+          </div>
           <button type="button" className="secondary model-refresh-btn" disabled={busy || isTesting} onClick={() => onTest(provider, 'models')}>
             <RefreshCw size={13} aria-hidden="true" />{tm.refreshModelsBtn}
           </button>
@@ -274,25 +298,32 @@ export default function ProviderDetailEditor({
             {visibleModels.map(modelId => {
               const checked = draft.selected_models.includes(modelId)
               return (
-                <label className="model-checkbox-item" key={modelId}>
-                  <code>{modelId}</code>
-                  <input
-                    type="checkbox"
-                    checked={checked}
-                    disabled={busy}
-                    onChange={() => onToggleModel(provider.id, modelId)}
-                  />
-                </label>
+                <div className="model-checkbox-item" key={modelId}>
+                  <label className="model-checkbox-main">
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      disabled={busy || isTesting}
+                      onChange={() => onToggleModel(provider.id, modelId)}
+                    />
+                    <code>{modelId}</code>
+                  </label>
+                  <button
+                    type="button"
+                    className="model-item-delete-btn"
+                    disabled={busy || isTesting}
+                    aria-label={tm.deleteModelAria(modelId)}
+                    title={tm.deleteModelAria(modelId)}
+                    onClick={() => onDeleteModel(provider.id, modelId)}
+                  >
+                    <Trash2 size={14} aria-hidden="true" />
+                  </button>
+                </div>
               )
             })}
           </div>
         )}
 
-        <div className="model-sublist-actions">
-          <button type="button" className="primary" disabled={busy} onClick={() => onSaveModels(provider)}>
-            {tm.saveModelsBtn}
-          </button>
-        </div>
         <FeedbackBanner feedback={modelsFeedback} />
       </div>
     </>
