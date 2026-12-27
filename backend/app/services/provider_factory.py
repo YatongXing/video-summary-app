@@ -12,23 +12,14 @@ from app.services.provider_probe import clean_model_list
 
 
 def _load_provider_for_task(category: str, provider_id, model_id: str | None, user_id) -> dict | None:
+    if provider_id is None:
+        # Never fall back to another provider (especially global) when the original provider was deleted.
+        return None
+    _ = model_id
     with database.connect(bounded=True) as connection:
-        if provider_id is not None:
-            row = connection.execute("SELECT * FROM model_providers WHERE id=%s", (provider_id,)).fetchone()
-            if row is not None and row["category"] == category:
-                if row["scope"] == "global" or str(row["owner_user_id"]) == str(user_id):
-                    return row
-            return None
-        rows = connection.execute(
-            """SELECT * FROM model_providers
-               WHERE category=%s AND enabled=true
-                 AND (scope='global' OR owner_user_id=%s)
-               ORDER BY sort_order ASC, created_at ASC""",
-            (category, user_id),
-        ).fetchall()
-        for row in rows:
-            models = clean_model_list(row.get("selected_models") or [])
-            if model_id and model_id in models:
+        row = connection.execute("SELECT * FROM model_providers WHERE id=%s", (provider_id,)).fetchone()
+        if row is not None and row["category"] == category:
+            if row["scope"] == "global" or str(row["owner_user_id"]) == str(user_id):
                 return row
         return None
 

@@ -325,7 +325,9 @@ def run_cleanup_pass() -> int:
             """DELETE FROM upload_intents
                WHERE id IN (
                    SELECT id FROM upload_intents
-                   WHERE status IN ('COMPLETED', 'EXPIRED', 'ABORTED') AND created_at <= %s
+                   WHERE (status = 'COMPLETED'
+                          OR (status IN ('EXPIRED', 'ABORTED') AND object_deleted_at IS NOT NULL))
+                     AND created_at <= %s
                    LIMIT 500
                )""",
             (ttl_7d,),

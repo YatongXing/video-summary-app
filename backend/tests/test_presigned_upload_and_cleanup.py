@@ -270,6 +270,7 @@ class _FakeUploadDB:
                     db.deleted_ttls.append("auth_limits")
                     return _Cur()
                 if s.startswith("DELETE FROM upload_intents"):
+                    assert "object_deleted_at IS NOT NULL" in s
                     db.deleted_ttls.append("upload_intents")
                     return _Cur()
                 if s.startswith("DELETE FROM users WHERE id=%s"):
@@ -321,11 +322,15 @@ class _FakeUploadDB:
                     if it and it.get("object_deleted_at") is None:
                         it["object_deleted_at"] = datetime.now(timezone.utc)
                     return _Cur()
-                if s.startswith("SELECT storage_key FROM upload_intents WHERE user_id=%s AND status='PENDING'"):
+                if s.startswith("SELECT storage_key FROM upload_intents WHERE user_id=%s"):
                     return _Cur(rows=[
                         {"storage_key": it["storage_key"]}
                         for it in db.intents.values()
-                        if it["user_id"] == params[0] and it["status"] == "PENDING"
+                        if it["user_id"] == params[0]
+                        and (
+                            it["status"] == "PENDING"
+                            or (it["status"] in ("EXPIRED", "ABORTED") and it.get("object_deleted_at") is None)
+                        )
                     ])
                 if s.startswith("UPDATE upload_intents SET status = 'ABORTED'"):
                     it = db.intents.get(params[0])
@@ -783,6 +788,33 @@ def test_delete_account_cleans_pending_upload_intents(monkeypatch):
         "max_bytes": 1000,
         "status": "PENDING",
         "expires_at": datetime.now(timezone.utc) + timedelta(minutes=15),
+        "object_deleted_at": None,
+    }
+    iid_orphan = uuid4()
+    db.intents[iid_orphan] = {
+        "id": iid_orphan,
+        "user_id": u["id"],
+        "storage_key": "uploads/u/aborted-orphan.mp4",
+        "filename": "aborted.mp4",
+        "content_type": "video/mp4",
+        "declared_bytes": 100,
+        "max_bytes": 1000,
+        "status": "ABORTED",
+        "expires_at": datetime.now(timezone.utc) - timedelta(minutes=5),
+        "object_deleted_at": None,
+    }
+    iid_done = uuid4()
+    db.intents[iid_done] = {
+        "id": iid_done,
+        "user_id": u["id"],
+        "storage_key": "uploads/u/already-deleted.mp4",
+        "filename": "done.mp4",
+        "content_type": "video/mp4",
+        "declared_bytes": 100,
+        "max_bytes": 1000,
+        "status": "EXPIRED",
+        "expires_at": datetime.now(timezone.utc) - timedelta(minutes=10),
+        "object_deleted_at": datetime.now(timezone.utc) - timedelta(minutes=9),
     }
     deleted: list[str] = []
     monkeypatch.setattr(account_service.database, "connect", db.connect)
@@ -794,7 +826,7 @@ def test_delete_account_cleans_pending_upload_intents(monkeypatch):
         theme_preference="system", language_preference="zh", session_id=uuid4(),
     )
     account_service.delete_account(principal, "Pass!1234", SimpleNamespace(headers={}, cookies={}), Response())
-    assert deleted == ["uploads/u/pending.mp4"]
+    assert set(deleted) == {"uploads/u/pending.mp4", "uploads/u/aborted-orphan.mp4"}
     assert u["id"] not in db.users
 
 

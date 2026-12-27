@@ -155,7 +155,17 @@ class _FakeBillingDB:
     def connect(self, bounded: bool = True):
         db = self
 
+        class _Tx:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
         class _Conn:
+            def transaction(self):
+                return _Tx()
+
             def commit(self):
                 db.commits += 1
 
@@ -381,6 +391,11 @@ class _FakeBillingDB:
                         if c["code_hash"] == params[0]:
                             return _Cur(row=dict(c))
                     return _Cur(row=None)
+                if s.startswith("SELECT 1 FROM redemption_claims WHERE code_id = %s AND user_id = %s"):
+                    return _Cur(row={"?column?": 1} if (params[0], params[1]) in db.claims else None)
+                if s.startswith("DELETE FROM redemption_claim_emails WHERE code_id = %s AND email_digest = %s"):
+                    db.claim_emails.discard((params[0], params[1]))
+                    return _Cur()
                 if s.startswith("INSERT INTO redemption_claim_emails"):
                     code_id, digest = params
                     if (code_id, digest) in db.claim_emails:
@@ -777,12 +792,17 @@ def test_refund_lifecycle_cancel_fail_delete_lease_loss_and_retry(monkeypatch):
     assert db.users[u["id"]]["trial_credits"] == 2
     assert db.tasks[t_dur["id"]]["failure_code"] == "TRIAL_DURATION_EXCEEDED"
 
-    # 3. Retry re-charges with retry_count=1; duration > 900 skips TRIAL and charges PAID
-    # Also simulate deleted provider FK (requested_model_provider_id=None) -> resolves to global & still charges!
+    # 3. Deleted provider FK (requested_model_provider_id=None) fails closed with MODEL_DISABLED (never switches to global)
     db.assets.append({"task_id": t_dur["id"], "user_id": u["id"], "asset_kind": "ORIGINAL", "storage_key": "k/dur", "cleanup_state": "REGISTERED"})
     db.tasks[t_dur["id"]]["duration_seconds"] = 1200.0
     db.tasks[t_dur["id"]]["status"] = "FAILED"
     db.tasks[t_dur["id"]]["requested_model_provider_id"] = None
+    with pytest.raises(errors.ConflictError) as exc_md:
+        task_service.request_retry(t_dur["id"], u["id"])
+    assert exc_md.value.code == "MODEL_DISABLED"
+
+    # Restoring original provider allows retry; duration > 900 skips TRIAL and charges PAID
+    db.tasks[t_dur["id"]]["requested_model_provider_id"] = global_pid
     task_service.request_retry(t_dur["id"], u["id"])
     assert db.tasks[t_dur["id"]]["retry_count"] == 1
     assert db.tasks[t_dur["id"]]["billing_bucket"] == "PAID"
@@ -1085,6 +1105,29 @@ def test_byok_omitted_asr_does_not_fall_back_to_global_asr(monkeypatch):
     ) == (None, None)
 
 
+def test_deleted_provider_never_falls_back_to_global(monkeypatch):
+    from app.services import model_provider_service, provider_factory
+
+    monkeypatch.setattr(
+        provider_factory.database,
+        "connect",
+        lambda **_kw: (_ for _ in ()).throw(AssertionError("must not query DB when provider_id is None")),
+    )
+    assert provider_factory._load_provider_for_task("video", None, "gpt-test", uuid4()) is None
+    assert provider_factory._load_provider_for_task("asr", None, "whisper-1", uuid4()) is None
+
+    class _Conn:
+        def execute(self, *_a, **_kw):
+            return _Cur(row={"role": "USER"})
+
+    monkeypatch.setattr(
+        model_provider_service,
+        "available_models_from_connection",
+        lambda *_a: (_ for _ in ()).throw(AssertionError("must return False immediately")),
+    )
+    assert model_provider_service.is_task_model_enabled(_Conn(), {"user_id": uuid4(), "requested_model": "gpt-test", "requested_model_provider_id": None}) is False
+
+
 def test_finalize_local_upload_enforces_trial_size_and_prefer_paid(monkeypatch, tmp_path):
     db = _FakeBillingDB()
     global_pid = db.add_provider(scope="global")
@@ -1153,12 +1196,16 @@ def test_redemption_code_format_and_lifecycle(monkeypatch):
     assert exc.value.code == "CODE_EXHAUSTED"
     assert db.commits > before
 
-    # Duplicate claim on multi-use code
+    # Duplicate claim on multi-use code after user changed email must NOT pollute redemption_claim_emails
     gen2 = redemption_service.generate_codes(count=1, credits=3, max_uses=5)
     redemption_service.redeem_code(_make_request(), SimpleNamespace(id=u1["id"]), gen2[0]["code"])
+    db.users[u1["id"]]["email_normalized"] = "u1-changed@example.com"
     with pytest.raises(errors.AppError) as exc:
         redemption_service.redeem_code(_make_request(), SimpleNamespace(id=u1["id"]), gen2[0]["code"])
     assert exc.value.code == "CODE_ALREADY_CLAIMED"
+    cid2 = next(cid for cid in db.codes if str(cid) == gen2[0]["id"])
+    assert (cid2, security.subject_digest("u1-changed@example.com")) not in db.claim_emails
+    db.users[u1["id"]]["email_normalized"] = "u1@example.com"
 
     # Deleting user and re-registering same email cannot re-claim same multi-use code
     u1_clone = db.add_user("u1@example.com")

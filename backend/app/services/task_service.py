@@ -78,10 +78,10 @@ def _asr_used_from_preloaded(task: dict, has_asr_call: bool, has_audio_asset: bo
 
 def _model_enabled_from_available(task: dict, enabled_by_provider: dict[str, set[str]]) -> bool:
     pid = task.get("requested_model_provider_id")
+    if pid is None:
+        return False
     model_id = task.get("requested_model")
-    if pid is not None:
-        return model_id in enabled_by_provider.get(str(pid), set())
-    return any(model_id in models for models in enabled_by_provider.values())
+    return model_id in enabled_by_provider.get(str(pid), set())
 
 
 def _load_task_relations(connection, tasks: list[dict], user: dict) -> dict:
@@ -310,6 +310,10 @@ def request_retry(task_id: UUID, user_id: UUID) -> dict:
             ).fetchone()
             if has_media is None:
                 raise ConflictError("MEDIA_EXPIRED", "原始视频文件已过保留期并被清理，请重新上传。")
+        if task.get("requested_model_provider_id") is None or (
+            task.get("requested_asr_model") and task.get("requested_asr_provider_id") is None
+        ):
+            raise ConflictError("MODEL_DISABLED", "原任务绑定的模型供应商已被删除或停用，请重新提交任务。")
         if not model_provider_service.is_task_model_enabled(connection, task):
             raise ConflictError("MODEL_DISABLED", "此任务的处理模型暂未启用。")
 

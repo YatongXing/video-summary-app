@@ -504,12 +504,11 @@ def is_task_model_enabled(connection, task: dict) -> bool:
     user_row = connection.execute("SELECT role FROM users WHERE id=%s", (user_id,)).fetchone()
     user_role = user_row["role"] if user_row else "USER"
     pid = task.get("requested_model_provider_id")
+    if pid is None:
+        return False
     model_id = task.get("requested_model")
-
     available = available_models_from_connection(connection, user_id, user_role)
-    if pid is not None:
-        return any(
-            g["provider_id"] == str(pid) and model_id in g["models"]
-            for g in available["video"]["providers"]
-        )
-    return any(model_id in g["models"] for g in available["video"]["providers"])
+    return any(
+        g["provider_id"] == str(pid) and model_id in g["models"]
+        for g in available["video"]["providers"]
+    )

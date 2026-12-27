@@ -226,15 +226,11 @@ def redeem_code(request: Request, user, raw_code: str) -> dict:
                 status=409,
             )
 
-        email_digest = security.subject_digest(user_row["email_normalized"])
-        email_claimed = connection.execute(
-            """INSERT INTO redemption_claim_emails (code_id, email_digest)
-               VALUES (%s, %s)
-               ON CONFLICT (code_id, email_digest) DO NOTHING
-               RETURNING email_digest""",
-            (code_row["id"], email_digest),
+        existing_claim = connection.execute(
+            "SELECT 1 FROM redemption_claims WHERE code_id = %s AND user_id = %s",
+            (code_row["id"], user.id),
         ).fetchone()
-        if email_claimed is None:
+        if existing_claim is not None:
             _fail_redeem(
                 connection,
                 keys,
@@ -244,15 +240,35 @@ def redeem_code(request: Request, user, raw_code: str) -> dict:
                 status=409,
             )
 
+        email_digest = security.subject_digest(user_row["email_normalized"])
         credits = int(code_row["credits"])
-        claim = connection.execute(
-            """INSERT INTO redemption_claims (code_id, user_id, credits_granted)
-               VALUES (%s, %s, %s)
-               ON CONFLICT (code_id, user_id) DO NOTHING
-               RETURNING id""",
-            (code_row["id"], user.id, credits),
-        ).fetchone()
-        if claim is None:
+        conflict_claim = False
+        with connection.transaction():
+            email_claimed = connection.execute(
+                """INSERT INTO redemption_claim_emails (code_id, email_digest)
+                   VALUES (%s, %s)
+                   ON CONFLICT (code_id, email_digest) DO NOTHING
+                   RETURNING email_digest""",
+                (code_row["id"], email_digest),
+            ).fetchone()
+            if email_claimed is None:
+                conflict_claim = True
+            else:
+                claim = connection.execute(
+                    """INSERT INTO redemption_claims (code_id, user_id, credits_granted)
+                       VALUES (%s, %s, %s)
+                       ON CONFLICT (code_id, user_id) DO NOTHING
+                       RETURNING id""",
+                    (code_row["id"], user.id, credits),
+                ).fetchone()
+                if claim is None:
+                    conflict_claim = True
+                    # Undo email digest insert cleanly via explicit delete (matches fake DBs and Postgres).
+                    connection.execute(
+                        "DELETE FROM redemption_claim_emails WHERE code_id = %s AND email_digest = %s",
+                        (code_row["id"], email_digest),
+                    )
+        if conflict_claim:
             _fail_redeem(
                 connection,
                 keys,

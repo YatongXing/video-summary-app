@@ -419,28 +419,33 @@ def verify_email_code(request: Request, response: Response, user: Principal, cod
 
         grant_amount = settings.trial_credits_on_verify
         if grant_amount > 0:
-            email_digest = security.subject_digest(user_row["email_normalized"])
-            email_claimed = connection.execute(
-                """INSERT INTO trial_grant_emails (email_digest)
-                   VALUES (%s)
-                   ON CONFLICT (email_digest) DO NOTHING
-                   RETURNING email_digest""",
-                (email_digest,),
+            event_key = f"trial_grant:{user.id}"
+            already_granted = connection.execute(
+                "SELECT 1 FROM credit_ledger WHERE event_key = %s",
+                (event_key,),
             ).fetchone()
-            if email_claimed is not None:
-                event_key = f"trial_grant:{user.id}"
-                inserted = connection.execute(
-                    """INSERT INTO credit_ledger (user_id, event_key, event_type, delta, bucket, meta)
-                       VALUES (%s, %s, 'TRIAL_GRANT', %s, 'TRIAL', '{}'::jsonb)
-                       ON CONFLICT (event_key) DO NOTHING
-                       RETURNING id""",
-                    (user.id, event_key, grant_amount),
+            if already_granted is None:
+                email_digest = security.subject_digest(user_row["email_normalized"])
+                email_claimed = connection.execute(
+                    """INSERT INTO trial_grant_emails (email_digest)
+                       VALUES (%s)
+                       ON CONFLICT (email_digest) DO NOTHING
+                       RETURNING email_digest""",
+                    (email_digest,),
                 ).fetchone()
-                if inserted is not None:
-                    connection.execute(
-                        "UPDATE users SET trial_credits = trial_credits + %s, updated_at = now() WHERE id = %s",
-                        (grant_amount, user.id),
-                    )
+                if email_claimed is not None:
+                    inserted = connection.execute(
+                        """INSERT INTO credit_ledger (user_id, event_key, event_type, delta, bucket, meta)
+                           VALUES (%s, %s, 'TRIAL_GRANT', %s, 'TRIAL', '{}'::jsonb)
+                           ON CONFLICT (event_key) DO NOTHING
+                           RETURNING id""",
+                        (user.id, event_key, grant_amount),
+                    ).fetchone()
+                    if inserted is not None:
+                        connection.execute(
+                            "UPDATE users SET trial_credits = trial_credits + %s, updated_at = now() WHERE id = %s",
+                            (grant_amount, user.id),
+                        )
 
         updated = connection.execute(
             f"""UPDATE users

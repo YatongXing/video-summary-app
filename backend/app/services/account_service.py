@@ -146,7 +146,10 @@ def delete_account(user: auth_service.Principal, current_password: str, request:
             (user.id,),
         ).fetchall()
         pending_intents = connection.execute(
-            "SELECT storage_key FROM upload_intents WHERE user_id=%s AND status='PENDING'",
+            """SELECT storage_key FROM upload_intents
+               WHERE user_id=%s
+                 AND (status='PENDING'
+                      OR (status IN ('EXPIRED', 'ABORTED') AND object_deleted_at IS NULL))""",
             (user.id,),
         ).fetchall()
         keys = list(dict.fromkeys([item["storage_key"] for item in assets] + [item["storage_key"] for item in pending_intents]))

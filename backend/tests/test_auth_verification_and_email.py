@@ -493,6 +493,8 @@ class _FakeAuthDB:
                         if c["id"] == cid:
                             c["consumed_at"] = datetime.now(timezone.utc)
                     return _FakeCur()
+                if s.startswith("SELECT 1 FROM credit_ledger WHERE event_key = %s"):
+                    return _FakeCur(row={"?column?": 1} if params[0] in db.ledger else None)
                 if s.startswith("INSERT INTO trial_grant_emails"):
                     digest = params[0]
                     if digest in db.trial_grant_emails:
@@ -690,6 +692,23 @@ def test_verify_email_expired_and_idempotent_trial_grant(monkeypatch):
     assert reverified["user"]["email_verified"] is True
     assert reverified["user"]["trial_credits"] == 0
     assert len(db.ledger) == 1
+
+    # Already-granted user who changes email & verifies new email must NOT pollute trial_grant_emails.
+    orig_user = db.add_user("granted@example.com", verified=False)
+    orig_digest = security.subject_digest("granted@example.com")
+    db.trial_grant_emails.add(orig_digest)
+    db.ledger[f"trial_grant:{orig_user['id']}"] = {"id": uuid4(), "user_id": orig_user["id"], "event_key": f"trial_grant:{orig_user['id']}", "delta": 1}
+    # Simulate user changed email to new-email@example.com and verifies it
+    orig_user["email_normalized"] = "new-email@example.com"
+    db.codes.clear()
+    db.codes.append({
+        "id": uuid4(), "user_id": orig_user["id"], "email_normalized": "new-email@example.com",
+        "purpose": "REGISTER_VERIFY", "code_hash": auth_service.hash_verification_code("112233"),
+        "attempt_count": 0, "expires_at": datetime.now(timezone.utc) + timedelta(minutes=15),
+        "consumed_at": None, "created_at": datetime.now(timezone.utc),
+    })
+    auth_service.verify_email_code(_make_request(), Response(), _principal_from(orig_user), "112233")
+    assert security.subject_digest("new-email@example.com") not in db.trial_grant_emails
 
     # Already-verified resend returns 409.
     with pytest.raises(errors.ConflictError) as exc:
