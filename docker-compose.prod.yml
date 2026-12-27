@@ -1,0 +1,145 @@
+x-app-build: &app-build
+  context: ./backend
+  target: runtime
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-app-env: &runtime-env
+  # External PostgreSQL (Supabase Free Session Pooler port 5432; NEVER 6543, NEVER Neon)
+  DATABASE_URL: ${DATABASE_URL}
+  DB_POOL_MIN_SIZE: ${DB_POOL_MIN_SIZE:-1}
+  DB_POOL_MAX_SIZE: ${DB_POOL_MAX_SIZE:-4}
+  TASK_DB_TIMEOUT_SECONDS: ${TASK_DB_TIMEOUT_SECONDS:-5}
+
+  # External S3-compatible object storage (Cloudflare R2)
+  S3_ENDPOINT_URL: ${S3_ENDPOINT_URL}
+  S3_PUBLIC_ENDPOINT_URL: ${S3_PUBLIC_ENDPOINT_URL:-}
+  S3_BUCKET: ${S3_BUCKET:-video-summary-private}
+  S3_ACCESS_KEY: ${S3_ACCESS_KEY}
+  S3_SECRET_KEY: ${S3_SECRET_KEY}
+  S3_REGION: ${S3_REGION:-auto}
+  S3_ADDRESSING_STYLE: ${S3_ADDRESSING_STYLE:-auto}
+  S3_PRESIGN_EXPIRES_SECONDS: ${S3_PRESIGN_EXPIRES_SECONDS:-900}
+
+  # Upload strategy
+  PRESIGNED_UPLOAD_ENABLED: ${PRESIGNED_UPLOAD_ENABLED:-true}
+  LEGACY_DIRECT_UPLOAD_ENABLED: ${LEGACY_DIRECT_UPLOAD_ENABLED:-true}
+
+  # Auth, cookies, secrets & SSRF guard
+  AUTH_COOKIE_SECURE: ${AUTH_COOKIE_SECURE:-true}
+  AUTH_SESSION_SECONDS: ${AUTH_SESSION_SECONDS:-28800}
+  AUTH_ALLOWED_ORIGINS: ${AUTH_ALLOWED_ORIGINS}
+  MODEL_SECRET_ENCRYPTION_KEY: ${MODEL_SECRET_ENCRYPTION_KEY}
+  ALLOW_PRIVATE_MODEL_URLS: ${ALLOW_PRIVATE_MODEL_URLS:-false}
+  SUPPORT_EMAIL: ${SUPPORT_EMAIL:-}
+
+  # Anti-abuse (Cloudflare Turnstile) & transactional email (Resend)
+  TURNSTILE_ENABLED: ${TURNSTILE_ENABLED:-true}
+  TURNSTILE_SITE_KEY: ${TURNSTILE_SITE_KEY:-}
+  TURNSTILE_SECRET_KEY: ${TURNSTILE_SECRET_KEY:-}
+  EMAIL_PROVIDER: ${EMAIL_PROVIDER:-resend}
+  RESEND_API_KEY: ${RESEND_API_KEY:-}
+  EMAIL_FROM: ${EMAIL_FROM:-}
+  ALLOW_LOG_EMAIL_IN_PROD: ${ALLOW_LOG_EMAIL_IN_PROD:-false}
+  EMAIL_VERIFICATION_REQUIRED: ${EMAIL_VERIFICATION_REQUIRED:-true}
+
+  # Hybrid billing & legacy quota compatibility
+  TRIAL_CREDITS_ON_VERIFY: ${TRIAL_CREDITS_ON_VERIFY:-1}
+  TRIAL_MAX_DURATION_SECONDS: ${TRIAL_MAX_DURATION_SECONDS:-900}
+  USER_CREDIT_LIMIT: ${USER_CREDIT_LIMIT:-1}
+  USER_CREDIT_RECOVERY_SECONDS: ${USER_CREDIT_RECOVERY_SECONDS:-21600}
+
+  # Low-RAM VPS tuning (2C2G + 4G Swap)
+  QUEUE_GLOBAL_CONCURRENCY: ${QUEUE_GLOBAL_CONCURRENCY:-2}
+  WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-1}
+  WORKER_LEASE_SECONDS: ${WORKER_LEASE_SECONDS:-60}
+  WORKER_HEARTBEAT_SECONDS: ${WORKER_HEARTBEAT_SECONDS:-10}
+  WORKER_POLL_SECONDS: ${WORKER_POLL_SECONDS:-1.0}
+  WORKER_IDLE_POLL_SECONDS: ${WORKER_IDLE_POLL_SECONDS:-2.5}
+  WORKER_SHUTDOWN_SECONDS: ${WORKER_SHUTDOWN_SECONDS:-10.0}
+  TASK_MAX_RETRIES: ${TASK_MAX_RETRIES:-20}
+  VISUAL_BATCH_CONCURRENCY: ${VISUAL_BATCH_CONCURRENCY:-2}
+  VISUAL_SAMPLE_INTERVAL_SECONDS: ${VISUAL_SAMPLE_INTERVAL_SECONDS:-6.0}
+  VISUAL_MAX_SAMPLES: ${VISUAL_MAX_SAMPLES:-240}
+  VISUAL_MAX_BATCHES: ${VISUAL_MAX_BATCHES:-20}
+
+  # Cleanup & storage retention (keeps R2 within 10GB free tier)
+  CLEANUP_ENABLED: ${CLEANUP_ENABLED:-true}
+  CLEANUP_POLL_SECONDS: ${CLEANUP_POLL_SECONDS:-30}
+  TASK_RETENTION_DAYS: ${TASK_RETENTION_DAYS:-30}
+  MEDIA_RETENTION_HOURS: ${MEDIA_RETENTION_HOURS:-24}
+
+  # Remote URL import (best-effort Beta)
+  URL_IMPORT_ENABLED: ${URL_IMPORT_ENABLED:-true}
+  BILIBILI_IMPORT_ENABLED: ${BILIBILI_IMPORT_ENABLED:-true}
+  YOUTUBE_IMPORT_ENABLED: ${YOUTUBE_IMPORT_ENABLED:-true}
+
+services:
+  api:
+    image: ${VSA_API_IMAGE:-video-summary-app-backend:prod}
+    pull_policy: ${VSA_PULL_POLICY:-missing}
+    build: *app-build
+    restart: unless-stopped
+    user: "10001:10001"
+    mem_limit: 512m
+    logging: *default-logging
+    networks: [app]
+    ports:
+      - "127.0.0.1:${API_PORT:-8000}:8000"
+    environment:
+      <<: *runtime-env
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8000/health/ready',timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+
+  pot-provider:
+    image: ${VSA_POT_PROVIDER_IMAGE:-brainicism/bgutil-ytdlp-pot-provider:latest}
+    pull_policy: ${VSA_PULL_POLICY:-missing}
+    restart: unless-stopped
+    init: true
+    mem_limit: 384m
+    logging: *default-logging
+    networks: [app]
+    environment:
+      HTTP_PROXY: ${YOUTUBE_PROXY:-}
+      HTTPS_PROXY: ${YOUTUBE_PROXY:-}
+      NO_PROXY: localhost,127.0.0.1,pot-provider,api
+
+  worker:
+    image: ${VSA_WORKER_IMAGE:-video-summary-app-backend:prod}
+    pull_policy: ${VSA_PULL_POLICY:-missing}
+    build: *app-build
+    restart: unless-stopped
+    user: "10001:10001"
+    mem_limit: 1280m
+    logging: *default-logging
+    networks: [app]
+    environment:
+      <<: *runtime-env
+      SUMMARY_TIMEOUT_SECONDS: ${SUMMARY_TIMEOUT_SECONDS:-3600}
+      YOUTUBE_PROXY: ${YOUTUBE_PROXY:-}
+      YOUTUBE_COOKIES_FILE: ${YOUTUBE_COOKIES_FILE:-}
+      YOUTUBE_POT_SERVER_URL: ${YOUTUBE_POT_SERVER_URL:-http://pot-provider:4416}
+    command: ["python", "-m", "app.worker"]
+    depends_on:
+      api:
+        condition: service_healthy
+      pot-provider:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "python", "-m", "app.worker", "--healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+networks:
+  app:
+    driver: bridge
