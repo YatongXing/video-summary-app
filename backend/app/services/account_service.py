@@ -47,7 +47,16 @@ def update_username(user: auth_service.Principal, username: str, response: Respo
 
 
 def update_email(user: auth_service.Principal, current_password: str, new_email: str, request: Request, response: Response) -> dict:
+    settings = get_settings()
+    rate_keys = [
+        ("update_email_actor", security.subject_digest(str(user.id)), 5),
+        ("update_email_target", security.subject_digest(new_email), 3),
+    ]
     with database.connect() as connection:
+        wait = security.enforce_fixed_window_rate(connection, rate_keys, window_seconds=settings.auth_window_seconds)
+        if wait > 0:
+            connection.commit()
+            raise RateLimitError("RATE_LIMITED", "Please try again later", retry_after=wait)
         row = _verify_current_password(connection, request, user, current_password)
         if new_email == row["email_normalized"]:
             response.headers["Cache-Control"] = "no-store"
@@ -65,16 +74,18 @@ def update_email(user: auth_service.Principal, current_password: str, new_email:
                     (user.id,),
                 )
         except psycopg.errors.UniqueViolation:
+            connection.commit()
             raise ConflictError("EMAIL_IN_USE", "Email already in use") from None
         connection.execute(
             "DELETE FROM auth_limits WHERE scope=%s AND subject_hash=%s",
             ("login_account", security.subject_digest(row["email_normalized"])),
         )
-    if get_settings().email_verification_required:
+    if settings.email_verification_required:
         auth_service.issue_and_send_register_verification(
             user_id=updated["id"],
             email=updated["email_normalized"],
             language=updated["language_preference"],
+            enforce_cooldown=True,
         )
     response.headers["Cache-Control"] = "no-store"
     return {"user": auth_service.user_json(updated)}

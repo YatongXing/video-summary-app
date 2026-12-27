@@ -10,7 +10,7 @@ import logging
 import secrets
 from uuid import UUID
 
-from fastapi import Depends, Request, Response
+from fastapi import BackgroundTasks, Depends, Request, Response
 
 from app.core import database, security
 from app.core.config import get_settings
@@ -238,14 +238,20 @@ def _send_verification_email_safely(*, to_email: str, code: str, purpose: str, l
         return False
 
 
-def issue_and_send_register_verification(*, user_id, email: str, language: str) -> bool:
+def issue_and_send_register_verification(
+    *,
+    user_id,
+    email: str,
+    language: str,
+    enforce_cooldown: bool = True,
+) -> bool:
     with database.connect() as connection:
         code = _issue_verification_code(
             connection,
             user_id=user_id,
             email_normalized=email,
             purpose=PURPOSE_REGISTER_VERIFY,
-            enforce_cooldown=False,
+            enforce_cooldown=enforce_cooldown,
         )
     if code is None:
         return False
@@ -491,6 +497,7 @@ def forgot_password(
     *,
     email: str,
     turnstile_token: str | None = None,
+    background_tasks: BackgroundTasks | None = None,
 ) -> dict:
     security.check_origin(request)
     settings = get_settings()
@@ -520,12 +527,21 @@ def forgot_password(
                 enforce_cooldown=True,
             )
     if code is not None:
-        _send_verification_email_safely(
-            to_email=email,
-            code=code,
-            purpose=PURPOSE_PASSWORD_RESET,
-            language=target_lang,
-        )
+        if background_tasks is not None:
+            background_tasks.add_task(
+                _send_verification_email_safely,
+                to_email=email,
+                code=code,
+                purpose=PURPOSE_PASSWORD_RESET,
+                language=target_lang,
+            )
+        else:
+            _send_verification_email_safely(
+                to_email=email,
+                code=code,
+                purpose=PURPOSE_PASSWORD_RESET,
+                language=target_lang,
+            )
     response.headers["Cache-Control"] = "no-store"
     return {"ok": True}
 

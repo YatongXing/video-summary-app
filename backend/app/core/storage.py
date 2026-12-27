@@ -48,6 +48,9 @@ def _build_client(
         "read_timeout": read_timeout,
         "retries": {"max_attempts": max_attempts},
         "s3": {"addressing_style": settings.s3_addressing_style},
+        # Required for Cloudflare R2 & S3-compatible stores with boto3>=1.36 / botocore>=1.36.
+        "request_checksum_calculation": "when_required",
+        "response_checksum_validation": "when_required",
     }
     if signature_version:
         config_kwargs["signature_version"] = signature_version

@@ -35,6 +35,7 @@ def public_config(response: Response):
         "email_verification_required": settings.email_verification_required,
         "trial_credits_on_verify": settings.trial_credits_on_verify,
         "trial_max_duration_seconds": settings.trial_max_duration_seconds,
+        "trial_max_upload_bytes": settings.trial_max_upload_bytes,
         "presigned_upload_enabled": settings.presigned_upload_enabled,
         "legacy_direct_upload_enabled": settings.legacy_direct_upload_enabled,
     }

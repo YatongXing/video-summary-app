@@ -100,8 +100,8 @@ def database_ready() -> bool:
     if not settings.database_url:
         return False
     try:
-        with psycopg.connect(settings.database_url, connect_timeout=2) as connection:
+        with connect(bounded=True) as connection:
             connection.execute("SELECT 1")
         return True
-    except (psycopg.Error, ValueError, OSError):
+    except Exception:
         return False

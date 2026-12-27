@@ -125,6 +125,7 @@ class Settings:
     email_verification_required: bool
     trial_credits_on_verify: int
     trial_max_duration_seconds: int
+    trial_max_upload_bytes: int
     presigned_upload_enabled: bool
     legacy_direct_upload_enabled: bool
     s3_public_endpoint_url: str
@@ -212,6 +213,7 @@ def load_settings() -> Settings:
         email_verification_required=_bool_env("EMAIL_VERIFICATION_REQUIRED", True),
         trial_credits_on_verify=_int_env("TRIAL_CREDITS_ON_VERIFY", 1, minimum=0),
         trial_max_duration_seconds=_int_env("TRIAL_MAX_DURATION_SECONDS", 900, minimum=60),
+        trial_max_upload_bytes=_int_env("TRIAL_MAX_UPLOAD_BYTES", 200_000_000, minimum=1024),
         presigned_upload_enabled=_bool_env("PRESIGNED_UPLOAD_ENABLED", True),
         legacy_direct_upload_enabled=_bool_env("LEGACY_DIRECT_UPLOAD_ENABLED", True),
         s3_public_endpoint_url=os.getenv("S3_PUBLIC_ENDPOINT_URL", "").strip(),

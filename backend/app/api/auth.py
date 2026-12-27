@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 
-from fastapi import APIRouter, Depends, Request, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.core import security
@@ -143,12 +143,18 @@ def resend_verification(
 
 
 @router.post("/forgot-password")
-def forgot_password(data: ForgotPasswordRequest, request: Request, response: Response):
+def forgot_password(
+    data: ForgotPasswordRequest,
+    request: Request,
+    response: Response,
+    background_tasks: BackgroundTasks,
+):
     return auth_service.forgot_password(
         request,
         response,
         email=data.email,
         turnstile_token=data.turnstile_token,
+        background_tasks=background_tasks,
     )
 
 

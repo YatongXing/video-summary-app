@@ -9,7 +9,7 @@ from uuid import UUID
 
 from app.core import database, security
 from app.core.config import get_settings
-from app.core.errors import AppError, ConflictError, NotFoundError, RateLimitError
+from app.core.errors import AppError, ConflictError, InputError, NotFoundError, RateLimitError
 from app.services import model_provider_service, quota_service
 
 REFUNDABLE = frozenset({"INTERNAL", "EXTERNAL_TIMEOUT", "EXTERNAL_RATE_LIMIT", "EXTERNAL_UNAVAILABLE", "UNKNOWN"})
@@ -312,11 +312,35 @@ def request_retry(task_id: UUID, user_id: UUID) -> dict:
         if not model_provider_service.is_task_model_enabled(connection, task):
             raise ConflictError("MODEL_DISABLED", "此任务的处理模型暂未启用。")
 
+        try:
+            _resolved_model, resolved_model_pid = model_provider_service.validate_user_model_choice(
+                connection,
+                user_id,
+                user["role"],
+                "video",
+                task["requested_model"],
+                str(task["requested_model_provider_id"]) if task.get("requested_model_provider_id") else None,
+            )
+            if task.get("requested_asr_model"):
+                _resolved_asr, resolved_asr_pid = model_provider_service.validate_user_model_choice(
+                    connection,
+                    user_id,
+                    user["role"],
+                    "asr",
+                    task["requested_asr_model"],
+                    str(task["requested_asr_provider_id"]) if task.get("requested_asr_provider_id") else None,
+                    optional=False,
+                )
+            else:
+                resolved_asr_pid = None
+        except InputError:
+            raise ConflictError("MODEL_DISABLED", "此任务的处理模型暂未启用。") from None
+
         next_retry_count = task["retry_count"] + 1
         uses_global = quota_service.uses_global_provider(
             connection,
-            task.get("requested_model_provider_id"),
-            task.get("requested_asr_provider_id"),
+            resolved_model_pid,
+            resolved_asr_pid,
         )
         duration = float(task["duration_seconds"]) if task.get("duration_seconds") is not None else None
         billing_bucket, billing_amount = quota_service.charge_for_task_enqueue(
@@ -333,10 +357,20 @@ def request_retry(task_id: UUID, user_id: UUID) -> dict:
             """UPDATE tasks
                SET status='QUEUED', stage='QUEUED', retry_count=%s,
                    cooldown_until=%s, failure_category=NULL, failure_code=NULL,
+                   requested_model_provider_id=%s, requested_asr_provider_id=%s,
                    billing_bucket=%s, billing_amount=%s,
                    submitted_at=%s, started_at=NULL, finished_at=NULL
                WHERE id=%s""",
-            (next_retry_count, cooldown_until, billing_bucket, billing_amount, now, task_id),
+            (
+                next_retry_count,
+                cooldown_until,
+                resolved_model_pid,
+                resolved_asr_pid,
+                billing_bucket,
+                billing_amount,
+                now,
+                task_id,
+            ),
         )
         return serialize_task(connection, lock_task(connection, task_id, user_id), user, now)
 

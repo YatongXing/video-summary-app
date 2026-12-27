@@ -22,8 +22,10 @@ from app.sources.registry import resolve_url
 
 MAX_PENDING_UPLOAD_INTENTS = 10
 MAX_PENDING_UPLOAD_BYTES_CAP = 4_000_000_000
-PRESIGN_ACTOR_LIMIT_PER_MIN = 20
-PRESIGN_SOURCE_LIMIT_PER_MIN = 40
+PRESIGN_ACTOR_LIMIT_PER_MIN = 10
+PRESIGN_SOURCE_LIMIT_PER_MIN = 20
+TRIAL_RECENT_FAIL_WINDOW_MINUTES = 10
+TRIAL_RECENT_FAIL_LIMIT = 3
 
 
 def safe_filename(value: str) -> str:
@@ -267,6 +269,20 @@ def submit_url_task(
     }
 
 
+def _revert_intent_for_cleanup(intent_id, from_status: str) -> None:
+    """Revert a failed-delete intent to already-expired PENDING so cleanup_service retries deleting it."""
+    try:
+        with database.connect(bounded=True) as connection:
+            connection.execute(
+                """UPDATE upload_intents
+                   SET status = 'PENDING', expires_at = LEAST(expires_at, now() - interval '1 second')
+                   WHERE id = %s AND status = %s""",
+                (intent_id, from_status),
+            )
+    except Exception:
+        pass
+
+
 def _abort_intent_and_delete(intent_id, storage_key: str) -> None:
     """Abort a PENDING intent and delete its object only if this call transitioned it."""
     aborted = False
@@ -282,8 +298,8 @@ def _abort_intent_and_delete(intent_id, storage_key: str) -> None:
             aborted = row is not None
     except Exception:
         aborted = False
-    if aborted:
-        storage.delete_object(storage_key)
+    if aborted and not storage.delete_object(storage_key):
+        _revert_intent_for_cleanup(intent_id, "ABORTED")
 
 
 def create_presigned_upload(
@@ -323,7 +339,30 @@ def create_presigned_upload(
         if wait > 0:
             connection.commit()
             raise RateLimitError("RATE_LIMITED", "请求过于频繁，请稍后重试。", retry_after=wait)
-        connection.execute("SELECT id FROM users WHERE id = %s FOR UPDATE", (user_id,)).fetchone()
+        user_row = connection.execute(
+            "SELECT id, role, paid_credits FROM users WHERE id = %s FOR UPDATE",
+            (user_id,),
+        ).fetchone()
+        if (
+            user_row is not None
+            and user_row["role"] != "ADMIN"
+            and int(user_row.get("paid_credits") or 0) <= 0
+            and declared_bytes > settings.trial_max_upload_bytes
+        ):
+            has_personal_video = connection.execute(
+                """SELECT 1 FROM model_providers
+                   WHERE owner_user_id = %s AND scope = 'personal' AND category = 'video' AND enabled = true
+                   LIMIT 1""",
+                (user_id,),
+            ).fetchone()
+            if has_personal_video is None:
+                connection.commit()
+                max_mb = max(1, settings.trial_max_upload_bytes // 1_000_000)
+                raise InputError(
+                    "TRIAL_FILE_TOO_LARGE",
+                    f"体验额度单次上传不能超过 {max_mb} MB，请充值积分或使用自带 API Key。",
+                    413,
+                )
         pending_row = connection.execute(
             """SELECT count(*) AS n, COALESCE(sum(declared_bytes), 0) AS total_bytes
                FROM upload_intents
@@ -399,7 +438,8 @@ def complete_presigned_upload(
             )
             expired_key = intent["storage_key"]
     if expired_key is not None:
-        storage.delete_object(expired_key)
+        if not storage.delete_object(expired_key):
+            _revert_intent_for_cleanup(intent_id, "EXPIRED")
         raise AppError("UPLOAD_INTENT_EXPIRED", "上传链接已过期，请重新上传。", status=410)
 
     storage_key = intent["storage_key"]
@@ -425,9 +465,13 @@ def complete_presigned_upload(
 
     # Single atomic DB transaction: on validation/billing/DB error the transaction rolls back
     # cleanly while leaving the intent PENDING and the S3 object intact for retry.
+    settings = get_settings()
     race_expired_key: str | None = None
     with database.connect(bounded=True) as connection:
-        connection.execute("SELECT id FROM users WHERE id = %s FOR UPDATE", (user_id,)).fetchone()
+        user_row = connection.execute(
+            "SELECT id, role, paid_credits FROM users WHERE id = %s FOR UPDATE",
+            (user_id,),
+        ).fetchone()
         locked_intent = connection.execute(
             "SELECT * FROM upload_intents WHERE id = %s AND user_id = %s FOR UPDATE",
             (intent_id, user_id),
@@ -456,6 +500,35 @@ def complete_presigned_upload(
                 optional=True,
             )
             uses_global = quota_service.uses_global_provider(connection, model_pid, asr_pid)
+            if (
+                uses_global
+                and user_row is not None
+                and user_row["role"] != "ADMIN"
+                and int(user_row.get("paid_credits") or 0) <= 0
+            ):
+                if actual_size > settings.trial_max_upload_bytes:
+                    max_mb = max(1, settings.trial_max_upload_bytes // 1_000_000)
+                    raise InputError(
+                        "TRIAL_FILE_TOO_LARGE",
+                        f"体验额度单次上传不能超过 {max_mb} MB，请充值积分或使用自带 API Key。",
+                        413,
+                    )
+                fail_cutoff = datetime.now(timezone.utc) - timedelta(minutes=TRIAL_RECENT_FAIL_WINDOW_MINUTES)
+                recent_fails = int(
+                    connection.execute(
+                        """SELECT count(*) AS n FROM tasks
+                           WHERE user_id = %s AND billing_bucket = 'TRIAL'
+                             AND status = 'FAILED' AND failure_category = 'USER_INPUT'
+                             AND finished_at >= %s""",
+                        (user_id, fail_cutoff),
+                    ).fetchone()["n"]
+                )
+                if recent_fails >= TRIAL_RECENT_FAIL_LIMIT:
+                    raise RateLimitError(
+                        "TRIAL_RATE_LIMITED",
+                        "体验任务近期校验失败次数过多，请稍后再试或使用自带 API Key。",
+                        retry_after=TRIAL_RECENT_FAIL_WINDOW_MINUTES * 60,
+                    )
             row = connection.execute(
                 """INSERT INTO tasks (
                        user_id, source_type, combine_visual, display_filename, duration_seconds,
@@ -504,7 +577,8 @@ def complete_presigned_upload(
             )
 
     if race_expired_key is not None:
-        storage.delete_object(race_expired_key)
+        if not storage.delete_object(race_expired_key):
+            _revert_intent_for_cleanup(intent_id, "EXPIRED")
         raise AppError("UPLOAD_INTENT_EXPIRED", "上传链接已过期，请重新上传。", status=410)
 
     return {

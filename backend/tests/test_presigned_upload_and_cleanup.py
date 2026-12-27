@@ -15,6 +15,7 @@ from fastapi import Response
 from fastapi.testclient import TestClient
 import pytest
 
+from app.api import health as health_api
 from app.core import config, errors, migrations, security, storage
 from app.main import create_app
 from app.services import (
@@ -61,6 +62,29 @@ def test_validate_s3_public_endpoint_url_rejects_invalid(monkeypatch, bad_url):
 def test_validate_object_key_rejects_unsafe_keys(bad_key):
     with pytest.raises(ValueError, match="Invalid object storage key"):
         storage._validate_object_key(bad_key)
+
+
+def test_presigned_put_url_r2_no_sdk_checksum(monkeypatch):
+    monkeypatch.setenv("S3_ENDPOINT_URL", "https://acct.r2.cloudflarestorage.com")
+    monkeypatch.setenv("S3_PUBLIC_ENDPOINT_URL", "https://acct.r2.cloudflarestorage.com")
+    monkeypatch.setenv("S3_BUCKET", "vsa-r2")
+    monkeypatch.setenv("S3_REGION", "auto")
+    monkeypatch.setenv("S3_ACCESS_KEY", "test-ak")
+    monkeypatch.setenv("S3_SECRET_KEY", "test-sk")
+    monkeypatch.setenv("S3_ADDRESSING_STYLE", "auto")
+    config.reset_settings_cache()
+    try:
+        url = storage.generate_presigned_put_url(
+            "uploads/u1/sample.mp4",
+            content_type="video/mp4",
+            expires_seconds=300,
+            content_length=1234,
+        )
+        lower = url.lower()
+        assert "x-amz-sdk-checksum-algorithm" not in lower
+        assert "x-amz-checksum-" not in lower
+    finally:
+        config.reset_settings_cache()
 
 
 def test_presigned_put_url_uses_public_endpoint_and_object_metadata(monkeypatch):
@@ -182,6 +206,23 @@ class _FakeUploadDB:
                 if s.startswith("UPDATE auth_limits SET failure_count=failure_count+1"):
                     db.limits[(params[0], params[1])]["failure_count"] += 1
                     return _Cur()
+                if s.startswith("SELECT id, role, paid_credits FROM users WHERE id = %s FOR UPDATE"):
+                    u = db.users.get(params[0])
+                    return _Cur(row={"id": u["id"], "role": u["role"], "paid_credits": u["paid_credits"]} if u else None)
+                if s.startswith("SELECT 1 FROM model_providers WHERE owner_user_id = %s"):
+                    return _Cur(row=None)
+                if s.startswith("SELECT count(*) AS n FROM tasks WHERE user_id = %s AND billing_bucket = 'TRIAL'"):
+                    uid, cutoff = params
+                    n = sum(
+                        1 for t in db.tasks.values()
+                        if t["user_id"] == uid
+                        and t.get("billing_bucket") == "TRIAL"
+                        and t.get("status") == "FAILED"
+                        and t.get("failure_category") == "USER_INPUT"
+                        and t.get("finished_at") is not None
+                        and t["finished_at"] >= cutoff
+                    )
+                    return _Cur(row={"n": n})
                 if s.startswith("SELECT id FROM users WHERE id = %s FOR UPDATE"):
                     u = db.users.get(params[0])
                     return _Cur(row={"id": u["id"]} if u else None)
@@ -267,6 +308,12 @@ class _FakeUploadDB:
                         it["status"] = "EXPIRED"
                         return _Cur(row={"storage_key": it["storage_key"]})
                     return _Cur(row=None)
+                if s.startswith("UPDATE upload_intents SET status = 'PENDING', expires_at = LEAST"):
+                    it = db.intents.get(params[0])
+                    if it and it["status"] == params[1]:
+                        it["status"] = "PENDING"
+                        it["expires_at"] = datetime.now(timezone.utc) - timedelta(seconds=1)
+                    return _Cur()
                 if s.startswith("UPDATE upload_intents SET status = 'PENDING' WHERE id = %s AND status = 'EXPIRED'"):
                     it = db.intents.get(params[0])
                     if it and it["status"] == "EXPIRED":
@@ -415,7 +462,13 @@ def test_presign_validation_and_pending_cap(monkeypatch):
         assert res["headers"]["Content-Type"] == "video/mp4"
     assert signed_lengths == [500] * ingest_service.MAX_PENDING_UPLOAD_INTENTS
 
-    # 11th rejected
+    # 11th within 1 minute hits presign rate limit (10/min)
+    with pytest.raises(errors.RateLimitError) as exc_rl:
+        ingest_service.create_presigned_upload(u["id"], filename="extra_rl.mp4", declared_bytes=500)
+    assert exc_rl.value.code == "RATE_LIMITED"
+
+    # After rate limit window clears, 11th pending intent hits TOO_MANY_PENDING_UPLOADS
+    db.limits.clear()
     with pytest.raises(errors.RateLimitError) as exc:
         ingest_service.create_presigned_upload(u["id"], filename="extra.mp4", declared_bytes=500)
     assert exc.value.code == "TOO_MANY_PENDING_UPLOADS"
@@ -435,6 +488,16 @@ def test_presign_validation_and_pending_cap(monkeypatch):
         ingest_service.create_presigned_upload(u["id"], filename="clip.mp4", declared_bytes=500)
     assert exc.value.code == "PRESIGNED_UPLOAD_DISABLED"
     assert exc.value.status == 403
+
+    # Trial-only upload size cap
+    u_trial = db.add_user(trial_credits=1, paid_credits=0)
+    monkeypatch.setenv("PRESIGNED_UPLOAD_ENABLED", "true")
+    monkeypatch.setenv("TRIAL_MAX_UPLOAD_BYTES", "2000")
+    config.reset_settings_cache()
+    with pytest.raises(errors.InputError) as exc_sz:
+        ingest_service.create_presigned_upload(u_trial["id"], filename="big.mp4", declared_bytes=2001)
+    assert exc_sz.value.code == "TRIAL_FILE_TOO_LARGE"
+    assert exc_sz.value.status == 413
     config.reset_settings_cache()
 
 
@@ -503,6 +566,35 @@ def test_complete_presigned_upload_lifecycle_and_safety(monkeypatch):
     assert exc.value.code == "INSUFFICIENT_CREDITS"
     assert db.intents[id_nocred]["status"] == "PENDING"
     assert db.intents[id_nocred]["storage_key"] not in deleted
+
+    # Failed S3 delete during abort reverts intent to expired PENDING so cleanup retries it
+    p_faildel = ingest_service.create_presigned_upload(u1["id"], filename="faildel.mp4", declared_bytes=500)
+    id_faildel = uuid4().__class__(p_faildel["intent_id"])
+    monkeypatch.setattr(ingest_service.storage, "object_metadata", lambda _k: {"ContentLength": 499})
+    monkeypatch.setattr(ingest_service.storage, "delete_object", lambda _k: False)
+    with pytest.raises(errors.InputError) as exc_fd:
+        ingest_service.complete_presigned_upload(u1["id"], id_faildel)
+    assert exc_fd.value.code == "SIZE_MISMATCH"
+    assert db.intents[id_faildel]["status"] == "PENDING"
+    assert db.intents[id_faildel]["expires_at"] < datetime.now(timezone.utc)
+    monkeypatch.setattr(ingest_service.storage, "object_metadata", lambda _k: {"ContentLength": 500})
+    monkeypatch.setattr(ingest_service.storage, "delete_object", lambda key: deleted.append(key) or True)
+
+    # Recent repeated TRIAL USER_INPUT failures block completion with 429 TRIAL_RATE_LIMITED
+    for _ in range(3):
+        tid = uuid4()
+        db.tasks[tid] = {
+            "id": tid,
+            "user_id": u1["id"],
+            "billing_bucket": "TRIAL",
+            "status": "FAILED",
+            "failure_category": "USER_INPUT",
+            "finished_at": datetime.now(timezone.utc) - timedelta(minutes=1),
+        }
+    with pytest.raises(errors.RateLimitError) as exc_trl:
+        ingest_service.complete_presigned_upload(u1["id"], id1)
+    assert exc_trl.value.code == "TRIAL_RATE_LIMITED"
+    db.tasks.clear()
 
     # Happy path -> COMPLETED, task queued with duration_seconds=None, trial credit charged, replay rejected 409
     done = ingest_service.complete_presigned_upload(u1["id"], id1)
@@ -718,11 +810,34 @@ def test_migrations_ready_and_cleanup_stale_work_dirs(monkeypatch, tmp_path):
             return _Cur(rows=self._rows)
 
     monkeypatch.setattr(migrations.psycopg, "connect", lambda *_a, **_kw: _Conn([("001_test.sql", digest)]))
-    assert migrations.migrations_ready("postgresql://u:p@localhost:5432/db", directory=mig_dir) is True
+    migrations.reset_migrations_ready_cache()
+    assert migrations.migrations_ready("postgresql://u:p@localhost:5432/db", directory=mig_dir, cache_ttl_seconds=30.0) is True
+    # Cached hit does not re-query DB even if connection would fail
+    monkeypatch.setattr(migrations.psycopg, "connect", lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("should use cache")))
+    assert migrations.migrations_ready("postgresql://u:p@localhost:5432/db", directory=mig_dir, cache_ttl_seconds=30.0) is True
+    migrations.reset_migrations_ready_cache()
     monkeypatch.setattr(migrations.psycopg, "connect", lambda *_a, **_kw: _Conn([("001_test.sql", "wrong")]))
-    assert migrations.migrations_ready("postgresql://u:p@localhost:5432/db", directory=mig_dir) is False
+    assert migrations.migrations_ready("postgresql://u:p@localhost:5432/db", directory=mig_dir, cache_ttl_seconds=0.0) is False
     monkeypatch.setattr(migrations.psycopg, "connect", lambda *_a, **_kw: _Conn([]))
-    assert migrations.migrations_ready("postgresql://u:p@localhost:5432/db", directory=mig_dir) is False
+    assert migrations.migrations_ready("postgresql://u:p@localhost:5432/db", directory=mig_dir, cache_ttl_seconds=0.0) is False
+
+    # /health/ready uses single pooled database.connect() call
+    monkeypatch.setenv("DATABASE_URL", "postgresql://u:p@localhost:5432/db")
+    config.reset_settings_cache()
+    connect_calls = 0
+
+    @contextmanager
+    def fake_pool_connect(bounded=True):
+        nonlocal connect_calls
+        connect_calls += 1
+        yield _Conn([("001_test.sql", digest)])
+
+    monkeypatch.setattr(health_api.database, "connect", fake_pool_connect)
+    monkeypatch.setattr(health_api.migrations, "migrations_ready", lambda connection=None: connection is not None)
+    monkeypatch.setattr(health_api.storage, "object_store_ready", lambda: True)
+    assert health_api.ready() == {"status": "ready"}
+    assert connect_calls == 1
+    config.reset_settings_cache()
 
     # cleanup_stale_work_dirs
     work = tmp_path / "work"

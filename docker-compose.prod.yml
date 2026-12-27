@@ -52,6 +52,7 @@ x-app-env: &runtime-env
   # Hybrid billing & legacy quota compatibility
   TRIAL_CREDITS_ON_VERIFY: ${TRIAL_CREDITS_ON_VERIFY:-1}
   TRIAL_MAX_DURATION_SECONDS: ${TRIAL_MAX_DURATION_SECONDS:-900}
+  TRIAL_MAX_UPLOAD_BYTES: ${TRIAL_MAX_UPLOAD_BYTES:-200000000}
   USER_CREDIT_LIMIT: ${USER_CREDIT_LIMIT:-1}
   USER_CREDIT_RECOVERY_SECONDS: ${USER_CREDIT_RECOVERY_SECONDS:-21600}
 
@@ -123,7 +124,7 @@ services:
     restart: unless-stopped
     user: "10001:10001"
     mem_limit: 1280m
-    stop_grace_period: 15s
+    stop_grace_period: 25s
     logging: *default-logging
     networks: [app]
     # Optional YouTube cookies mount (read-only). Uncomment both lines and set

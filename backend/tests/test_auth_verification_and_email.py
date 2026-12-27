@@ -9,7 +9,7 @@ import re
 from types import SimpleNamespace
 from uuid import uuid4
 
-from fastapi import Response
+from fastapi import BackgroundTasks, Response
 from fastapi.testclient import TestClient
 import httpx
 import pytest
@@ -731,6 +731,16 @@ def test_forgot_and_reset_password_anti_enumeration_and_session_revocation(monke
         auth_service.reset_password(_make_request(), Response(), email="nobody@example.com", code="123456", new_password="NewPassword!2")
     assert exc_missing.value.code == "INVALID_CODE"
 
+    # BackgroundTasks schedules email asynchronously (no synchronous send during response).
+    bg = BackgroundTasks()
+    db.codes[0]["created_at"] = datetime.now(timezone.utc) - timedelta(seconds=120)
+    assert auth_service.forgot_password(_make_request(), Response(), email="active@example.com", background_tasks=bg) == {"ok": True}
+    assert len(sender.sent) == 1  # not sent synchronously yet!
+    assert len(bg.tasks) == 1
+    bg.tasks[0].func(*bg.tasks[0].args, **bg.tasks[0].kwargs)
+    assert len(sender.sent) == 2
+    reset_code = sender.sent[1]["code"]
+
     # Seed login_account limit to verify reset clears it.
     login_key = ("login_account", security.subject_digest("active@example.com"))
     db.limits[login_key] = {
@@ -791,6 +801,17 @@ def test_update_email_resets_verification_and_delete_account_clean(monkeypatch):
     with pytest.raises(errors.AuthError) as exc_stale:
         auth_service.reset_password(_make_request(), Response(), email="new@example.com", code=stale_reset_code, new_password="NewPassword!9")
     assert exc_stale.value.code == "INVALID_CODE"
+
+    # Repeated update_email hits actor fixed-window rate limit (5 per window).
+    for i in range(4):
+        with pytest.raises(errors.AuthError):
+            account_service.update_email(_principal_from(db.users[user_row["id"]]), "wrong", f"t{i}@example.com", _make_request(), Response())
+    with pytest.raises(errors.RateLimitError) as exc_rl:
+        account_service.update_email(_principal_from(db.users[user_row["id"]]), "CurrentPassword!1", "t5@example.com", _make_request(), Response())
+    assert exc_rl.value.status == 429
+
+    # Reset rate limits so delete_account can proceed.
+    db.limits.clear()
 
     # delete_account must not reference removed multi-account helpers.
     resp = Response()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import copy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -241,6 +242,17 @@ class _FakeBillingDB:
                     return _Cur(row=dict(db.users[uid]))
 
                 # credit_ledger
+                if s.startswith("SELECT user_id, bucket, delta FROM credit_ledger WHERE event_key = %s"):
+                    row = db.ledger.get(params[0])
+                    return _Cur(
+                        row={
+                            "user_id": row["user_id"],
+                            "bucket": row["bucket"],
+                            "delta": row["delta"],
+                        }
+                        if row
+                        else None
+                    )
                 if s.startswith("SELECT id, user_id, bucket, delta FROM credit_ledger WHERE event_key = %s"):
                     row = db.ledger.get(params[0])
                     return _Cur(
@@ -449,8 +461,14 @@ class _FakeBillingDB:
                     t["finished_at"] = now
                     return _Cur()
                 if s.startswith("UPDATE tasks SET status='QUEUED', stage='QUEUED', retry_count=%s"):
-                    retry_count, cooldown, bucket, amount, now, tid = params
-                    t = db.tasks[tid]
+                    if "requested_model_provider_id=%s" in s:
+                        retry_count, cooldown, mpid, asr_pid, bucket, amount, now, tid = params
+                        t = db.tasks[tid]
+                        t["requested_model_provider_id"] = mpid
+                        t["requested_asr_provider_id"] = asr_pid
+                    else:
+                        retry_count, cooldown, bucket, amount, now, tid = params
+                        t = db.tasks[tid]
                     t["status"] = "QUEUED"
                     t["stage"] = "QUEUED"
                     t["retry_count"] = retry_count
@@ -520,20 +538,23 @@ class _FakeBillingDB:
 
         @contextmanager
         def _ctx():
-            yield _Conn()
-            db.commits += 1
+            snapshot = copy.deepcopy((db.users, db.tasks, db.assets, db.ledger, db.codes, db.claims, db.limits))
+            try:
+                yield _Conn()
+                db.commits += 1
+            except BaseException:
+                db.users, db.tasks, db.assets, db.ledger, db.codes, db.claims, db.limits = snapshot
+                raise
 
         return _ctx()
 
 
 def _stub_model_choices(monkeypatch, *, video_pid=None, asr_pid=None):
-    monkeypatch.setattr(
-        ingest_service.model_provider_service,
-        "validate_user_model_choice",
-        lambda _conn, _uid, _role, cat, _m, _p, optional=False: (
-            ("gpt-test", video_pid) if cat == "video" else (None, asr_pid)
-        ),
-    )
+    def _validate(_conn, _uid, _role, cat, _m, _p, optional=False):
+        return ("gpt-test", video_pid) if cat == "video" else (None, asr_pid)
+
+    monkeypatch.setattr(ingest_service.model_provider_service, "validate_user_model_choice", _validate)
+    monkeypatch.setattr(task_service.model_provider_service, "validate_user_model_choice", _validate)
     monkeypatch.setattr(
         task_service.model_provider_service,
         "available_models_from_connection",
@@ -675,7 +696,7 @@ def test_ingest_precheck_blocks_s3_upload_and_cleans_up_on_error(monkeypatch, tm
     assert uploaded == []  # must NOT upload to S3!
 
     # Now grant 1 paid credit and simulate failure during media_assets insert -> S3 object deleted!
-    u["paid_credits"] = 1
+    db.users[u["id"]]["paid_credits"] = 1
     orig_connect = db.connect
 
     @contextmanager
@@ -725,12 +746,15 @@ def test_refund_lifecycle_cancel_fail_delete_lease_loss_and_retry(monkeypatch):
     assert db.tasks[t_dur["id"]]["failure_code"] == "TRIAL_DURATION_EXCEEDED"
 
     # 3. Retry re-charges with retry_count=1; duration > 900 skips TRIAL and charges PAID
+    # Also simulate deleted provider FK (requested_model_provider_id=None) -> resolves to global & still charges!
     db.assets.append({"task_id": t_dur["id"], "user_id": u["id"], "asset_kind": "ORIGINAL", "storage_key": "k/dur", "cleanup_state": "REGISTERED"})
     db.tasks[t_dur["id"]]["duration_seconds"] = 1200.0
     db.tasks[t_dur["id"]]["status"] = "FAILED"
+    db.tasks[t_dur["id"]]["requested_model_provider_id"] = None
     task_service.request_retry(t_dur["id"], u["id"])
     assert db.tasks[t_dur["id"]]["retry_count"] == 1
     assert db.tasks[t_dur["id"]]["billing_bucket"] == "PAID"
+    assert db.tasks[t_dur["id"]]["requested_model_provider_id"] == global_pid
     assert db.users[u["id"]]["paid_credits"] == 0
     assert db.users[u["id"]]["trial_credits"] == 2
     assert f"spend:{t_dur['id']}:r1" in db.ledger

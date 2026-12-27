@@ -408,13 +408,24 @@ def admin_grant_credits(
         if user_row is None:
             raise NotFoundError("ACCOUNT_NOT_FOUND", "账户不存在。")
 
-        existing = connection.execute(
-            "SELECT id, user_id, bucket, delta FROM credit_ledger WHERE event_key = %s",
-            (event_key,),
+        meta = {"note": cleaned_note}
+        if actor_id is not None:
+            meta["actor_id"] = str(actor_id)
+        inserted = connection.execute(
+            """INSERT INTO credit_ledger (user_id, event_key, event_type, delta, bucket, meta)
+               VALUES (%s, %s, 'ADMIN_GRANT', %s, %s, %s)
+               ON CONFLICT (event_key) DO NOTHING
+               RETURNING id""",
+            (user_id, event_key, delta, norm_bucket, Jsonb(meta)),
         ).fetchone()
-        if existing is not None:
+        if inserted is None:
+            existing = connection.execute(
+                "SELECT user_id, bucket, delta FROM credit_ledger WHERE event_key = %s",
+                (event_key,),
+            ).fetchone()
             if (
-                str(existing["user_id"]) != str(user_id)
+                existing is None
+                or str(existing["user_id"]) != str(user_id)
                 or existing["bucket"] != norm_bucket
                 or int(existing["delta"]) != delta
             ):
@@ -433,14 +444,6 @@ def admin_grant_credits(
         if int(user_row[col]) + delta < 0:
             raise ConflictError("INSUFFICIENT_CREDITS", "扣减后余额不能为负数。")
 
-        meta = {"note": cleaned_note}
-        if actor_id is not None:
-            meta["actor_id"] = str(actor_id)
-        connection.execute(
-            """INSERT INTO credit_ledger (user_id, event_key, event_type, delta, bucket, meta)
-               VALUES (%s, %s, 'ADMIN_GRANT', %s, %s, %s)""",
-            (user_id, event_key, delta, norm_bucket, Jsonb(meta)),
-        )
         updated = connection.execute(
             f"""UPDATE users
                 SET {col} = {col} + %s, updated_at = now()
