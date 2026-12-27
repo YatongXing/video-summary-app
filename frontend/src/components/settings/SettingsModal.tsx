@@ -14,6 +14,8 @@ export default function SettingsModal({
   csrfToken,
   themePreference,
   languagePreference,
+  emailVerificationRequired = false,
+  trialMaxDurationSeconds = 900,
   onClose,
   onUserUpdated,
   onThemeChange,
@@ -26,6 +28,8 @@ export default function SettingsModal({
   csrfToken: string
   themePreference: ThemePreference
   languagePreference: UILanguage
+  emailVerificationRequired?: boolean
+  trialMaxDurationSeconds?: number
   onClose: () => void
   onUserUpdated: (next: AccountUser) => void
   onThemeChange: (next: ThemePreference) => void
@@ -94,6 +98,8 @@ export default function SettingsModal({
                 setBusy={setBusy}
                 setError={setError}
                 setNotice={setNotice}
+                emailVerificationRequired={emailVerificationRequired}
+                trialMaxDurationSeconds={trialMaxDurationSeconds}
                 onUserUpdated={onUserUpdated}
                 onAccountDeleted={onAccountDeleted}
                 onExpired={onExpired}

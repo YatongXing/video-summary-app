@@ -5,10 +5,15 @@ export type TaskStage = 'QUEUED' | 'DOWNLOADING' | 'PREPARING' | 'TRANSCRIBING' 
 export type SourceType = 'LOCAL' | 'URL'
 export type EvidenceMode = 'FULL_MEDIA' | 'PLATFORM_SUBTITLES' | 'AUDIO_ONLY'
 
+export type BillingBucket = 'NONE' | 'TRIAL' | 'PAID'
+
 export type Quota = {
   credits: number | null
   unlimited: boolean
   recovery_seconds: number | null
+  trial_credits?: number
+  paid_credits?: number
+  email_verified?: boolean
 }
 
 export type Task = {
@@ -30,6 +35,8 @@ export type Task = {
   failure_category: string | null
   failure_code?: string | null
   refund_status: string
+  billing_bucket?: BillingBucket | string
+  billing_amount?: number
   output_language?: NoteLanguage
   note_style?: NoteStyle
   requested_model?: string | null
@@ -69,8 +76,89 @@ export type AdminTaskRow = {
   retry_count: number
   credits_available: number | null
   quota_unlimited: boolean
+  billing_bucket?: BillingBucket | string
+  billing_amount?: number
   queue_seconds?: number | null
   processing_seconds?: number | null
   quota_events?: unknown[]
   model_calls?: unknown[]
+}
+
+export type CreditLedgerEntry = {
+  id: string
+  task_id: string | null
+  event_type: string
+  delta: number
+  bucket: 'TRIAL' | 'PAID' | string
+  meta?: Record<string, unknown>
+  created_at: string | null
+}
+
+export type AccountCreditsResponse = {
+  trial_credits: number
+  paid_credits: number
+  email_verified: boolean
+  trial_max_duration_seconds?: number
+  ledger: CreditLedgerEntry[]
+  total?: number
+  limit: number
+  offset: number
+}
+
+export type RedeemResponse = {
+  credits_granted: number
+  paid_credits: number
+  trial_credits: number
+  code_prefix: string
+}
+
+export type AdminCodeRow = {
+  id: string
+  code?: string
+  code_prefix: string
+  credits: number
+  max_uses: number
+  used_count: number
+  expires_at: string | null
+  disabled_at: string | null
+  note: string
+  created_by_user_id?: string | null
+  created_at: string | null
+}
+
+export type AdminCodeListResponse = {
+  codes: AdminCodeRow[]
+  total: number
+  limit: number
+  offset: number
+}
+
+export type AdminUserRow = {
+  id: string
+  email: string
+  username: string
+  role: string
+  email_verified: boolean
+  trial_credits: number
+  paid_credits: number
+  disabled_at: string | null
+  created_at: string | null
+}
+
+export type AdminUserListResponse = {
+  users: AdminUserRow[]
+  total: number
+  limit: number
+  offset: number
+}
+
+export type AdminGrantResponse = {
+  user_id: string
+  email: string
+  bucket: 'PAID' | 'TRIAL'
+  delta: number
+  trial_credits: number
+  paid_credits: number
+  event_key: string
+  applied: boolean
 }

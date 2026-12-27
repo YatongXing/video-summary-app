@@ -18,6 +18,7 @@ export default function TaskPanel({
   visible = true,
   onExpired,
   onImport,
+  onQuotaLoaded,
 }: {
   userId: string
   csrfToken: string
@@ -25,6 +26,7 @@ export default function TaskPanel({
   visible?: boolean
   onExpired: () => void
   onImport?: () => void
+  onQuotaLoaded?: (quota: Quota) => void
 }) {
   const { language, locale, t } = useI18n()
   const languageRef = useRef<UILanguage>(language)
@@ -71,6 +73,7 @@ export default function TaskPanel({
       if (!validQuota(quotaValue) || !Array.isArray(taskValue) || !taskValue.every(validTask)) throw new Error('Invalid response')
       if (!mounted.current || requestVersion !== version.current) return
       setQuota(quotaValue)
+      onQuotaLoaded?.(quotaValue)
       setTasks(taskValue)
       setError('')
       setExpandedTaskIds(current => {
@@ -87,7 +90,7 @@ export default function TaskPanel({
     } finally {
       if (mounted.current && requestVersion === version.current) setLoading(false)
     }
-  }, [offset, searchQuery, onExpired])
+  }, [offset, searchQuery, onExpired, onQuotaLoaded])
 
   useEffect(() => {
     mounted.current = true
@@ -220,6 +223,9 @@ export default function TaskPanel({
           <div className="quota-card">
             <strong>{quota.unlimited ? t.tasks.quotaUnlimited : t.tasks.quotaAvailable(quota.credits)}</strong>
             <div className="quota-meta">
+              {!quota.unlimited && typeof quota.trial_credits === 'number' && typeof quota.paid_credits === 'number' && (
+                <span className="tabular">{t.tasks.quotaBalances(quota.trial_credits, quota.paid_credits)}</span>
+              )}
               {!quota.unlimited && recovery !== null && <span className="tabular">{t.tasks.quotaRecovery(formatDuration(recovery, language))}</span>}
               <span>{t.tasks.quotaRetryHint}</span>
             </div>
@@ -356,6 +362,9 @@ export default function TaskPanel({
                     <div className="task-meta-item">
                       <span>{t.tasks.quotaAndRetryLabel}</span>
                       <strong>{t.tasks.refunds[task.refund_status] || t.tasks.refundUnknown}</strong>
+                      {task.billing_bucket && (
+                        <span className="task-meta-sub">{t.tasks.billingBucketLabels[task.billing_bucket] || task.billing_bucket}</span>
+                      )}
                       <span className="task-meta-sub tabular">{t.tasks.retryCountText(task.retry_count)}</span>
                     </div>
                   </div>
@@ -369,9 +378,19 @@ export default function TaskPanel({
                   )}
                   {task.failure_category && <p className="task-failure-msg">{failureMessage}</p>}
                   {task.failure_code && <p className="task-failure-code">{t.tasks.errorCodePrefix}<code>{task.failure_code}</code></p>}
+                  {task.status === 'FAILED' && task.source_type === 'URL' && (
+                    <div className="task-url-tip" role="note">
+                      <span>{t.tasks.urlFailureTip}</span>
+                      {onImport && (
+                        <button type="button" className="secondary" onClick={onImport}>
+                          {t.tasks.urlFailureUploadBtn}
+                        </button>
+                      )}
+                    </div>
+                  )}
                   {cooldown > 0 && <p className="task-wait tabular">{t.tasks.cooldownWait(formatDuration(cooldown, language))}</p>}
                   {task.status === 'FAILED' && !task.retry_allowed && cooldown <= 0 && (
-                    <p className="field-help">{task.retry_reason === 'RETRY_LIMIT' ? t.tasks.retryLimitReached : task.retry_reason === 'MODEL_DISABLED' ? t.tasks.retryModelDisabled : t.tasks.retryUnavailable}</p>
+                    <p className="field-help">{task.retry_reason === 'RETRY_LIMIT' ? t.tasks.retryLimitReached : task.retry_reason === 'MODEL_DISABLED' ? t.tasks.retryModelDisabled : task.retry_reason === 'MEDIA_EXPIRED' ? t.tasks.retryMediaExpired : t.tasks.retryUnavailable}</p>
                   )}
                   {isExpanded && <ResultPanel key={`result-${task.id}`} taskId={task.id} onExpired={onExpired} />}
                 </div>

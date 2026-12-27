@@ -11,6 +11,10 @@ export type AccountUser = {
   role: string
   theme_preference: ThemePreference
   language_preference: UILanguage
+  email_verified?: boolean
+  email_verified_at?: string | null
+  trial_credits?: number
+  paid_credits?: number
 }
 
 export type Session = {
@@ -19,5 +23,6 @@ export type Session = {
 }
 
 export type AuthMode = 'login' | 'register'
+export type AuthModalMode = AuthMode | 'forgot' | 'reset'
 export type WorkspaceView = 'import' | 'tasks' | 'models' | 'metadata'
 export type Health = 'checking' | 'healthy' | 'unavailable'

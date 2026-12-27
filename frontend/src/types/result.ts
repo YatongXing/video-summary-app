@@ -28,4 +28,11 @@ export type PublicConfig = {
   youtube_import_enabled?: boolean
   supported_extensions?: string[]
   max_upload_bytes?: number
+  turnstile_enabled?: boolean
+  turnstile_site_key?: string
+  email_verification_required?: boolean
+  trial_credits_on_verify?: number
+  trial_max_duration_seconds?: number
+  presigned_upload_enabled?: boolean
+  legacy_direct_upload_enabled?: boolean
 }

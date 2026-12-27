@@ -5,6 +5,7 @@
 @import './tasks.css';
 @import './markdown.css';
 @import './modals.css';
+@import './saas.css';
 
 /* Stage badge shown while a task is actively running */
 .task-stage-badge {

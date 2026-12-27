@@ -5,8 +5,9 @@ import type { AuthMode, Session, UILanguage } from '../types/auth'
 import { clearExpandedTaskIds } from '../utils/expandedTasks'
 import { isSession } from '../utils/validation'
 
-function authErrorMessage(status: number, mode: AuthMode, language: UILanguage): string {
+function authErrorMessage(status: number, code: string | undefined, mode: AuthMode, language: UILanguage): string {
   const m = MESSAGES[language].app
+  if (code === 'TURNSTILE_FAILED') return m.turnstileFailed
   if (status === 429) return m.rateLimited
   if (status === 401) return m.invalidCredentials
   if (status === 400 || status === 422) return m.invalidInputFormat
@@ -100,7 +101,8 @@ export function useAuthSession({
     email: string,
     password: string,
     username = '',
-  ): Promise<{ ok: true } | { ok: false; error: string }> => {
+    turnstileToken = '',
+  ): Promise<{ ok: true; verificationEmailSent?: boolean } | { ok: false; error: string }> => {
     if (busy) return { ok: false, error: '' }
     authBusy.current = true
     const n = ++authGeneration.current
@@ -113,6 +115,7 @@ export function useAuthSession({
           password,
           language_preference: languageRef.current,
           ...(username.trim() ? { username: username.trim() } : {}),
+          ...(turnstileToken ? { turnstile_token: turnstileToken } : {}),
         }
       : { email: email.trim(), password }
     try {
@@ -123,15 +126,16 @@ export function useAuthSession({
       })
       if (n !== authGeneration.current) return { ok: false, error: '' }
       if (!response.ok) {
-        await readApiError(response)
+        const errBody = await readApiError(response)
         if (response.status === 401) installSession(null)
-        return { ok: false, error: authErrorMessage(response.status, mode, languageRef.current) }
+        return { ok: false, error: authErrorMessage(response.status, errBody.code, mode, languageRef.current) }
       }
       const result: unknown = await response.json()
       if (n !== authGeneration.current || !isSession(result)) return { ok: false, error: '' }
+      const verificationEmailSent = (result as { verification_email_sent?: boolean }).verification_email_sent
       clearExpandedTaskIds(result.user.id)
       installSession(result)
-      return { ok: true }
+      return { ok: true, verificationEmailSent }
     } catch {
       return { ok: false, error: MESSAGES[languageRef.current].app.connectFailedLocal }
     } finally {

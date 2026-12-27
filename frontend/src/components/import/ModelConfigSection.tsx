@@ -1,3 +1,4 @@
+import { AlertTriangle, Coins, ShieldCheck } from 'lucide-react'
 import { useI18n } from '../../i18n'
 import type { NoteLanguage, NoteStyle } from '../../types/auth'
 import type { AvailableModelGroup } from '../../types/models'
@@ -19,6 +20,12 @@ export { MAX_EXTRA_PROMPT }
 
 export default function ModelConfigSection({
   authenticated,
+  isAdmin = false,
+  emailVerified = true,
+  emailVerificationRequired = false,
+  trialCredits = 0,
+  paidCredits = 0,
+  trialMaxDurationSeconds = 900,
   modelsLoaded,
   busy,
   videoGroups,
@@ -38,6 +45,12 @@ export default function ModelConfigSection({
   onOpenModelSettings,
 }: {
   authenticated: boolean
+  isAdmin?: boolean
+  emailVerified?: boolean
+  emailVerificationRequired?: boolean
+  trialCredits?: number
+  paidCredits?: number
+  trialMaxDurationSeconds?: number
   modelsLoaded: boolean
   busy: boolean
   videoGroups: AvailableModelGroup[]
@@ -59,6 +72,18 @@ export default function ModelConfigSection({
   const { language, t } = useI18n()
   const hasVideo = videoGroups.some(g => g.models.length > 0)
   const hasAsr = asrGroups.some(g => g.models.length > 0)
+
+  const selectedVideoProviderId = decodeModelChoice(selectedVideoKey).providerId
+  const selectedAsrProviderId = decodeModelChoice(selectedAsrKey).providerId
+  const selectedVideoGroup = videoGroups.find(g => g.provider_id === selectedVideoProviderId)
+  const selectedAsrGroup = asrGroups.find(g => g.provider_id === selectedAsrProviderId)
+  const usesGlobal = Boolean(
+    (selectedVideoGroup && selectedVideoGroup.scope === 'global')
+    || (selectedAsrGroup && selectedAsrGroup.scope === 'global'),
+  )
+  const trialMins = Math.max(1, Math.floor(trialMaxDurationSeconds / 60))
+  const needsVerification = usesGlobal && emailVerificationRequired && !emailVerified
+  const insufficientCredits = usesGlobal && !needsVerification && trialCredits <= 0 && paidCredits <= 0
 
   return (
     <div className="form-card">
@@ -83,7 +108,10 @@ export default function ModelConfigSection({
         ) : (
           <select id="processing-model" value={selectedVideoKey} disabled={busy || !hasVideo} onChange={e => onVideoChange(e.target.value)}>
             {videoGroups.map(group => (
-              <optgroup key={group.provider_id} label={group.provider_name}>
+              <optgroup
+                key={group.provider_id}
+                label={`${group.provider_name} [${group.scope === 'global' ? t.importForm.scopeGlobalShort : t.importForm.scopePersonalShort}]`}
+              >
                 {group.models.map(id => {
                   const val = encodeModelChoice(group.provider_id, id)
                   return (
@@ -115,7 +143,10 @@ export default function ModelConfigSection({
         ) : (
           <select id="asr-model" value={selectedAsrKey} disabled={busy || !hasAsr} onChange={e => onAsrChange(e.target.value)}>
             {asrGroups.map(group => (
-              <optgroup key={group.provider_id} label={group.provider_name}>
+              <optgroup
+                key={group.provider_id}
+                label={`${group.provider_name} [${group.scope === 'global' ? t.importForm.scopeGlobalShort : t.importForm.scopePersonalShort}]`}
+              >
                 {group.models.map(id => {
                   const val = encodeModelChoice(group.provider_id, id)
                   return (
@@ -130,6 +161,38 @@ export default function ModelConfigSection({
         )}
         <span className="field-help">{t.importForm.asrModelHelp}</span>
       </div>
+
+      {authenticated && modelsLoaded && hasVideo && (
+        isAdmin ? (
+          <div className="billing-indicator is-byok" role="status">
+            <ShieldCheck size={15} aria-hidden="true" />
+            <div>
+              <strong>{t.importForm.billingAdminTitle}</strong>
+              <span>{t.importForm.billingAdminDesc}</span>
+            </div>
+          </div>
+        ) : !usesGlobal ? (
+          <div className="billing-indicator is-byok" role="status">
+            <ShieldCheck size={15} aria-hidden="true" />
+            <div>
+              <strong>{t.importForm.billingByokTitle}</strong>
+              <span>{t.importForm.billingByokDesc}</span>
+            </div>
+          </div>
+        ) : (
+          <div className={`billing-indicator ${needsVerification || insufficientCredits ? 'is-warn' : 'is-global'}`} role="status">
+            {needsVerification || insufficientCredits
+              ? <AlertTriangle size={15} aria-hidden="true" />
+              : <Coins size={15} aria-hidden="true" />}
+            <div>
+              <strong>{t.importForm.billingGlobalTitle}</strong>
+              <span>{t.importForm.billingGlobalBalances(trialCredits, paidCredits, trialMins)}</span>
+              {needsVerification && <div>{t.importForm.billingGlobalUnverified}</div>}
+              {insufficientCredits && <div>{t.importForm.billingGlobalInsufficient}</div>}
+            </div>
+          </div>
+        )
+      )}
 
       <div className="field-row">
         <div className="field">

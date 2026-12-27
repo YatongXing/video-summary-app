@@ -32,6 +32,10 @@ export function isAccountUser(value: unknown): value is AccountUser {
     && typeof user.role === 'string'
     && isThemePreference(user.theme_preference)
     && isUILanguage(user.language_preference)
+    && (user.email_verified === undefined || typeof user.email_verified === 'boolean')
+    && (user.email_verified_at === undefined || user.email_verified_at === null || typeof user.email_verified_at === 'string')
+    && (user.trial_credits === undefined || typeof user.trial_credits === 'number')
+    && (user.paid_credits === undefined || typeof user.paid_credits === 'number')
   )
 }
 
@@ -62,6 +66,9 @@ export function validQuota(value: unknown): value is Quota {
     typeof q.unlimited === 'boolean'
     && (q.credits === null || typeof q.credits === 'number')
     && (q.recovery_seconds === null || (typeof q.recovery_seconds === 'number' && Number.isFinite(q.recovery_seconds)))
+    && (q.trial_credits === undefined || typeof q.trial_credits === 'number')
+    && (q.paid_credits === undefined || typeof q.paid_credits === 'number')
+    && (q.email_verified === undefined || typeof q.email_verified === 'boolean')
   )
 }
 

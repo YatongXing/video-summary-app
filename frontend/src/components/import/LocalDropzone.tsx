@@ -11,6 +11,7 @@ export default function LocalDropzone({
   acceptAttr,
   extsLabel,
   combineVisual,
+  presignedUploadEnabled = false,
   inputRef,
   onOpenPicker,
   onClearFile,
@@ -29,6 +30,7 @@ export default function LocalDropzone({
   acceptAttr: string
   extsLabel: string
   combineVisual: boolean
+  presignedUploadEnabled?: boolean
   inputRef: RefObject<HTMLInputElement | null>
   onOpenPicker: () => void
   onClearFile: () => void
@@ -102,7 +104,10 @@ export default function LocalDropzone({
           />
         </div>
         {fileError && <p className="message error dropzone-error" id="file-error" role="alert">{fileError}</p>}
-        <span className="field-help" id="file-help">{t.importForm.fileHelp(extsLabel)}</span>
+        <span className="field-help" id="file-help">
+          {t.importForm.fileHelp(extsLabel)}
+          {presignedUploadEnabled ? ` ${t.importForm.presignedUploadHint}` : ''}
+        </span>
       </div>
       <label className="rights-confirmation combine-visual-option">
         <input

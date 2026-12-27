@@ -32,6 +32,18 @@ export function usePublicConfig() {
     ? config.max_upload_bytes
     : DEFAULT_MAX_UPLOAD_BYTES
 
+  const turnstileSiteKey = typeof config.turnstile_site_key === 'string' ? config.turnstile_site_key.trim() : ''
+  const turnstileEnabled = Boolean(config.turnstile_enabled && turnstileSiteKey)
+  const emailVerificationRequired = Boolean(config.email_verification_required)
+  const trialCreditsOnVerify = typeof config.trial_credits_on_verify === 'number' && config.trial_credits_on_verify >= 0
+    ? config.trial_credits_on_verify
+    : 0
+  const trialMaxDurationSeconds = typeof config.trial_max_duration_seconds === 'number' && config.trial_max_duration_seconds > 0
+    ? config.trial_max_duration_seconds
+    : 900
+  const presignedUploadEnabled = Boolean(config.presigned_upload_enabled)
+  const legacyDirectUploadEnabled = config.legacy_direct_upload_enabled !== false
+
   return {
     config,
     enabledPlatforms,
@@ -39,5 +51,12 @@ export function usePublicConfig() {
     supportedExtensions,
     maxUploadBytes,
     supportEmail: config.support_email ?? null,
+    turnstileEnabled,
+    turnstileSiteKey,
+    emailVerificationRequired,
+    trialCreditsOnVerify,
+    trialMaxDurationSeconds,
+    presignedUploadEnabled,
+    legacyDirectUploadEnabled,
   }
 }

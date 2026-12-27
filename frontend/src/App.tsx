@@ -3,6 +3,7 @@ import { apiFetch } from './api/client'
 import AdminPanel from './components/AdminPanel'
 import AppShell from './components/AppShell'
 import AuthModal from './components/AuthModal'
+import EmailVerifyBanner from './components/EmailVerifyBanner'
 import ImportForm from './components/ImportForm'
 import ModelsPanel from './components/ModelsPanel'
 import TaskPanel from './components/TaskPanel'
@@ -20,6 +21,7 @@ import type {
   UILanguage,
   WorkspaceView,
 } from './types/auth'
+import type { Quota } from './types/task'
 import { clearExpandedTaskIds } from './utils/expandedTasks'
 import { applyTheme, readStoredTheme, subscribeSystemTheme } from './utils/theme'
 
@@ -30,6 +32,13 @@ export default function App() {
     supportedExtensions,
     maxUploadBytes,
     supportEmail,
+    turnstileEnabled,
+    turnstileSiteKey,
+    emailVerificationRequired,
+    trialCreditsOnVerify,
+    trialMaxDurationSeconds,
+    presignedUploadEnabled,
+    legacyDirectUploadEnabled,
   } = usePublicConfig()
 
   const [health, setHealth] = useState<Health>('checking')
@@ -118,19 +127,20 @@ export default function App() {
     void checkHealth()
   }, [checkHealth])
 
-  async function handleAuthSubmit(mode: AuthMode, email: string, password: string, username = '') {
+  async function handleAuthSubmit(mode: AuthMode, email: string, password: string, username = '', turnstileToken = ''): Promise<boolean> {
     setAuthError('')
     setAuthNotice('')
-    const res = await auth.submitAuth(mode, email, password, username)
+    const res = await auth.submitAuth(mode, email, password, username, turnstileToken)
     if (!res.ok) {
       if (res.error) setAuthError(res.error)
-      return
+      return false
     }
     setAuthModalOpen(false)
     setAuthPrefillEmail('')
     if (pendingView === 'tasks') { setWorkspaceView('tasks'); setNewTasks(false) }
     else if (pendingView === 'models') { setWorkspaceView('models') }
     setPendingView('none')
+    return true
   }
 
   const openAuth = (nextPending: 'none' | 'tasks' | 'models' = 'none', email = '') => {
@@ -149,6 +159,31 @@ export default function App() {
   const admin = auth.session?.user.role === 'ADMIN'
   const view: WorkspaceView = auth.session ? (admin || workspaceView !== 'metadata' ? workspaceView : 'tasks') : 'import'
   const userModels = useUserModels(Boolean(auth.session), `${auth.session?.user.id ?? ''}:${auth.boundary}`)
+  const showVerifyBanner = Boolean(auth.session && emailVerificationRequired && auth.session.user.email_verified === false)
+
+  const handleQuotaLoaded = useCallback((quota: Quota) => {
+    if (typeof quota.trial_credits !== 'number' && typeof quota.paid_credits !== 'number' && typeof quota.email_verified !== 'boolean') {
+      return
+    }
+    auth.setSession(curr => {
+      if (!curr) return null
+      const nextTrial = typeof quota.trial_credits === 'number' ? quota.trial_credits : curr.user.trial_credits
+      const nextPaid = typeof quota.paid_credits === 'number' ? quota.paid_credits : curr.user.paid_credits
+      const nextVerified = typeof quota.email_verified === 'boolean' ? quota.email_verified : curr.user.email_verified
+      if (nextTrial === curr.user.trial_credits && nextPaid === curr.user.paid_credits && nextVerified === curr.user.email_verified) {
+        return curr
+      }
+      return {
+        ...curr,
+        user: {
+          ...curr.user,
+          trial_credits: nextTrial,
+          paid_credits: nextPaid,
+          email_verified: nextVerified,
+        },
+      }
+    })
+  }, [auth.setSession])
 
   return (
     <I18nProvider language={languagePreference}>
@@ -171,10 +206,22 @@ export default function App() {
         supportEmail={supportEmail}
       >
         <h1 id="app-title" className="sr-only">{MESSAGES[languagePreference].appTitleSrOnly}</h1>
+        {showVerifyBanner && auth.session && (
+          <EmailVerifyBanner
+            user={auth.session.user}
+            csrfToken={auth.session.csrf_token}
+            trialCreditsOnVerify={trialCreditsOnVerify}
+            onUserUpdated={(nextUser: AccountUser) => {
+              auth.setSession(curr => (curr ? { ...curr, user: nextUser } : null))
+              setNotice(MESSAGES[languageRef.current].verifyEmail.verifiedSuccess)
+            }}
+            onExpired={auth.expireSession}
+          />
+        )}
         {error && <p className="message error" role="alert">{error}</p>}
         {notice && <p className="message notice" role="status">{notice}</p>}
         {auth.session && view === 'metadata' ? (
-          <AdminPanel key={`admin-${auth.session.user.id}-${auth.boundary}`} onExpired={auth.expireSession} />
+          <AdminPanel key={`admin-${auth.session.user.id}-${auth.boundary}`} csrfToken={auth.session.csrf_token} onExpired={auth.expireSession} />
         ) : auth.session && view === 'models' ? (
           <ModelsPanel
             key={`models-${auth.session.user.id}-${auth.boundary}`}
@@ -191,6 +238,14 @@ export default function App() {
                 active={view === 'import' && !authModalOpen && !settingsOpen}
                 csrfToken={auth.session?.csrf_token ?? ''}
                 authenticated={Boolean(auth.session)}
+                isAdmin={admin}
+                emailVerified={auth.session?.user.email_verified !== false}
+                emailVerificationRequired={emailVerificationRequired}
+                trialCredits={auth.session?.user.trial_credits ?? 0}
+                paidCredits={auth.session?.user.paid_credits ?? 0}
+                trialMaxDurationSeconds={trialMaxDurationSeconds}
+                presignedUploadEnabled={presignedUploadEnabled}
+                legacyDirectUploadEnabled={legacyDirectUploadEnabled}
                 videoModelGroups={userModels.videoGroups}
                 videoModelDefault={userModels.videoDefault}
                 asrModelGroups={userModels.asrGroups}
@@ -203,7 +258,7 @@ export default function App() {
                 onRequireAuth={() => openAuth('none')}
                 onOpenModelSettings={() => changeView('models')}
                 onExpired={auth.expireSession}
-                onImported={() => { setTaskRefresh(v => v + 1); if (viewRef.current !== 'tasks') setNewTasks(true) }}
+                onImported={() => { setTaskRefresh(v => v + 1); void auth.checkSession(); if (viewRef.current !== 'tasks') setNewTasks(true) }}
                 onViewTasks={() => changeView('tasks')}
               />
             </div>
@@ -217,6 +272,7 @@ export default function App() {
                   visible={view === 'tasks'}
                   onExpired={auth.expireSession}
                   onImport={() => changeView('import')}
+                  onQuotaLoaded={handleQuotaLoaded}
                 />
               </div>
             )}
@@ -230,10 +286,13 @@ export default function App() {
         busy={auth.busy}
         error={authError}
         notice={authNotice}
+        turnstileEnabled={turnstileEnabled}
+        turnstileSiteKey={turnstileSiteKey}
+        themePreference={themePreference}
         onClose={() => { setAuthModalOpen(false); setAuthPrefillEmail(''); setPendingView('none') }}
         onClearMessages={() => { setAuthError(''); setAuthNotice('') }}
         onSubmitLogin={(email, password) => handleAuthSubmit('login', email, password)}
-        onSubmitRegister={(email, password, username) => handleAuthSubmit('register', email, password, username)}
+        onSubmitRegister={(email, password, username, turnstileToken) => handleAuthSubmit('register', email, password, username, turnstileToken)}
       />
 
       {auth.session && (
@@ -243,6 +302,8 @@ export default function App() {
           csrfToken={auth.session.csrf_token}
           themePreference={themePreference}
           languagePreference={languagePreference}
+          emailVerificationRequired={emailVerificationRequired}
+          trialMaxDurationSeconds={trialMaxDurationSeconds}
           onClose={() => setSettingsOpen(false)}
           onUserUpdated={(nextUser: AccountUser) => {
             auth.setSession(curr => (curr ? { ...curr, user: nextUser } : null))

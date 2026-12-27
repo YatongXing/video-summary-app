@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { DragEvent, FormEvent, KeyboardEvent } from 'react'
 import { ArrowRight, CheckCircle2, FileVideo, Link2, UploadCloud } from 'lucide-react'
-import { submitUrlImport, uploadLocalVideo } from '../api/inputs'
+import { submitUrlImport, uploadLocalVideo, uploadLocalVideoPresigned } from '../api/inputs'
 import type { TransferResult } from '../api/inputs'
 import { MESSAGES, useI18n } from '../i18n'
 import type { NoteLanguage, NoteStyle, UILanguage } from '../types/auth'
@@ -35,6 +35,7 @@ function mapImportError(status: number, body: unknown, language: UILanguage): st
   const code = body && typeof body === 'object' && 'code' in body ? String((body as { code: unknown }).code) : ''
   if (code && m.apiErrors[code]) return m.apiErrors[code]
   if (status === 401) return m.errStatus401
+  if (status === 402) return m.errStatus402
   if (status === 403) return m.errStatus403
   if (status === 413) return m.errStatus413
   if (status === 400 || status === 422) return m.errStatus400
@@ -47,6 +48,14 @@ export default function ImportForm({
   active = true,
   csrfToken,
   authenticated = true,
+  isAdmin = false,
+  emailVerified = true,
+  emailVerificationRequired = false,
+  trialCredits = 0,
+  paidCredits = 0,
+  trialMaxDurationSeconds = 900,
+  presignedUploadEnabled = false,
+  legacyDirectUploadEnabled = true,
   videoModelGroups = [],
   videoModelDefault = null,
   asrModelGroups = [],
@@ -65,6 +74,14 @@ export default function ImportForm({
   active?: boolean
   csrfToken: string
   authenticated?: boolean
+  isAdmin?: boolean
+  emailVerified?: boolean
+  emailVerificationRequired?: boolean
+  trialCredits?: number
+  paidCredits?: number
+  trialMaxDurationSeconds?: number
+  presignedUploadEnabled?: boolean
+  legacyDirectUploadEnabled?: boolean
   videoModelGroups?: AvailableModelGroup[]
   videoModelDefault?: ModelSelectionRef | null
   asrModelGroups?: AvailableModelGroup[]
@@ -310,12 +327,24 @@ export default function ImportForm({
     try {
       let response: TransferResult
       if (source === 'local' && file) {
-        response = await uploadLocalVideo(
-          file,
-          commonParams,
-          (percent) => { if (mountedRef.current) setProgress(percent) },
-          (handle) => { activeRef.current = handle },
-        )
+        if (presignedUploadEnabled) {
+          response = await uploadLocalVideoPresigned(
+            file,
+            commonParams,
+            (percent) => { if (mountedRef.current) setProgress(percent) },
+            (handle) => { activeRef.current = handle },
+          )
+        } else if (legacyDirectUploadEnabled) {
+          response = await uploadLocalVideo(
+            file,
+            commonParams,
+            (percent) => { if (mountedRef.current) setProgress(percent) },
+            (handle) => { activeRef.current = handle },
+          )
+        } else {
+          setError(MESSAGES[languageRef.current].importForm.uploadDisabledError)
+          return
+        }
       } else {
         const controller = new AbortController()
         activeRef.current = controller
@@ -366,7 +395,9 @@ export default function ImportForm({
               </button>
               {urlImportEnabled && (
                 <button type="button" aria-pressed={source === 'url'} onClick={() => switchSource('url')} disabled={busy}>
-                  <Link2 size={15} aria-hidden="true" />{t.importForm.sourceUrl}
+                  <Link2 size={15} aria-hidden="true" />
+                  {t.importForm.sourceUrl}
+                  <span className="beta-badge">{t.importForm.betaBadge}</span>
                 </button>
               )}
             </div>
@@ -379,6 +410,7 @@ export default function ImportForm({
                 acceptAttr={acceptAttr}
                 extsLabel={extsLabel}
                 combineVisual={combineVisual}
+                presignedUploadEnabled={presignedUploadEnabled}
                 inputRef={inputRef}
                 onOpenPicker={() => { if (!busy) inputRef.current?.click() }}
                 onClearFile={() => { setFile(null); setRights(false); setFileError(''); if (inputRef.current) inputRef.current.value = '' }}
@@ -407,6 +439,12 @@ export default function ImportForm({
 
           <ModelConfigSection
             authenticated={authenticated}
+            isAdmin={isAdmin}
+            emailVerified={emailVerified}
+            emailVerificationRequired={emailVerificationRequired}
+            trialCredits={trialCredits}
+            paidCredits={paidCredits}
+            trialMaxDurationSeconds={trialMaxDurationSeconds}
             modelsLoaded={modelsLoaded}
             busy={busy}
             videoGroups={videoModelGroups}
