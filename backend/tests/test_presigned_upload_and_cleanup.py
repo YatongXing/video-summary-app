@@ -1,0 +1,595 @@
+"""Unit tests for M4 presigned direct uploads, storage safety, retention cleanup, and poll tuning."""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+import copy
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from uuid import uuid4
+
+from botocore.exceptions import ClientError
+from fastapi import Response
+from fastapi.testclient import TestClient
+import pytest
+
+from app.core import config, errors, security, storage
+from app.main import create_app
+from app.services import (
+    account_service,
+    auth_service,
+    cleanup_service,
+    ingest_service,
+    task_service,
+)
+from app.worker import runner as worker_runner
+
+
+class _Cur:
+    def __init__(self, row=None, rows=None):
+        self._row = row
+        self._rows = rows if rows is not None else ([] if row is None else [row])
+
+    def fetchone(self):
+        return self._row
+
+    def fetchall(self):
+        return list(self._rows)
+
+
+# ---------------------------------------------------------------------------
+# Config urlparse validation & storage safety
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("bad_url", ["https://", "http://", "ftp://r2.example.com", "r2.example.com/bucket"])
+def test_validate_s3_public_endpoint_url_rejects_invalid(monkeypatch, bad_url):
+    monkeypatch.setenv("S3_PUBLIC_ENDPOINT_URL", bad_url)
+    config.reset_settings_cache()
+    with pytest.raises(ValueError, match="S3_PUBLIC_ENDPOINT_URL"):
+        config.validate_settings()
+    config.reset_settings_cache()
+
+
+@pytest.mark.parametrize(
+    "bad_key",
+    ["", "/leading/slash", "../escape", "uploads/../secret", "uploads\\win", "bad\nkey", "bad\x00key"],
+)
+def test_validate_object_key_rejects_unsafe_keys(bad_key):
+    with pytest.raises(ValueError, match="Invalid object storage key"):
+        storage._validate_object_key(bad_key)
+
+
+def test_presigned_put_url_uses_public_endpoint_and_object_metadata(monkeypatch):
+    monkeypatch.setenv("S3_ENDPOINT_URL", "http://object-store:9000")
+    monkeypatch.setenv("S3_PUBLIC_ENDPOINT_URL", "https://r2.example.com")
+    monkeypatch.setenv("S3_BUCKET", "test-bucket")
+    monkeypatch.setenv("S3_REGION", "auto")
+    monkeypatch.setenv("S3_ACCESS_KEY", "ak")
+    monkeypatch.setenv("S3_SECRET_KEY", "sk")
+    monkeypatch.setenv("S3_ADDRESSING_STYLE", "auto")
+    config.reset_settings_cache()
+
+    captured = {}
+
+    class _FakeS3:
+        def generate_presigned_url(self, op, Params, ExpiresIn):
+            captured["op"] = op
+            captured["params"] = Params
+            captured["expires"] = ExpiresIn
+            return "https://r2.example.com/signed-url"
+
+        def head_object(self, Bucket, Key):
+            if Key == "missing.mp4":
+                raise ClientError({"Error": {"Code": "404"}}, "HeadObject")
+            return {"ContentLength": 1234}
+
+    def fake_boto(service, **kwargs):
+        captured["endpoint"] = kwargs.get("endpoint_url")
+        captured["signature_version"] = kwargs["config"].signature_version
+        return _FakeS3()
+
+    monkeypatch.setattr(storage.boto3, "client", fake_boto)
+    url = storage.generate_presigned_put_url("uploads/u1/abc.mp4", content_type="video/mp4", expires_seconds=300)
+    assert url == "https://r2.example.com/signed-url"
+    assert captured["endpoint"] == "https://r2.example.com"
+    assert captured["signature_version"] == "s3v4"
+    assert captured["op"] == "put_object"
+    assert captured["params"] == {"Bucket": "test-bucket", "Key": "uploads/u1/abc.mp4", "ContentType": "video/mp4"}
+    assert captured["expires"] == 300
+
+    assert storage.object_metadata("missing.mp4") is None
+    assert storage.object_metadata("uploads/u1/abc.mp4") == {"ContentLength": 1234}
+    config.reset_settings_cache()
+
+
+# ---------------------------------------------------------------------------
+# Stateful fake DB for presign / complete / cleanup / retry / delete_account
+# ---------------------------------------------------------------------------
+
+
+class _FakeUploadDB:
+    def __init__(self):
+        self.users: dict = {}
+        self.intents: dict = {}
+        self.tasks: dict = {}
+        self.assets: dict = {}
+        self.ledger: dict = {}
+        self.results: dict = {}
+
+    def add_user(self, *, trial_credits=1, paid_credits=0, verified=True):
+        uid = uuid4()
+        self.users[uid] = {
+            "id": uid,
+            "email_normalized": f"{uid.hex[:6]}@example.com",
+            "password_hash": security.password_hash("Pass!1234"),
+            "role": "USER",
+            "email_verified_at": datetime.now(timezone.utc) if verified else None,
+            "trial_credits": trial_credits,
+            "paid_credits": paid_credits,
+            "disabled_at": None,
+        }
+        return self.users[uid]
+
+    def connect(self, bounded: bool = True):
+        db = self
+
+        class _Conn:
+            def execute(self, sql: str, params=()):
+                s = " ".join(sql.split())
+                if s.startswith("SELECT id FROM users WHERE id = %s FOR UPDATE"):
+                    u = db.users.get(params[0])
+                    return _Cur(row={"id": u["id"]} if u else None)
+                if s.startswith("SELECT id, role, email_verified_at, trial_credits, paid_credits FROM users"):
+                    u = db.users.get(params[0])
+                    return _Cur(row=dict(u) if u else None)
+                if s.startswith("SELECT * FROM users WHERE id=%s"):
+                    u = db.users.get(params[0])
+                    return _Cur(row=dict(u) if u else None)
+                if s.startswith("UPDATE users SET trial_credits = trial_credits - 1"):
+                    db.users[params[0]]["trial_credits"] -= 1
+                    return _Cur()
+                if s.startswith("UPDATE users SET paid_credits = paid_credits - 1"):
+                    db.users[params[0]]["paid_credits"] -= 1
+                    return _Cur()
+                if s.startswith("DELETE FROM auth_limits"):
+                    return _Cur()
+                if s.startswith("DELETE FROM users WHERE id=%s"):
+                    db.users.pop(params[0], None)
+                    return _Cur()
+                if s.startswith("SELECT count(*) AS n FROM upload_intents"):
+                    uid, now = params
+                    n = sum(
+                        1 for it in db.intents.values()
+                        if it["user_id"] == uid and it["status"] == "PENDING" and it["expires_at"] > now
+                    )
+                    return _Cur(row={"n": n})
+                if s.startswith("INSERT INTO upload_intents"):
+                    uid, key, fname, ct, dec_b, max_b, exp = params
+                    iid = uuid4()
+                    row = {
+                        "id": iid,
+                        "user_id": uid,
+                        "storage_key": key,
+                        "filename": fname,
+                        "content_type": ct,
+                        "declared_bytes": dec_b,
+                        "max_bytes": max_b,
+                        "status": "PENDING",
+                        "expires_at": exp,
+                    }
+                    db.intents[iid] = row
+                    return _Cur(row={"id": iid, "expires_at": exp})
+                if s.startswith("SELECT * FROM upload_intents WHERE id = %s AND user_id = %s"):
+                    it = db.intents.get(params[0])
+                    if it and it["user_id"] == params[1]:
+                        return _Cur(row=dict(it))
+                    return _Cur(row=None)
+                if s.startswith("SELECT id FROM upload_intents WHERE status = 'PENDING' AND expires_at < %s"):
+                    now = params[0]
+                    return _Cur(rows=[
+                        {"id": it["id"]}
+                        for it in db.intents.values()
+                        if it["status"] == "PENDING" and it["expires_at"] < now
+                    ])
+                if s.startswith("SELECT storage_key FROM upload_intents WHERE user_id=%s AND status='PENDING'"):
+                    return _Cur(rows=[
+                        {"storage_key": it["storage_key"]}
+                        for it in db.intents.values()
+                        if it["user_id"] == params[0] and it["status"] == "PENDING"
+                    ])
+                if s.startswith("UPDATE upload_intents SET status = 'ABORTED'"):
+                    it = db.intents.get(params[0])
+                    if it and it["status"] == "PENDING":
+                        it["status"] = "ABORTED"
+                        return _Cur(row={"id": it["id"]})
+                    return _Cur(row=None)
+                if s.startswith("UPDATE upload_intents SET status = 'EXPIRED'"):
+                    it = db.intents.get(params[0])
+                    if it and it["status"] == "PENDING" and (len(params) < 2 or it["expires_at"] < params[1]):
+                        it["status"] = "EXPIRED"
+                        return _Cur(row={"storage_key": it["storage_key"]})
+                    return _Cur(row=None)
+                if s.startswith("UPDATE upload_intents SET status = 'PENDING' WHERE id = %s AND status = 'EXPIRED'"):
+                    it = db.intents.get(params[0])
+                    if it and it["status"] == "EXPIRED":
+                        it["status"] = "PENDING"
+                    return _Cur()
+                if s.startswith("UPDATE upload_intents SET status = 'COMPLETED'"):
+                    db.intents[params[0]]["status"] = "COMPLETED"
+                    return _Cur()
+                if s.startswith("INSERT INTO tasks"):
+                    tid = uuid4()
+                    (uid, comb, fname, dur, model, mpid, asr_m, asr_pid, ev, lang, style, extra) = params
+                    row = {
+                        "id": tid,
+                        "user_id": uid,
+                        "source_type": "LOCAL",
+                        "combine_visual": comb,
+                        "display_filename": fname,
+                        "duration_seconds": dur,
+                        "requested_model": model,
+                        "requested_model_provider_id": mpid,
+                        "requested_asr_model": asr_m,
+                        "requested_asr_provider_id": asr_pid,
+                        "evidence_mode": ev,
+                        "output_language": lang,
+                        "note_style": style,
+                        "status": "QUEUED",
+                        "stage": "QUEUED",
+                        "billing_bucket": "NONE",
+                        "billing_amount": 0,
+                        "deletion_requested_at": None,
+                        "deleted_at": None,
+                        "created_at": datetime.now(timezone.utc),
+                        "finished_at": None,
+                    }
+                    db.tasks[tid] = row
+                    return _Cur(row=dict(row))
+                if s.startswith("UPDATE tasks SET billing_bucket=%s"):
+                    b, a, tid = params
+                    db.tasks[tid]["billing_bucket"] = b
+                    db.tasks[tid]["billing_amount"] = a
+                    return _Cur()
+                if s.startswith("SELECT 1 FROM tasks"):
+                    return _Cur(row=None)
+                if s.startswith("SELECT * FROM tasks WHERE id=%s AND user_id=%s FOR UPDATE"):
+                    t = db.tasks.get(params[0])
+                    return _Cur(row=dict(t) if t and t["user_id"] == params[1] else None)
+                if s.startswith("SELECT id, user_id FROM tasks WHERE created_at <= %s"):
+                    return _Cur(rows=[])
+                if s.startswith("UPDATE tasks t SET deleted_at = %s") or s.startswith("DELETE FROM tasks WHERE deleted_at"):
+                    return _Cur()
+                if s.startswith("INSERT INTO credit_ledger"):
+                    uid, tid, ek, et, bucket, meta = params
+                    db.ledger[ek] = {"id": uuid4(), "user_id": uid, "task_id": tid, "event_type": et, "bucket": bucket}
+                    return _Cur(row={"id": db.ledger[ek]["id"]})
+                if s.startswith("INSERT INTO media_assets"):
+                    tid, uid, key, bsize, has_audio = params
+                    aid = uuid4()
+                    db.assets[aid] = {
+                        "id": aid,
+                        "task_id": tid,
+                        "user_id": uid,
+                        "asset_kind": "ORIGINAL",
+                        "storage_key": key,
+                        "byte_size": bsize,
+                        "has_audio": has_audio,
+                        "cleanup_state": "REGISTERED",
+                        "deleted_at": None,
+                    }
+                    return _Cur()
+                if s.startswith("SELECT storage_key FROM media_assets WHERE user_id=%s AND cleanup_state<>'DELETED'"):
+                    return _Cur(rows=[
+                        {"storage_key": a["storage_key"]}
+                        for a in db.assets.values()
+                        if a["user_id"] == params[0] and a["cleanup_state"] != "DELETED"
+                    ])
+                if s.startswith("SELECT a.id, a.task_id, a.storage_key FROM media_assets a JOIN tasks t ON t.id = a.task_id WHERE a.cleanup_state IN ('REGISTERED', 'FAILED')"):
+                    cutoff = params[0]
+                    rows = []
+                    for a in db.assets.values():
+                        t = db.tasks.get(a["task_id"])
+                        if (
+                            a["cleanup_state"] in ("REGISTERED", "FAILED")
+                            and t
+                            and t["deletion_requested_at"] is None
+                            and t["status"] in ("SUCCEEDED", "FAILED", "CANCELLED")
+                            and (t["finished_at"] or t["created_at"]) <= cutoff
+                        ):
+                            rows.append({"id": a["id"], "task_id": a["task_id"], "storage_key": a["storage_key"]})
+                    return _Cur(rows=rows)
+                if s.startswith("SELECT a.id, a.task_id, a.storage_key FROM media_assets a JOIN tasks t ON t.id = a.task_id WHERE t.deletion_requested_at IS NOT NULL"):
+                    return _Cur(rows=[])
+                if s.startswith("UPDATE media_assets SET cleanup_state='DELETED'"):
+                    now, aid = params
+                    db.assets[aid]["cleanup_state"] = "DELETED"
+                    db.assets[aid]["deleted_at"] = now
+                    return _Cur()
+                if s.startswith("SELECT 1 FROM media_assets WHERE task_id = %s AND asset_kind = 'ORIGINAL' AND cleanup_state = 'REGISTERED'"):
+                    found = any(
+                        a["task_id"] == params[0] and a["asset_kind"] == "ORIGINAL" and a["cleanup_state"] == "REGISTERED"
+                        for a in db.assets.values()
+                    )
+                    return _Cur(row={"?column?": 1} if found else None)
+                raise AssertionError(f"Unexpected SQL: {s}")
+
+        @contextmanager
+        def _ctx():
+            snapshot = copy.deepcopy((db.users, db.intents, db.tasks, db.assets, db.ledger, db.results))
+            try:
+                yield _Conn()
+            except BaseException:
+                db.users, db.intents, db.tasks, db.assets, db.ledger, db.results = snapshot
+                raise
+
+        return _ctx()
+
+
+def test_presign_validation_and_pending_cap(monkeypatch):
+    db = _FakeUploadDB()
+    u = db.add_user()
+    monkeypatch.setenv("PRESIGNED_UPLOAD_ENABLED", "true")
+    monkeypatch.setenv("MEDIA_MAX_BYTES", "10000")
+    config.reset_settings_cache()
+    monkeypatch.setattr(ingest_service.database, "connect", db.connect)
+    monkeypatch.setattr(ingest_service.storage, "generate_presigned_put_url", lambda k, content_type, expires_seconds: f"https://s3/{k}")
+
+    # Unsupported extension
+    with pytest.raises(errors.InputError) as exc:
+        ingest_service.create_presigned_upload(u["id"], filename="notes.pdf", declared_bytes=100)
+    assert exc.value.code == "UNSUPPORTED_FORMAT"
+
+    # Oversize declared_bytes
+    with pytest.raises(errors.InputError) as exc:
+        ingest_service.create_presigned_upload(u["id"], filename="clip.mp4", declared_bytes=10001)
+    assert exc.value.code == "FILE_TOO_LARGE"
+    assert exc.value.status == 413
+
+    # Create max pending intents (10)
+    for idx in range(ingest_service.MAX_PENDING_UPLOAD_INTENTS):
+        res = ingest_service.create_presigned_upload(u["id"], filename=f"clip{idx}.mp4", declared_bytes=500, content_type="text/html")
+        assert res["method"] == "PUT"
+        assert res["headers"]["Content-Type"] == "video/mp4"  # unsafe MIME ignored
+
+    # 11th rejected
+    with pytest.raises(errors.RateLimitError) as exc:
+        ingest_service.create_presigned_upload(u["id"], filename="extra.mp4", declared_bytes=500)
+    assert exc.value.code == "TOO_MANY_PENDING_UPLOADS"
+
+    # Disabled switch rejected
+    monkeypatch.setenv("PRESIGNED_UPLOAD_ENABLED", "false")
+    config.reset_settings_cache()
+    with pytest.raises(errors.AppError) as exc:
+        ingest_service.create_presigned_upload(u["id"], filename="clip.mp4", declared_bytes=500)
+    assert exc.value.code == "PRESIGNED_UPLOAD_DISABLED"
+    assert exc.value.status == 403
+    config.reset_settings_cache()
+
+
+def test_complete_presigned_upload_lifecycle_and_safety(monkeypatch):
+    db = _FakeUploadDB()
+    u1 = db.add_user(trial_credits=1)
+    u2 = db.add_user(trial_credits=0)
+    deleted: list[str] = []
+    monkeypatch.setenv("PRESIGNED_UPLOAD_ENABLED", "true")
+    monkeypatch.setenv("MEDIA_MAX_BYTES", "10000")
+    config.reset_settings_cache()
+    monkeypatch.setattr(ingest_service.database, "connect", db.connect)
+    monkeypatch.setattr(ingest_service.storage, "generate_presigned_put_url", lambda k, content_type, expires_seconds: f"https://s3/{k}")
+    monkeypatch.setattr(ingest_service.storage, "delete_object", lambda key: deleted.append(key) or True)
+    monkeypatch.setattr(ingest_service.storage, "download_file", lambda key, dest, max_bytes: dest.write_bytes(b"ok") or 2)
+    monkeypatch.setattr(
+        ingest_service.model_provider_service,
+        "validate_user_model_choice",
+        lambda _conn, _uid, _role, cat, _m, _p, optional=False: (("m", uuid4()) if cat == "video" else (None, None)),
+    )
+    monkeypatch.setattr(ingest_service.quota_service, "uses_global_provider", lambda _c, _mp, _ap: True)
+    monkeypatch.setattr(
+        ingest_service,
+        "probe_media",
+        lambda _p, filename=None: SimpleNamespace(container="mp4", duration_seconds=60.0, has_audio=True),
+    )
+
+    p1 = ingest_service.create_presigned_upload(u1["id"], filename="ok.mp4", declared_bytes=500)
+    id1 = uuid4().__class__(p1["intent_id"])
+
+    # Wrong owner -> 404
+    with pytest.raises(errors.NotFoundError):
+        ingest_service.complete_presigned_upload(u2["id"], id1)
+
+    # Oversize actual object -> ABORTED + S3 deleted
+    p_big = ingest_service.create_presigned_upload(u1["id"], filename="big.mp4", declared_bytes=500)
+    id_big = uuid4().__class__(p_big["intent_id"])
+    monkeypatch.setattr(ingest_service.storage, "object_metadata", lambda _k: {"ContentLength": 99999})
+    with pytest.raises(errors.InputError) as exc:
+        ingest_service.complete_presigned_upload(u1["id"], id_big)
+    assert exc.value.code == "FILE_TOO_LARGE"
+    assert db.intents[id_big]["status"] == "ABORTED"
+    assert db.intents[id_big]["storage_key"] in deleted
+
+    # Expired intent -> EXPIRED + S3 deleted + 410
+    p_exp = ingest_service.create_presigned_upload(u1["id"], filename="exp.mp4", declared_bytes=500)
+    id_exp = uuid4().__class__(p_exp["intent_id"])
+    db.intents[id_exp]["expires_at"] = datetime.now(timezone.utc) - timedelta(seconds=5)
+    with pytest.raises(errors.AppError) as exc:
+        ingest_service.complete_presigned_upload(u1["id"], id_exp)
+    assert exc.value.code == "UPLOAD_INTENT_EXPIRED" and exc.value.status == 410
+    assert db.intents[id_exp]["status"] == "EXPIRED"
+    assert db.intents[id_exp]["storage_key"] in deleted
+
+    # ffprobe failure -> ABORTED + S3 deleted
+    p_bad = ingest_service.create_presigned_upload(u1["id"], filename="bad.mp4", declared_bytes=500)
+    id_bad = uuid4().__class__(p_bad["intent_id"])
+    monkeypatch.setattr(ingest_service.storage, "object_metadata", lambda _k: {"ContentLength": 500})
+    orig_probe = ingest_service.probe_media
+    monkeypatch.setattr(ingest_service, "probe_media", lambda _p, filename=None: (_ for _ in ()).throw(errors.InputError("INVALID_MEDIA", "bad", 422)))
+    with pytest.raises(errors.InputError):
+        ingest_service.complete_presigned_upload(u1["id"], id_bad)
+    assert db.intents[id_bad]["status"] == "ABORTED"
+    assert db.intents[id_bad]["storage_key"] in deleted
+    monkeypatch.setattr(ingest_service, "probe_media", orig_probe)
+
+    # Billing failure (insufficient credits) -> ABORTED + S3 deleted
+    p_nocred = ingest_service.create_presigned_upload(u2["id"], filename="nocred.mp4", declared_bytes=500)
+    id_nocred = uuid4().__class__(p_nocred["intent_id"])
+    with pytest.raises(errors.AppError) as exc:
+        ingest_service.complete_presigned_upload(u2["id"], id_nocred)
+    assert exc.value.code == "INSUFFICIENT_CREDITS"
+    assert db.intents[id_nocred]["status"] == "ABORTED"
+    assert db.intents[id_nocred]["storage_key"] in deleted
+
+    # Happy path -> COMPLETED, task queued, trial credit charged, replay rejected with 409
+    done = ingest_service.complete_presigned_upload(u1["id"], id1)
+    assert done["billing_bucket"] == "TRIAL"
+    assert db.intents[id1]["status"] == "COMPLETED"
+    assert db.users[u1["id"]]["trial_credits"] == 0
+    with pytest.raises(errors.ConflictError) as exc:
+        ingest_service.complete_presigned_upload(u1["id"], id1)
+    assert exc.value.code == "UPLOAD_INTENT_ALREADY_USED"
+    config.reset_settings_cache()
+
+
+def test_legacy_upload_disabled_returns_403(monkeypatch):
+    monkeypatch.setenv("LEGACY_DIRECT_UPLOAD_ENABLED", "false")
+    config.reset_settings_cache()
+    app = create_app()
+    principal = auth_service.Principal(
+        id=uuid4(), email="u@example.com", username="u", role="USER",
+        theme_preference="system", language_preference="zh", session_id=uuid4(),
+    )
+    app.dependency_overrides[auth_service.mutation_user] = lambda: principal
+    client = TestClient(app)
+    resp = client.post("/inputs/upload", content=b"123")
+    assert resp.status_code == 403
+    assert resp.json()["code"] == "LEGACY_UPLOAD_DISABLED"
+    config.reset_settings_cache()
+
+
+def test_cleanup_expired_intents_media_retention_and_retry_block(monkeypatch):
+    db = _FakeUploadDB()
+    u = db.add_user(trial_credits=1)
+    deleted: list[str] = []
+    monkeypatch.setenv("MEDIA_RETENTION_HOURS", "24")
+    config.reset_settings_cache()
+    monkeypatch.setattr(cleanup_service.database, "connect", db.connect)
+    monkeypatch.setattr(cleanup_service.storage, "delete_object", lambda k: deleted.append(k) or True)
+    monkeypatch.setattr(task_service.database, "connect", db.connect)
+
+    # Expired pending upload intent
+    iid = uuid4()
+    db.intents[iid] = {
+        "id": iid,
+        "user_id": u["id"],
+        "storage_key": "uploads/u/stale.mp4",
+        "filename": "stale.mp4",
+        "content_type": "video/mp4",
+        "declared_bytes": 100,
+        "max_bytes": 1000,
+        "status": "PENDING",
+        "expires_at": datetime.now(timezone.utc) - timedelta(minutes=5),
+    }
+    # Terminal task past 24h retention with task_result preserved
+    tid = uuid4()
+    db.tasks[tid] = {
+        "id": tid,
+        "user_id": u["id"],
+        "source_type": "LOCAL",
+        "status": "FAILED",
+        "retry_count": 0,
+        "cooldown_until": None,
+        "deletion_requested_at": None,
+        "deleted_at": None,
+        "created_at": datetime.now(timezone.utc) - timedelta(hours=30),
+        "finished_at": datetime.now(timezone.utc) - timedelta(hours=25),
+    }
+    aid = uuid4()
+    db.assets[aid] = {
+        "id": aid,
+        "task_id": tid,
+        "user_id": u["id"],
+        "asset_kind": "ORIGINAL",
+        "storage_key": "originals/u/old.mp4",
+        "cleanup_state": "REGISTERED",
+        "deleted_at": None,
+    }
+    aid_failed = uuid4()
+    db.assets[aid_failed] = {
+        "id": aid_failed,
+        "task_id": tid,
+        "user_id": u["id"],
+        "asset_kind": "ORIGINAL",
+        "storage_key": "originals/u/retry-failed.mp4",
+        "cleanup_state": "FAILED",
+        "deleted_at": None,
+    }
+    db.results[tid] = {"markdown": "# kept summary"}
+
+    cleaned = cleanup_service.run_cleanup_pass()
+    assert cleaned == 3
+    assert db.intents[iid]["status"] == "EXPIRED"
+    assert db.assets[aid]["cleanup_state"] == "DELETED"
+    assert db.assets[aid_failed]["cleanup_state"] == "DELETED"
+    assert "uploads/u/stale.mp4" in deleted
+    assert "originals/u/old.mp4" in deleted
+    assert "originals/u/retry-failed.mp4" in deleted
+    assert tid in db.results  # summary preserved!
+
+    # Retrying local task after media cleanup fails with MEDIA_EXPIRED
+    with pytest.raises(errors.ConflictError) as exc:
+        task_service.request_retry(tid, u["id"])
+    assert exc.value.code == "MEDIA_EXPIRED"
+    config.reset_settings_cache()
+
+
+def test_delete_account_cleans_pending_upload_intents(monkeypatch):
+    db = _FakeUploadDB()
+    u = db.add_user()
+    iid = uuid4()
+    db.intents[iid] = {
+        "id": iid,
+        "user_id": u["id"],
+        "storage_key": "uploads/u/pending.mp4",
+        "filename": "pending.mp4",
+        "content_type": "video/mp4",
+        "declared_bytes": 100,
+        "max_bytes": 1000,
+        "status": "PENDING",
+        "expires_at": datetime.now(timezone.utc) + timedelta(minutes=15),
+    }
+    deleted: list[str] = []
+    monkeypatch.setattr(account_service.database, "connect", db.connect)
+    monkeypatch.setattr(account_service.storage, "delete_object", lambda k: deleted.append(k) or True)
+    monkeypatch.setattr(account_service, "_verify_current_password", lambda *_a: db.users[u["id"]])
+
+    principal = auth_service.Principal(
+        id=u["id"], email=u["email_normalized"], username="u", role="USER",
+        theme_preference="system", language_preference="zh", session_id=uuid4(),
+    )
+    account_service.delete_account(principal, "Pass!1234", SimpleNamespace(headers={}, cookies={}), Response())
+    assert deleted == ["uploads/u/pending.mp4"]
+    assert u["id"] not in db.users
+
+
+def test_worker_idle_poll_seconds_used(monkeypatch):
+    monkeypatch.setenv("WORKER_POLL_SECONDS", "0.2")
+    monkeypatch.setenv("WORKER_IDLE_POLL_SECONDS", "3.5")
+    config.reset_settings_cache()
+    waits: list[float] = []
+
+    class _StopEvent:
+        def __init__(self):
+            self._stopped = False
+
+        def is_set(self):
+            return self._stopped
+
+        def wait(self, timeout):
+            waits.append(timeout)
+            self._stopped = True
+            return True
+
+    monkeypatch.setattr(worker_runner.task_queue, "claim_next", lambda _slot: None)
+    worker_runner._run_slot("slot-0", _StopEvent(), lambda _ctx: None)
+    assert waits == [3.5]
+    config.reset_settings_cache()

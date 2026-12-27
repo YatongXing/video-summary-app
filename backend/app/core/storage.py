@@ -20,24 +20,85 @@ _NOT_FOUND_CODES = frozenset({"404", "NoSuchBucket", "NoSuchKey", "NotFound"})
 _ALREADY_EXISTS_CODES = frozenset({"BucketAlreadyOwnedByYou", "BucketAlreadyExists"})
 
 
-def _build_client(connect_timeout: int = 10, read_timeout: int = 60, *, max_attempts: int = 2):
+def _validate_object_key(key: str) -> str:
+    if (
+        not isinstance(key, str)
+        or not key
+        or key.startswith("/")
+        or "\\" in key
+        or not key.isprintable()
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in key)
+        or any(segment == ".." for segment in key.split("/"))
+    ):
+        raise ValueError("Invalid object storage key")
+    return key
+
+
+def _build_client(
+    connect_timeout: int = 10,
+    read_timeout: int = 60,
+    *,
+    max_attempts: int = 2,
+    endpoint_url: str | None = None,
+    signature_version: str | None = None,
+):
     settings = get_settings()
+    config_kwargs: dict = {
+        "connect_timeout": connect_timeout,
+        "read_timeout": read_timeout,
+        "retries": {"max_attempts": max_attempts},
+        "s3": {"addressing_style": settings.s3_addressing_style},
+    }
+    if signature_version:
+        config_kwargs["signature_version"] = signature_version
     kwargs = {
         "region_name": settings.s3_region,
-        "config": Config(
-            connect_timeout=connect_timeout,
-            read_timeout=read_timeout,
-            retries={"max_attempts": max_attempts},
-            s3={"addressing_style": settings.s3_addressing_style},
-        ),
+        "config": Config(**config_kwargs),
     }
-    if settings.s3_endpoint_url:
-        kwargs["endpoint_url"] = settings.s3_endpoint_url
+    resolved_endpoint = settings.s3_endpoint_url if endpoint_url is None else endpoint_url
+    if resolved_endpoint:
+        kwargs["endpoint_url"] = resolved_endpoint
     if settings.s3_access_key:
         kwargs["aws_access_key_id"] = settings.s3_access_key
     if settings.s3_secret_key:
         kwargs["aws_secret_access_key"] = settings.s3_secret_key
     return boto3.client("s3", **kwargs)
+
+
+def _build_public_client():
+    settings = get_settings()
+    public_endpoint = settings.s3_public_endpoint_url or settings.s3_endpoint_url
+    return _build_client(
+        connect_timeout=3,
+        read_timeout=10,
+        max_attempts=1,
+        endpoint_url=public_endpoint,
+        signature_version="s3v4",
+    )
+
+
+def generate_presigned_put_url(key: str, *, content_type: str, expires_seconds: int) -> str:
+    safe_key = _validate_object_key(key)
+    return _build_public_client().generate_presigned_url(
+        "put_object",
+        Params={
+            "Bucket": bucket(),
+            "Key": safe_key,
+            "ContentType": content_type,
+        },
+        ExpiresIn=expires_seconds,
+    )
+
+
+def object_metadata(key: str) -> dict | None:
+    safe_key = _validate_object_key(key)
+    try:
+        return client(bounded=True).head_object(Bucket=bucket(), Key=safe_key)
+    except ClientError as exc:
+        code = str(exc.response.get("Error", {}).get("Code", ""))
+        if code in _NOT_FOUND_CODES:
+            return None
+        raise
 
 
 def client(*, bounded: bool = False):
@@ -91,6 +152,7 @@ def upload_file(
     deadline: float | None = None,
     cancelled=None,
 ) -> None:
+    safe_key = _validate_object_key(key)
     s3 = client()
     target = bucket()
     if deadline is None:
@@ -107,7 +169,7 @@ def upload_file(
     s3.upload_file(
         str(path),
         target,
-        key,
+        safe_key,
         ExtraArgs=extra_args,
         Callback=progress,
         Config=TransferConfig(
@@ -119,8 +181,9 @@ def upload_file(
 
 
 def download_file(key: str, path: Path, *, max_bytes: int, checkpoint=None, deadline: float | None = None) -> int:
+    safe_key = _validate_object_key(key)
     s3 = client()
-    response = s3.get_object(Bucket=bucket(), Key=key)
+    response = s3.get_object(Bucket=bucket(), Key=safe_key)
     body = response["Body"]
     expected = response.get("ContentLength")
     total = 0
@@ -149,25 +212,29 @@ def download_file(key: str, path: Path, *, max_bytes: int, checkpoint=None, dead
 
 
 def put_bytes(key: str, data: bytes, *, content_type: str = "application/octet-stream") -> None:
-    client(bounded=True).put_object(Bucket=bucket(), Key=key, Body=data, ContentType=content_type)
+    safe_key = _validate_object_key(key)
+    client(bounded=True).put_object(Bucket=bucket(), Key=safe_key, Body=data, ContentType=content_type)
 
 
 def head_object(key: str) -> dict:
-    return client().head_object(Bucket=bucket(), Key=key)
+    safe_key = _validate_object_key(key)
+    return client().head_object(Bucket=bucket(), Key=safe_key)
 
 
 def get_object_range(key: str, start: int, end: int):
-    return client().get_object(Bucket=bucket(), Key=key, Range=f"bytes={start}-{end}")["Body"]
+    safe_key = _validate_object_key(key)
+    return client().get_object(Bucket=bucket(), Key=safe_key, Range=f"bytes={start}-{end}")["Body"]
 
 
 def delete_object(key: str) -> bool:
     """Idempotently delete an object; return True when deleted or already absent."""
+    safe_key = _validate_object_key(key)
     try:
-        client(bounded=True).delete_object(Bucket=bucket(), Key=key)
+        client(bounded=True).delete_object(Bucket=bucket(), Key=safe_key)
         return True
     except ClientError as exc:
         code = str(exc.response.get("Error", {}).get("Code", ""))
         if code in _NOT_FOUND_CODES:
             return True
-        logger.warning("Failed to delete S3 object key=%s code=%s", key, code)
+        logger.warning("Failed to delete S3 object key=%s code=%s", safe_key, code)
         return False

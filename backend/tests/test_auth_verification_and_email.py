@@ -410,6 +410,8 @@ class _FakeAuthDB:
                     return _FakeCur(row=None)
                 if s.startswith("SELECT storage_key FROM media_assets"):
                     return _FakeCur(rows=[])
+                if s.startswith("SELECT storage_key FROM upload_intents"):
+                    return _FakeCur(rows=[])
                 if s.startswith("INSERT INTO sessions"):
                     uid, token_hash, expires = params
                     sid = uuid4()

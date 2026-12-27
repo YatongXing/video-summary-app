@@ -134,7 +134,11 @@ def delete_account(user: auth_service.Principal, current_password: str, request:
             "SELECT storage_key FROM media_assets WHERE user_id=%s AND cleanup_state<>'DELETED'",
             (user.id,),
         ).fetchall()
-        keys = [item["storage_key"] for item in assets]
+        pending_intents = connection.execute(
+            "SELECT storage_key FROM upload_intents WHERE user_id=%s AND status='PENDING'",
+            (user.id,),
+        ).fetchall()
+        keys = list(dict.fromkeys([item["storage_key"] for item in assets] + [item["storage_key"] for item in pending_intents]))
         if keys and get_settings().s3_bucket:
             for key in keys:
                 if not storage.delete_object(key):

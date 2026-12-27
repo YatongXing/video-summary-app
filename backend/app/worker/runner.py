@@ -90,7 +90,7 @@ def process_task(context: WorkerContext):
 def _run_slot(slot_name: str, stop_event: threading.Event, processor) -> None:
     settings = get_settings()
     heartbeat_seconds = float(settings.worker_heartbeat_seconds)
-    interval = settings.worker_poll_seconds
+    interval = settings.worker_idle_poll_seconds
     while not stop_event.is_set():
         try:
             task = task_queue.claim_next(slot_name)

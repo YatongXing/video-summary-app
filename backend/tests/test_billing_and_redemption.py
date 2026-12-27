@@ -482,13 +482,30 @@ class _FakeBillingDB:
                 if s.startswith("DELETE FROM task_results") or s.startswith("DELETE FROM model_calls"):
                     return _Cur()
                 if s.startswith("INSERT INTO media_assets"):
-                    db.assets.append({"task_id": params[0], "user_id": params[1], "storage_key": params[2]})
+                    db.assets.append({
+                        "task_id": params[0],
+                        "user_id": params[1],
+                        "asset_kind": "ORIGINAL",
+                        "storage_key": params[2],
+                        "cleanup_state": "REGISTERED",
+                    })
                     return _Cur()
+                if s.startswith("SELECT 1 FROM media_assets WHERE task_id = %s AND asset_kind = 'ORIGINAL' AND cleanup_state = 'REGISTERED'"):
+                    found = any(
+                        a["task_id"] == params[0]
+                        and a.get("asset_kind", "ORIGINAL") == "ORIGINAL"
+                        and a.get("cleanup_state", "REGISTERED") == "REGISTERED"
+                        for a in db.assets
+                    )
+                    return _Cur(row={"?column?": 1} if found else None)
                 if s.startswith("SELECT task_id, event_type FROM quota_events"):
                     return _Cur(rows=[])
                 if s.startswith("SELECT DISTINCT task_id FROM model_calls"):
                     return _Cur(rows=[])
                 if s.startswith("SELECT DISTINCT task_id FROM media_assets"):
+                    if "cleanup_state = 'REGISTERED'" in s:
+                        tids = set(params[0])
+                        return _Cur(rows=[{"task_id": a["task_id"]} for a in db.assets if a["task_id"] in tids and a.get("cleanup_state", "REGISTERED") == "REGISTERED"])
                     return _Cur(rows=[])
                 raise AssertionError(f"Unexpected SQL: {s}")
 
@@ -699,6 +716,7 @@ def test_refund_lifecycle_cancel_fail_delete_lease_loss_and_retry(monkeypatch):
     assert db.tasks[t_dur["id"]]["failure_code"] == "TRIAL_DURATION_EXCEEDED"
 
     # 3. Retry re-charges with retry_count=1; duration > 900 skips TRIAL and charges PAID
+    db.assets.append({"task_id": t_dur["id"], "user_id": u["id"], "asset_kind": "ORIGINAL", "storage_key": "k/dur", "cleanup_state": "REGISTERED"})
     db.tasks[t_dur["id"]]["duration_seconds"] = 1200.0
     db.tasks[t_dur["id"]]["status"] = "FAILED"
     task_service.request_retry(t_dur["id"], u["id"])

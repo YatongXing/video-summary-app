@@ -59,10 +59,70 @@ def request_delete(task_id: UUID, user_id: UUID) -> dict:
 
 
 def run_cleanup_pass() -> int:
-    """Expire old tasks and remove S3 assets for deleted tasks."""
+    """Expire old tasks, clean expired upload intents, enforce media retention, and remove deleted assets."""
     settings = get_settings()
     now = quota_service.utcnow()
     cleaned_objects = 0
+
+    # 1. Clean expired PENDING upload intents (claim status='EXPIRED' before deleting S3 object)
+    with database.connect(bounded=True) as connection:
+        expired_intents = connection.execute(
+            """SELECT id
+               FROM upload_intents
+               WHERE status = 'PENDING' AND expires_at < %s
+               LIMIT 50""",
+            (now,),
+        ).fetchall()
+    for intent in expired_intents:
+        with database.connect(bounded=True) as connection:
+            claimed = connection.execute(
+                """UPDATE upload_intents
+                   SET status = 'EXPIRED'
+                   WHERE id = %s AND status = 'PENDING' AND expires_at < %s
+                   RETURNING storage_key""",
+                (intent["id"], now),
+            ).fetchone()
+        if claimed is None:
+            continue
+        ok = storage.delete_object(claimed["storage_key"])
+        if ok:
+            cleaned_objects += 1
+        else:
+            logger.warning("Failed to delete expired upload intent %s object; reverting for retry", intent["id"])
+            with database.connect(bounded=True) as connection:
+                connection.execute(
+                    "UPDATE upload_intents SET status = 'PENDING' WHERE id = %s AND status = 'EXPIRED'",
+                    (intent["id"],),
+                )
+
+    # 2. Enforce media retention hours on terminal tasks (preserve task_results; retry FAILED cleanups)
+    media_cutoff = now - timedelta(hours=settings.media_retention_hours)
+    with database.connect(bounded=True) as connection:
+        stale_media = connection.execute(
+            """SELECT a.id, a.task_id, a.storage_key
+               FROM media_assets a
+               JOIN tasks t ON t.id = a.task_id
+               WHERE a.cleanup_state IN ('REGISTERED', 'FAILED')
+                 AND t.deletion_requested_at IS NULL
+                 AND t.status IN ('SUCCEEDED', 'FAILED', 'CANCELLED')
+                 AND COALESCE(t.finished_at, t.created_at) <= %s
+               LIMIT 50""",
+            (media_cutoff,),
+        ).fetchall()
+    for asset in stale_media:
+        ok = storage.delete_object(asset["storage_key"])
+        with database.connect(bounded=True) as connection:
+            if ok:
+                connection.execute(
+                    "UPDATE media_assets SET cleanup_state='DELETED', deleted_at=%s WHERE id=%s",
+                    (quota_service.utcnow(), asset["id"]),
+                )
+                cleaned_objects += 1
+            else:
+                connection.execute(
+                    "UPDATE media_assets SET cleanup_state='FAILED' WHERE id=%s",
+                    (asset["id"],),
+                )
 
     retention_cutoff = now - timedelta(days=settings.task_retention_days)
     with database.connect(bounded=True) as connection:

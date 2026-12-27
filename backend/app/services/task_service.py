@@ -91,6 +91,7 @@ def _load_task_relations(connection, tasks: list[dict], user: dict) -> dict:
             "credit_ledger_keys": {},
             "asr_calls": set(),
             "audio_assets": set(),
+            "original_media_registered": set(),
             "enabled_video_models": {},
         }
     tids = [t["id"] for t in tasks]
@@ -127,6 +128,14 @@ def _load_task_relations(connection, tasks: list[dict], user: dict) -> dict:
     ).fetchall():
         audio_assets.add(row["task_id"])
 
+    original_media_registered: set = set()
+    for row in connection.execute(
+        """SELECT DISTINCT task_id FROM media_assets
+           WHERE task_id = ANY(%s) AND asset_kind = 'ORIGINAL' AND cleanup_state = 'REGISTERED'""",
+        (tids,),
+    ).fetchall():
+        original_media_registered.add(row["task_id"])
+
     available = model_provider_service.available_models_from_connection(connection, user["id"], user["role"])
     enabled_video_models = {
         g["provider_id"]: set(g["models"]) for g in available["video"]["providers"]
@@ -136,6 +145,7 @@ def _load_task_relations(connection, tasks: list[dict], user: dict) -> dict:
         "credit_ledger_keys": ledger_keys,
         "asr_calls": asr_calls,
         "audio_assets": audio_assets,
+        "original_media_registered": original_media_registered,
         "enabled_video_models": enabled_video_models,
     }
 
@@ -156,6 +166,8 @@ def serialize_task(connection, task: dict, user: dict, now, *, preloaded: dict |
         if task["retry_count"] >= settings.task_max_retries
         else "COOLDOWN"
         if cooldown
+        else "MEDIA_EXPIRED"
+        if task["source_type"] == "LOCAL" and tid not in preloaded.get("original_media_registered", set())
         else None
         if model_ok
         else "MODEL_DISABLED"
@@ -288,6 +300,15 @@ def request_retry(task_id: UUID, user_id: UUID) -> dict:
             raise RateLimitError("COOLDOWN", "任务正在冷却，请稍后重试。")
         if task["status"] != "FAILED":
             raise ConflictError("NOT_FAILED", "当前任务状态不允许重试。")
+        if task["source_type"] == "LOCAL":
+            has_media = connection.execute(
+                """SELECT 1 FROM media_assets
+                   WHERE task_id = %s AND asset_kind = 'ORIGINAL' AND cleanup_state = 'REGISTERED'
+                   LIMIT 1""",
+                (task_id,),
+            ).fetchone()
+            if has_media is None:
+                raise ConflictError("MEDIA_EXPIRED", "原始视频文件已过保留期并被清理，请重新上传。")
         if not model_provider_service.is_task_model_enabled(connection, task):
             raise ConflictError("MODEL_DISABLED", "此任务的处理模型暂未启用。")
 

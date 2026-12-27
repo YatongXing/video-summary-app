@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 import os
 from pathlib import Path
+from urllib.parse import urlparse
 
 
 def _bool_env(name: str, default: bool = False) -> bool:
@@ -239,8 +240,10 @@ def validate_settings(settings: Settings | None = None) -> None:
         )
     if not cfg.presigned_upload_enabled and not cfg.legacy_direct_upload_enabled:
         raise ValueError("At least one of PRESIGNED_UPLOAD_ENABLED or LEGACY_DIRECT_UPLOAD_ENABLED must be true")
-    if cfg.s3_public_endpoint_url and not cfg.s3_public_endpoint_url.startswith(("http://", "https://")):
-        raise ValueError("S3_PUBLIC_ENDPOINT_URL must start with http:// or https://")
+    if cfg.s3_public_endpoint_url:
+        parsed_s3 = urlparse(cfg.s3_public_endpoint_url)
+        if parsed_s3.scheme not in ("http", "https") or not parsed_s3.netloc:
+            raise ValueError("S3_PUBLIC_ENDPOINT_URL must be a valid http:// or https:// URL")
 
 
 @lru_cache(maxsize=1)
