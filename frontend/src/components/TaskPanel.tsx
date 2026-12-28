@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { ChangeEvent, FormEvent } from 'react'
 import { ChevronsUp, FileText, FolderOpen, RefreshCw, RotateCcw, Search, Trash2, Upload, X, XCircle } from 'lucide-react'
-import { apiFetch } from '../api/client'
+import { apiFetch, readApiError } from '../api/client'
 import { MESSAGES, useI18n } from '../i18n'
 import type { UILanguage } from '../types/auth'
 import type { Quota, Task } from '../types/task'
@@ -167,10 +167,20 @@ export default function TaskPanel({
       if (response.status === 401) { onExpired(); return }
       const m = MESSAGES[languageRef.current].tasks
       if (response.ok) setNotice(action === 'retry' ? m.retryAccepted : m.cancelAccepted)
-      else if (response.status === 429) setActionError(m.actRateLimited)
-      else if (response.status === 409 || response.status === 404) setActionError(m.actStateChanged)
-      else if (response.status === 403) setActionError(m.actForbidden)
-      else setActionError(m.actUnconfirmed)
+      else {
+        const errBody = await readApiError(response)
+        if (errBody.code === 'INSUFFICIENT_CREDITS' || response.status === 402) setActionError(m.actInsufficientCredits)
+        else if (errBody.code === 'MEDIA_EXPIRED') setActionError(m.actMediaExpired)
+        else if (errBody.code === 'TRIAL_DURATION_EXCEEDED') setActionError(m.actTrialDurationExceeded)
+        else if (errBody.code === 'EMAIL_NOT_VERIFIED') setActionError(m.actEmailNotVerified)
+        else if (errBody.code === 'TRIAL_RATE_LIMITED') setActionError(m.actTrialRateLimited)
+        else if (errBody.code === 'USER_QUEUE_LIMIT') setActionError(m.actQueueLimit)
+        else if (errBody.code === 'MODEL_DISABLED') setActionError(m.actModelDisabled)
+        else if (response.status === 429) setActionError(m.actRateLimited)
+        else if (response.status === 409 || response.status === 404) setActionError(m.actStateChanged)
+        else if (response.status === 403) setActionError(m.actForbidden)
+        else setActionError(m.actUnconfirmed)
+      }
       await refresh()
     } catch {
       if (mounted.current) setActionError(MESSAGES[languageRef.current].tasks.actNetworkError)
@@ -200,6 +210,17 @@ export default function TaskPanel({
       })
       setExpandedTaskIds(current => current.filter(id => id !== task.id))
       setNotice(MESSAGES[languageRef.current].tasks.deleteAccepted)
+      void (async () => {
+        try {
+          const qRes = await apiFetch('/api/quota')
+          if (!mounted.current || !qRes.ok) return
+          const quotaValue: unknown = await qRes.json()
+          if (mounted.current && validQuota(quotaValue)) {
+            setQuota(quotaValue)
+            onQuotaLoaded?.(quotaValue)
+          }
+        } catch { /* ignore */ }
+      })()
     } catch {
       if (mounted.current) setActionError(MESSAGES[languageRef.current].tasks.deleteUnconfirmed)
     } finally {

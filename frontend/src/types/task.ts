@@ -76,11 +76,14 @@ export type AdminTaskRow = {
   retry_count: number
   credits_available: number | null
   quota_unlimited: boolean
+  trial_credits?: number
+  paid_credits?: number
   billing_bucket?: BillingBucket | string
   billing_amount?: number
   queue_seconds?: number | null
   processing_seconds?: number | null
   quota_events?: unknown[]
+  credit_events?: unknown[]
   model_calls?: unknown[]
 }
 

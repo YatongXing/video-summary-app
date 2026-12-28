@@ -37,6 +37,7 @@ export default function App() {
     emailVerificationRequired,
     trialCreditsOnVerify,
     trialMaxDurationSeconds,
+    trialMaxUploadBytes,
     presignedUploadEnabled,
     legacyDirectUploadEnabled,
   } = usePublicConfig()
@@ -137,6 +138,9 @@ export default function App() {
     }
     setAuthModalOpen(false)
     setAuthPrefillEmail('')
+    if (mode === 'register' && res.verificationEmailSent === false) {
+      setNotice(MESSAGES[languageRef.current].verifyEmail.registerEmailSendFailed)
+    }
     if (pendingView === 'tasks') { setWorkspaceView('tasks'); setNewTasks(false) }
     else if (pendingView === 'models') { setWorkspaceView('models') }
     setPendingView('none')
@@ -244,6 +248,7 @@ export default function App() {
                 trialCredits={auth.session?.user.trial_credits ?? 0}
                 paidCredits={auth.session?.user.paid_credits ?? 0}
                 trialMaxDurationSeconds={trialMaxDurationSeconds}
+                trialMaxUploadBytes={trialMaxUploadBytes}
                 presignedUploadEnabled={presignedUploadEnabled}
                 legacyDirectUploadEnabled={legacyDirectUploadEnabled}
                 videoModelGroups={userModels.videoGroups}

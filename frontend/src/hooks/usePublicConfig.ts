@@ -41,6 +41,9 @@ export function usePublicConfig() {
   const trialMaxDurationSeconds = typeof config.trial_max_duration_seconds === 'number' && config.trial_max_duration_seconds > 0
     ? config.trial_max_duration_seconds
     : 900
+  const trialMaxUploadBytes = typeof config.trial_max_upload_bytes === 'number' && config.trial_max_upload_bytes > 0
+    ? config.trial_max_upload_bytes
+    : 200_000_000
   const presignedUploadEnabled = Boolean(config.presigned_upload_enabled)
   const legacyDirectUploadEnabled = config.legacy_direct_upload_enabled !== false
 
@@ -56,6 +59,7 @@ export function usePublicConfig() {
     emailVerificationRequired,
     trialCreditsOnVerify,
     trialMaxDurationSeconds,
+    trialMaxUploadBytes,
     presignedUploadEnabled,
     legacyDirectUploadEnabled,
   }

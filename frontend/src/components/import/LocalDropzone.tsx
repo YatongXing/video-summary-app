@@ -12,6 +12,7 @@ export default function LocalDropzone({
   extsLabel,
   combineVisual,
   presignedUploadEnabled = false,
+  trialUploadCapMb = null,
   inputRef,
   onOpenPicker,
   onClearFile,
@@ -31,6 +32,7 @@ export default function LocalDropzone({
   extsLabel: string
   combineVisual: boolean
   presignedUploadEnabled?: boolean
+  trialUploadCapMb?: number | null
   inputRef: RefObject<HTMLInputElement | null>
   onOpenPicker: () => void
   onClearFile: () => void
@@ -107,6 +109,7 @@ export default function LocalDropzone({
         <span className="field-help" id="file-help">
           {t.importForm.fileHelp(extsLabel)}
           {presignedUploadEnabled ? ` ${t.importForm.presignedUploadHint}` : ''}
+          {typeof trialUploadCapMb === 'number' ? ` ${t.importForm.trialUploadCapHint(trialUploadCapMb)}` : ''}
         </span>
       </div>
       <label className="rights-confirmation combine-visual-option">

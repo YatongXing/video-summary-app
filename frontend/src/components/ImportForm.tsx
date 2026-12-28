@@ -54,6 +54,7 @@ export default function ImportForm({
   trialCredits = 0,
   paidCredits = 0,
   trialMaxDurationSeconds = 900,
+  trialMaxUploadBytes = 200_000_000,
   presignedUploadEnabled = false,
   legacyDirectUploadEnabled = true,
   videoModelGroups = [],
@@ -80,6 +81,7 @@ export default function ImportForm({
   trialCredits?: number
   paidCredits?: number
   trialMaxDurationSeconds?: number
+  trialMaxUploadBytes?: number
   presignedUploadEnabled?: boolean
   legacyDirectUploadEnabled?: boolean
   videoModelGroups?: AvailableModelGroup[]
@@ -103,7 +105,7 @@ export default function ImportForm({
 
   const [source, setSource] = useState<Source>('local')
   const [modelChoice, setModelChoice] = useState('')
-  const [asrModelChoice, setAsrModelChoice] = useState('')
+  const [asrModelChoice, setAsrModelChoice] = useState<string | null>(null)
   const [outputLanguage, setOutputLanguage] = useState<NoteLanguage>(() => language)
   const languageManuallySet = useRef(false)
   const [noteStyle, setNoteStyle] = useState<NoteStyle>('detailed')
@@ -146,6 +148,9 @@ export default function ImportForm({
   const allAsrOptions = asrModelGroups.flatMap(g =>
     g.models.map(m => ({ key: encodeModelChoice(g.provider_id, m), modelId: m })),
   )
+  const personalAsrOptions = asrModelGroups
+    .filter(g => g.scope === 'personal')
+    .flatMap(g => g.models.map(m => ({ key: encodeModelChoice(g.provider_id, m), modelId: m })))
 
   const defaultVideoKey = videoModelDefault
     ? encodeModelChoice(videoModelDefault.provider_id, videoModelDefault.model_id)
@@ -155,9 +160,36 @@ export default function ImportForm({
     : (allAsrOptions[0]?.key ?? '')
 
   const selectedVideoKey = allVideoOptions.some(o => o.key === modelChoice) ? modelChoice : defaultVideoKey
-  const selectedAsrKey = allAsrOptions.some(o => o.key === asrModelChoice) ? asrModelChoice : defaultAsrKey
   const selectedVideo = decodeModelChoice(selectedVideoKey)
+  const selectedVideoGroup = videoModelGroups.find(g => g.provider_id === selectedVideo.providerId)
+  const isPersonalVideo = selectedVideoGroup?.scope === 'personal'
+  const allowNoAsrOption = isPersonalVideo && personalAsrOptions.length === 0 && allAsrOptions.length > 0
+  const effectiveDefaultAsrKey = isPersonalVideo
+    ? (personalAsrOptions.length > 0
+      ? (personalAsrOptions.some(o => o.key === defaultAsrKey) ? defaultAsrKey : personalAsrOptions[0].key)
+      : '')
+    : defaultAsrKey
+  const selectedAsrKey = asrModelChoice === '' && allowNoAsrOption
+    ? ''
+    : (asrModelChoice && allAsrOptions.some(o => o.key === asrModelChoice) ? asrModelChoice : effectiveDefaultAsrKey)
   const selectedAsr = decodeModelChoice(selectedAsrKey)
+
+  const trialUploadCapApplies = authenticated && !isAdmin && paidCredits <= 0 && trialMaxUploadBytes < maxUploadBytes
+  const effectiveMaxUploadBytes = trialUploadCapApplies ? trialMaxUploadBytes : maxUploadBytes
+  const trialUploadCapMb = trialUploadCapApplies ? Math.max(1, Math.floor(effectiveMaxUploadBytes / 1_000_000)) : null
+
+  const handleVideoChange = useCallback((nextVideoKey: string) => {
+    setModelChoice(nextVideoKey)
+    const nextVideoPid = decodeModelChoice(nextVideoKey).providerId
+    const nextVideoGroup = videoModelGroups.find(g => g.provider_id === nextVideoPid)
+    if (nextVideoGroup?.scope === 'personal' && asrModelChoice) {
+      const currentAsrPid = decodeModelChoice(asrModelChoice).providerId
+      const currentAsrGroup = asrModelGroups.find(g => g.provider_id === currentAsrPid)
+      if (currentAsrGroup?.scope === 'global') {
+        setAsrModelChoice(null)
+      }
+    }
+  }, [asrModelChoice, asrModelGroups, videoModelGroups])
 
   const missingVideoModels = authenticated && modelsLoaded && allVideoOptions.length === 0
   const acceptAttr = supportedExtensions.join(',')
@@ -174,7 +206,12 @@ export default function ImportForm({
     if (files.length > 1) { setFileError(m.errMultipleFiles); return }
     const candidate = files[0]
     if (candidate.size === 0) { setFileError(m.errEmptyFile); return }
-    if (candidate.size > maxUploadBytes) { setFileError(m.errFileTooLarge); return }
+    if (candidate.size > effectiveMaxUploadBytes) {
+      setFileError(trialUploadCapApplies && candidate.size <= maxUploadBytes
+        ? m.errTrialFileTooLarge(trialUploadCapMb!)
+        : m.errFileTooLarge)
+      return
+    }
     const ext = getFileExtension(candidate.name)
     if (!ext || !supportedExtensions.map(item => item.toLowerCase()).includes(ext)) {
       setFileError(m.errUnsupportedExtension(extsLabel)); return
@@ -184,7 +221,7 @@ export default function ImportForm({
     setFileError('')
     setError('')
     setMessage('')
-  }, [extsLabel, maxUploadBytes, supportedExtensions])
+  }, [effectiveMaxUploadBytes, extsLabel, maxUploadBytes, supportedExtensions, trialUploadCapApplies, trialUploadCapMb])
 
   const handleSelectedFilesRef = useRef(handleSelectedFiles)
   handleSelectedFilesRef.current = handleSelectedFiles
@@ -289,8 +326,12 @@ export default function ImportForm({
     if (missingVideoModels) { setError(t.importForm.noVideoModelWarning); return }
     if (!rights) { setError(t.importForm.errRightsRequired); return }
     if (source === 'local') {
-      if (!file || file.size === 0 || file.size > maxUploadBytes) {
-        setError(file && file.size > maxUploadBytes ? t.importForm.errFileTooLarge : t.importForm.errEmptyFile)
+      if (!file || file.size === 0 || file.size > effectiveMaxUploadBytes) {
+        setError(file && file.size > effectiveMaxUploadBytes
+          ? (trialUploadCapApplies && file.size <= maxUploadBytes
+            ? t.importForm.errTrialFileTooLarge(trialUploadCapMb!)
+            : t.importForm.errFileTooLarge)
+          : t.importForm.errEmptyFile)
         return
       }
     } else {
@@ -411,6 +452,7 @@ export default function ImportForm({
                 extsLabel={extsLabel}
                 combineVisual={combineVisual}
                 presignedUploadEnabled={presignedUploadEnabled}
+                trialUploadCapMb={trialUploadCapMb}
                 inputRef={inputRef}
                 onOpenPicker={() => { if (!busy) inputRef.current?.click() }}
                 onClearFile={() => { setFile(null); setRights(false); setFileError(''); if (inputRef.current) inputRef.current.value = '' }}
@@ -453,11 +495,12 @@ export default function ImportForm({
             defaultVideoKey={defaultVideoKey}
             selectedAsrKey={selectedAsrKey}
             defaultAsrKey={defaultAsrKey}
+            allowNoAsrOption={allowNoAsrOption}
             outputLanguage={outputLanguage}
             noteStyle={noteStyle}
             extraPrompt={extraPrompt}
-            onVideoChange={setModelChoice}
-            onAsrChange={setAsrModelChoice}
+            onVideoChange={handleVideoChange}
+            onAsrChange={val => setAsrModelChoice(val)}
             onLanguageChange={val => { languageManuallySet.current = true; setOutputLanguage(val) }}
             onStyleChange={setNoteStyle}
             onExtraPromptChange={setExtraPrompt}
@@ -473,7 +516,9 @@ export default function ImportForm({
               <div><dt>{t.importForm.summaryLanguage}</dt><dd>{t.format.noteLanguages[outputLanguage]}</dd></div>
               <div><dt>{t.importForm.summaryStyle}</dt><dd>{t.format.noteStyles[noteStyle]}</dd></div>
               {allVideoOptions.length > 0 && <div><dt>{t.importForm.summaryModel}</dt><dd>{selectedVideo.modelId}</dd></div>}
-              {allAsrOptions.length > 0 && <div><dt>{t.importForm.summaryAsrModel}</dt><dd>{selectedAsr.modelId}</dd></div>}
+              {selectedAsr.modelId
+                ? <div><dt>{t.importForm.summaryAsrModel}</dt><dd>{selectedAsr.modelId}</dd></div>
+                : allowNoAsrOption && <div><dt>{t.importForm.summaryAsrModel}</dt><dd>{t.importForm.asrNoneForByokOption}</dd></div>}
             </dl>
             <label className="rights-confirmation">
               <input type="checkbox" checked={rights} onChange={e => setRights(e.target.checked)} disabled={busy} required />

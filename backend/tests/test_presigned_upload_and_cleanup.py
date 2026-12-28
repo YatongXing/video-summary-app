@@ -594,6 +594,8 @@ def test_presign_validation_and_pending_cap(monkeypatch):
         ingest_service.create_presigned_upload(u_trial["id"], filename="big.mp4", declared_bytes=2001)
     assert exc_sz.value.code == "TRIAL_FILE_TOO_LARGE"
     assert exc_sz.value.status == 413
+    assert "MB" in exc_sz.value.detail
+    assert "API Key" not in exc_sz.value.detail
     config.reset_settings_cache()
 
 

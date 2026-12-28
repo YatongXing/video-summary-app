@@ -33,6 +33,7 @@ export type PublicConfig = {
   email_verification_required?: boolean
   trial_credits_on_verify?: number
   trial_max_duration_seconds?: number
+  trial_max_upload_bytes?: number
   presigned_upload_enabled?: boolean
   legacy_direct_upload_enabled?: boolean
 }

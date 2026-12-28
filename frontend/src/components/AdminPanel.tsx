@@ -472,11 +472,13 @@ export default function AdminPanel({
                       <div><dt>{t.admin.failureCategory}</dt><dd>{row.failure_category || t.admin.none}</dd></div>
                       <div><dt>{t.admin.failureCode}</dt><dd>{row.failure_code || t.admin.none}</dd></div>
                       <div><dt>{t.admin.retryCount}</dt><dd className="tabular">{row.retry_count}</dd></div>
-                      <div><dt>{t.admin.remainingCredits}</dt><dd className="tabular">{row.quota_unlimited ? t.admin.unlimited : row.credits_available}</dd></div>
+                      <div><dt>{t.admin.billingBucket}</dt><dd>{row.billing_bucket || 'NONE'}</dd></div>
+                      <div><dt>{t.admin.remainingCredits}</dt><dd className="tabular">{row.quota_unlimited ? t.admin.unlimited : (typeof row.trial_credits === 'number' && typeof row.paid_credits === 'number' ? t.tasks.quotaBalances(row.trial_credits, row.paid_credits) : row.credits_available)}</dd></div>
                     </dl>
                     <details>
                       <summary>{t.admin.detailsSummary}</summary>
                       <pre>{JSON.stringify({
+                        credit_events: pickFields(row.credit_events, ['event_type', 'bucket', 'delta', 'created_at']),
                         quota_events: pickFields(row.quota_events, ['event_type', 'delta', 'created_at']),
                         model_calls: pickFields(row.model_calls, ['status', 'model_version', 'execution_phase', 'input_tokens', 'output_tokens', 'cached_tokens', 'error_category', 'diagnostic_reason', 'created_at', 'finished_at']),
                       }, null, 2)}</pre>

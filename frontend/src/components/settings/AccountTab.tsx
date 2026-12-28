@@ -338,6 +338,7 @@ export default function AccountTab({
       if (response.status === 409) {
         if (body.code === 'LAST_ADMIN_PROTECTED') setError(t.settings.lastAdminError)
         else if (body.code === 'ACTIVE_TASKS_EXIST') setError(t.settings.activeTasksDeleteError)
+        else if (body.code === 'CONCURRENT_UPLOAD_IN_PROGRESS') setError(t.settings.concurrentUploadDeleteError)
         else setError(t.settings.accountDeleteBlocked)
         return
       }

@@ -34,6 +34,7 @@ export default function ModelConfigSection({
   defaultVideoKey,
   selectedAsrKey,
   defaultAsrKey,
+  allowNoAsrOption = false,
   outputLanguage,
   noteStyle,
   extraPrompt,
@@ -59,6 +60,7 @@ export default function ModelConfigSection({
   defaultVideoKey: string
   selectedAsrKey: string
   defaultAsrKey: string
+  allowNoAsrOption?: boolean
   outputLanguage: NoteLanguage
   noteStyle: NoteStyle
   extraPrompt: string
@@ -142,6 +144,9 @@ export default function ModelConfigSection({
           </div>
         ) : (
           <select id="asr-model" value={selectedAsrKey} disabled={busy || !hasAsr} onChange={e => onAsrChange(e.target.value)}>
+            {allowNoAsrOption && (
+              <option value="">{t.importForm.asrNoneForByokOption}</option>
+            )}
             {asrGroups.map(group => (
               <optgroup
                 key={group.provider_id}

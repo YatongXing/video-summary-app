@@ -103,7 +103,7 @@ def finalize_local_upload(
                     max_mb = max(1, settings.trial_max_upload_bytes // 1_000_000)
                     raise InputError(
                         "TRIAL_FILE_TOO_LARGE",
-                        f"体验额度单次上传不能超过 {max_mb} MB，请充值积分或使用自带 API Key。",
+                        f"未充值正式积分的账号单次上传上限为 {max_mb} MB，请兑换正式积分以解锁 2 GB 大文件上传。",
                         413,
                     )
                 quota_service.enforce_trial_recent_fail_limit(connection, user_id)
@@ -128,7 +128,7 @@ def finalize_local_upload(
                     max_mb = max(1, settings.trial_max_upload_bytes // 1_000_000)
                     raise InputError(
                         "TRIAL_FILE_TOO_LARGE",
-                        f"体验额度单次上传不能超过 {max_mb} MB，请充值积分或使用自带 API Key。",
+                        f"未充值正式积分的账号单次上传上限为 {max_mb} MB，请兑换正式积分以解锁 2 GB 大文件上传。",
                         413,
                     )
                 quota_service.enforce_trial_recent_fail_limit(connection, user_id)
@@ -383,7 +383,7 @@ def create_presigned_upload(
                     max_mb = max(1, settings.trial_max_upload_bytes // 1_000_000)
                     raise InputError(
                         "TRIAL_FILE_TOO_LARGE",
-                        f"体验额度单次上传不能超过 {max_mb} MB，请充值积分或使用自带 API Key。",
+                        f"未充值正式积分的账号单次上传上限为 {max_mb} MB，请兑换正式积分以解锁 2 GB 大文件上传。",
                         413,
                     )
         max_pending_count = MAX_PENDING_UPLOAD_INTENTS_TRIAL if is_trial_only else MAX_PENDING_UPLOAD_INTENTS_PAID
@@ -536,7 +536,7 @@ def complete_presigned_upload(
                     max_mb = max(1, settings.trial_max_upload_bytes // 1_000_000)
                     raise InputError(
                         "TRIAL_FILE_TOO_LARGE",
-                        f"体验额度单次上传不能超过 {max_mb} MB，请充值积分或使用自带 API Key。",
+                        f"未充值正式积分的账号单次上传上限为 {max_mb} MB，请兑换正式积分以解锁 2 GB 大文件上传。",
                         413,
                     )
                 quota_service.enforce_trial_recent_fail_limit(connection, user_id)
